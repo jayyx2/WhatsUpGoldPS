@@ -47,6 +47,10 @@
     Target host(s)/region(s) to pass to the provider.
     Required for most providers when Mode = 'Provider'.
 
+.PARAMETER ApiPort
+    Provider API port for Docker, F5, Fortinet, LoadMaster, Nutanix,
+    Proxmox, Redfish, UniFi, or VMware in Provider mode.
+
 .PARAMETER LoadMasterApiPort
     LoadMaster API port for WUG push or reconciliation. Default: 443.
 .PARAMETER WUGRestCredentialId
@@ -77,7 +81,7 @@
 .PARAMETER AzureTarget
     Azure tenant ID for runner reporting; Azure runner push is not supported.
 .PARAMETER AzureSubscriptionFilter
-    Optional subscription ID or name for Azure runner reporting.
+    Optional subscription ID or name for Azure Provider or Runner mode.
 .PARAMETER GCPTarget
     GCP project IDs for runner reporting; GCP runner push is not supported.
 .PARAMETER OCITarget
@@ -152,6 +156,8 @@
     Redfish BMC targets for Runner mode.
 .PARAMETER UniFiTarget
     UniFi console targets for Runner mode.
+.PARAMETER UniFiMaxDevicesPerSite
+    Maximum UniFi devices per site for monitor planning in Provider or Runner mode.
 
 .PARAMETER IncludeProtect
     Include UniFi Protect devices in a scheduled UniFi discovery.
@@ -240,6 +246,14 @@ param(
 
     [Parameter(ParameterSetName = 'Register')]
     [string[]]$Target,
+
+    [Parameter(ParameterSetName = 'Register')]
+    [ValidateRange(1, 65535)]
+    [int]$ApiPort,
+
+    [Parameter(ParameterSetName = 'Register')]
+    [ValidateRange(1, 2147483647)]
+    [int]$UniFiMaxDevicesPerSite,
 
     [Parameter(ParameterSetName = 'Register')]
     [ValidateRange(1, 65535)]
@@ -628,6 +642,26 @@ if ($Mode -eq 'WUGAction') {
 # ============================================================================
 $loadMasterWUGAction = $Mode -eq 'Provider' -and $Provider -eq 'LoadMaster' -and
     $Action -in @('ReconcileHealth', 'PushToWUG', 'DashboardAndPush')
+if ($PSBoundParameters.ContainsKey('ApiPort') -and
+    ($Mode -ne 'Provider' -or $Provider -notin @('Docker', 'F5', 'Fortinet', 'LoadMaster', 'Nutanix', 'Proxmox', 'Redfish', 'UniFi', 'VMware'))) {
+    throw '-ApiPort requires a Provider with an API port.'
+}
+if ($PSBoundParameters.ContainsKey('ApiPort') -and $PSBoundParameters.ContainsKey('LoadMasterApiPort')) {
+    throw 'Specify either -ApiPort or -LoadMasterApiPort, not both.'
+}
+if ($PSBoundParameters.ContainsKey('AzureSubscriptionFilter') -and
+    -not (($Mode -eq 'Provider' -and $Provider -eq 'Azure') -or $Mode -eq 'Runner')) {
+    throw '-AzureSubscriptionFilter requires Azure Provider or Runner mode.'
+}
+if ($PSBoundParameters.ContainsKey('UniFiMaxDevicesPerSite') -and
+    -not (($Mode -eq 'Provider' -and $Provider -eq 'UniFi') -or
+        ($Mode -eq 'Runner' -and $RunnerProviders -contains 'UniFi'))) {
+    throw '-UniFiMaxDevicesPerSite requires UniFi to be explicitly selected.'
+}
+$strictProviderPush = $Mode -eq 'Provider' -and $Provider -in @(
+    'AWS', 'Azure', 'Bigleaf', 'GCP', 'Linux', 'NetworkNeighbors', 'Nutanix',
+    'NvidiaSmi', 'OCI', 'Proxmox', 'Redfish', 'VMware', 'WindowsAttributes', 'WindowsDiskIO'
+) -and $Action -in @('PushToWUG', 'DashboardAndPush')
 if ($Action -eq 'ReconcileHealth' -or $loadMasterWUGAction) {
     if ($Mode -ne 'Provider' -or $Provider -ne 'LoadMaster' -or $AuthMethod -ne 'Password' -or
         -not $Target -or -not $WUGRestCredentialId -or $Target.Count -ne @($WUGRestCredentialId).Count -or
@@ -753,9 +787,17 @@ if ($Mode -eq 'Provider') {
         $scriptArgs += " -Action $Action"
     }
     if ($loadMasterWUGAction) {
-        $scriptArgs += " -ApiPort $LoadMasterApiPort -WUGRestCredentialId $($WUGRestCredentialId -join ',')"
+        $scriptArgs += " -WUGRestCredentialId $($WUGRestCredentialId -join ',')"
     }
-    if ($Provider -in @('AWS', 'Nutanix', 'VMware') -and $Action -in @('PushToWUG', 'DashboardAndPush')) {
+    if ($PSBoundParameters.ContainsKey('ApiPort')) { $scriptArgs += " -ApiPort $ApiPort" }
+    elseif ($loadMasterWUGAction) { $scriptArgs += " -ApiPort $LoadMasterApiPort" }
+    if ($Provider -eq 'Azure' -and $AzureSubscriptionFilter) {
+        $scriptArgs += " -SubscriptionFilter '$($AzureSubscriptionFilter.Replace("'", "''"))'"
+    }
+    if ($Provider -eq 'UniFi' -and $PSBoundParameters.ContainsKey('UniFiMaxDevicesPerSite')) {
+        $scriptArgs += " -MaxDevicesPerSite $UniFiMaxDevicesPerSite"
+    }
+    if ($strictProviderPush) {
         $scriptArgs += ' -RequireCompletePush'
     }
     if ($WUGServer) {
@@ -811,6 +853,7 @@ if ($Mode -eq 'Provider') {
         }
         else {
             Write-Host '  Loading DiscoveryHelpers and switching to LocalMachine scope...' -ForegroundColor DarkGray
+            $previousPopulateScope = $env:WUG_VAULT_SCOPE
             . (Join-Path $discoveryDir 'DiscoveryHelpers.ps1')
             Set-DiscoveryVaultScope -Scope LocalMachine
 
@@ -821,6 +864,8 @@ if ($Mode -eq 'Provider') {
 
             $vaultArgs = @{ Action = 'None' }
             if ($Target)     { $vaultArgs['Target']     = $Target }
+            if ($PSBoundParameters.ContainsKey('ApiPort')) { $vaultArgs['ApiPort'] = $ApiPort }
+            if ($Provider -eq 'Azure' -and $AzureSubscriptionFilter) { $vaultArgs['SubscriptionFilter'] = $AzureSubscriptionFilter }
             if ($WUGServer)  { $vaultArgs['WUGServer']  = $WUGServer }
             if ($IncludeProtect) { $vaultArgs['IncludeProtect'] = $true }
             if ($UseSeparateProtectKey) { $vaultArgs['UseSeparateProtectKey'] = $true }
@@ -836,7 +881,8 @@ if ($Mode -eq 'Provider') {
                     $vaultArgs['AuthMethod'] = $AuthMethod
                 }
             }
-            & $providerScripts[$Provider] @vaultArgs
+            try { & $providerScripts[$Provider] @vaultArgs }
+            finally { $env:WUG_VAULT_SCOPE = $previousPopulateScope }
 
             Write-Host ''
             Write-Host '  Vault populated. Registering task as SYSTEM...' -ForegroundColor Green
@@ -880,6 +926,7 @@ elseif ($Mode -eq 'Runner') {
         $scriptArgs += " -$name $quoted"
     }
     if ($PSBoundParameters.ContainsKey('DockerApiPort')) { $scriptArgs += " -DockerApiPort $DockerApiPort" }
+    if ($PSBoundParameters.ContainsKey('UniFiMaxDevicesPerSite')) { $scriptArgs += " -UniFiMaxDevicesPerSite $UniFiMaxDevicesPerSite" }
     if ($LoadMasterAuthMethod) { $scriptArgs += " -LoadMasterAuthMethod $LoadMasterAuthMethod" }
     if ($IncludeProtect) { $scriptArgs += ' -IncludeProtect' }
     if ($UseSeparateProtectKey) { $scriptArgs += ' -UseSeparateProtectKey' }
@@ -970,7 +1017,7 @@ try {
     } catch {}
 }
 
-$(if ($UseSystemVault) { "`$env:WUG_VAULT_SCOPE = 'LocalMachine'" } elseif ($loadMasterWUGAction) { "`$env:WUG_VAULT_SCOPE = 'CurrentUser'" })
+`$env:WUG_VAULT_SCOPE = '$(if ($UseSystemVault) { 'LocalMachine' } else { 'CurrentUser' })'
 Write-Host ''
 Write-Host '=== Discovery Scheduled Task ==='
 Write-Host 'Task     : ${TaskName}'
@@ -1026,10 +1073,20 @@ else {
         if ($Mode -eq 'Provider' -and $Target) { $runnerParts.Add("Target=$($Target -join ',')") }
         if ($Mode -eq 'Provider' -and $Action) { $runnerParts.Add("Action=$Action") }
         if ($loadMasterWUGAction) {
-            $runnerParts.Add("ApiPort=$LoadMasterApiPort")
             $runnerParts.Add("WUGRestCredentialId=$($WUGRestCredentialId -join ',')")
         }
-        if ($Mode -eq 'Provider' -and $Provider -in @('AWS', 'Nutanix', 'VMware') -and $Action -in @('PushToWUG', 'DashboardAndPush')) {
+        if ($Mode -eq 'Provider' -and $PSBoundParameters.ContainsKey('ApiPort')) { $runnerParts.Add("ApiPort=$ApiPort") }
+        elseif ($loadMasterWUGAction) { $runnerParts.Add("ApiPort=$LoadMasterApiPort") }
+        if ($Mode -eq 'Provider' -and $Provider -eq 'Azure' -and $AzureSubscriptionFilter) {
+            $json = ConvertTo-Json -InputObject $AzureSubscriptionFilter -Compress
+            $encodedValue = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($json))
+            $runnerParts.Add("SubscriptionFilter:json64=$encodedValue")
+        }
+        if ($PSBoundParameters.ContainsKey('UniFiMaxDevicesPerSite')) {
+            $limitName = if ($Mode -eq 'Provider') { 'MaxDevicesPerSite' } else { 'UniFiMaxDevicesPerSite' }
+            $runnerParts.Add("$limitName=$UniFiMaxDevicesPerSite")
+        }
+        if ($strictProviderPush) {
             $runnerParts.Add('RequireCompletePush=true')
         }
         if ($OutputPath) {
@@ -1079,7 +1136,7 @@ else {
         $runnerParts.Add("NonInteractive=true")
         $runnerScriptArgs = $runnerParts -join ';'
 
-        $vaultArg = if ($UseSystemVault) { ' -VaultScope LocalMachine' } elseif ($loadMasterWUGAction) { ' -VaultScope CurrentUser' } else { '' }
+        $vaultArg = if ($UseSystemVault) { ' -VaultScope LocalMachine' } else { ' -VaultScope CurrentUser' }
         $wrapperArgs = "-NoProfile -NonInteractive -ExecutionPolicy $ExecutionPolicy -File `"$taskRunner`" -Script `"$scriptPath`" -ScriptArgs `"$runnerScriptArgs`" -LogDir `"$logDir`" -TaskName `"$TaskName`"$vaultArg"
     }
 }
@@ -1216,9 +1273,7 @@ if ($registered) {
         $runArgs = @{}
         $previousVaultScope = $env:WUG_VAULT_SCOPE
         try {
-            if ($loadMasterWUGAction) {
-                $env:WUG_VAULT_SCOPE = if ($UseSystemVault) { 'LocalMachine' } else { 'CurrentUser' }
-            }
+            $env:WUG_VAULT_SCOPE = if ($UseSystemVault) { 'LocalMachine' } else { 'CurrentUser' }
             if ($Mode -eq 'Provider') {
                 if ($Target) {
                     # Azure/OCI accept a single string via alias; all others accept string[]
@@ -1227,10 +1282,13 @@ if ($registered) {
                 }
                 if ($Action)     { $runArgs['Action']     = $Action }
                 if ($loadMasterWUGAction) {
-                    $runArgs['ApiPort'] = $LoadMasterApiPort
                     $runArgs['WUGRestCredentialId'] = $WUGRestCredentialId
                 }
-                if ($Provider -in @('AWS', 'Nutanix', 'VMware') -and $Action -in @('PushToWUG', 'DashboardAndPush')) {
+                if ($PSBoundParameters.ContainsKey('ApiPort')) { $runArgs['ApiPort'] = $ApiPort }
+                elseif ($loadMasterWUGAction) { $runArgs['ApiPort'] = $LoadMasterApiPort }
+                if ($Provider -eq 'Azure' -and $AzureSubscriptionFilter) { $runArgs['SubscriptionFilter'] = $AzureSubscriptionFilter }
+                if ($Provider -eq 'UniFi' -and $PSBoundParameters.ContainsKey('UniFiMaxDevicesPerSite')) { $runArgs['MaxDevicesPerSite'] = $UniFiMaxDevicesPerSite }
+                if ($strictProviderPush) {
                     $runArgs['RequireCompletePush'] = $true
                 }
                 if ($WUGServer)  { $runArgs['WUGServer']  = $WUGServer }
@@ -1276,12 +1334,13 @@ if ($registered) {
                 }
                 foreach ($name in $configDriftOptions.Keys) { $runArgs[$name] = $configDriftOptions[$name].Value }
                 if ($PSBoundParameters.ContainsKey('DockerApiPort')) { $runArgs.DockerApiPort = $DockerApiPort }
+                if ($PSBoundParameters.ContainsKey('UniFiMaxDevicesPerSite')) { $runArgs.UniFiMaxDevicesPerSite = $UniFiMaxDevicesPerSite }
                 if ($LoadMasterAuthMethod) { $runArgs.LoadMasterAuthMethod = $LoadMasterAuthMethod }
                 & $runnerScript @runArgs
             }
         }
         finally {
-            if ($loadMasterWUGAction) { $env:WUG_VAULT_SCOPE = $previousVaultScope }
+            $env:WUG_VAULT_SCOPE = $previousVaultScope
             Stop-Transcript | Out-Null
         }
 
@@ -1313,8 +1372,8 @@ if ($registered) {
 # SIG # Begin signature block
 # MIImiAYJKoZIhvcNAQcCoIImeTCCJnUCAQExDzANBglghkgBZQMEAgEFADB5Bgor
 # BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCBUjXlpTcP4UNhO
-# XZBqSCMZ7aaR61E1dJ5lu49fPzMDXaCCH5owggWNMIIEdaADAgECAhAOmxiO+dAt
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCAj6GJ0+HKQH1I/
+# BbWppfeRmImUlep55DQL15UQ0qutqaCCH5owggWNMIIEdaADAgECAhAOmxiO+dAt
 # 5+/bUOIIQBhaMA0GCSqGSIb3DQEBDAUAMGUxCzAJBgNVBAYTAlVTMRUwEwYDVQQK
 # EwxEaWdpQ2VydCBJbmMxGTAXBgNVBAsTEHd3dy5kaWdpY2VydC5jb20xJDAiBgNV
 # BAMTG0RpZ2lDZXJ0IEFzc3VyZWQgSUQgUm9vdCBDQTAeFw0yMjA4MDEwMDAwMDBa
@@ -1487,34 +1546,34 @@ if ($registered) {
 # Z28gTGltaXRlZDErMCkGA1UEAxMiU2VjdGlnbyBQdWJsaWMgQ29kZSBTaWduaW5n
 # IENBIFIzNgIQB5zg5NEUf4XNOXPPdi036zANBglghkgBZQMEAgEFAKCBhDAYBgor
 # BgEEAYI3AgEMMQowCKACgAChAoAAMBkGCSqGSIb3DQEJAzEMBgorBgEEAYI3AgEE
-# MBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCCg
-# XaJsnEX55bKU/cndviu7oKslAlae7ts5Y8cXn79cEDANBgkqhkiG9w0BAQEFAASC
-# AgB2Ktxl7bP6n918cNCw5lQ83Ee7qtkga1yGVBDOe8iE3zcFIgL3XyU2b1w8Wotc
-# nNTf+xV7ARyXzsYWk+w5BHmhIhHmHGDxxnihQdDF8ePb5X702pFU46wtVAH1sLaP
-# PfKp6oFasr0qCyTl4KdOc7aqUfYpHVfL4H+Y9pdZlCZw/IgMLR7nCGsRD0HV/bUJ
-# FzAlILoH6VQSUhTn7mqwHijTKo5rMi/z/Kg3La6WiCCMv37pnpPL+JvZm0l1gEN7
-# t/mHlXg3Cxdw+V8ZQkliqxvBuUQXp0pryZeL42wjejZ9XHJTdFx6+i7gOSVGhWGh
-# DjQtn1sjwFQFQRFykJJS/vsFC4IwlVkxvftBAFOsesfz4517GYbajwUgwJ/HdquI
-# HsOQGdkOsuBeDC+8NpTMbfSAYucAq+F/MXF3RpfiqFkVfGjeTTBHfpJOiVDh/N6f
-# S//kWpU8k7UNtTTS2leiBbO8ye2TvOFXZN4t/7d0h4yucbkOX8U6gSbhlguvWXtD
-# av5gKTiLwTMr9yJIlS/D/96gqd7Qx0Mhrbnk/pHhtoBIRPq5V7pLhOi7mIGPhWK8
-# 98NWGitXTsrO9lAbJxA0FRcPYkqPg4JsJh/IKg5PTp3/wuLsO7ndWgON4v1hK3kJ
-# x2klZLf9CKfTJufATC3RgpGCXcQYmbTQyKQbd0F5opUhRqGCAyYwggMiBgkqhkiG
+# MBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCA1
+# SwKwH0W28880oJUSi2r2LDmuYWX2QhsALatX4205UDANBgkqhkiG9w0BAQEFAASC
+# AgC/Ra8neWopRXgztM7veaFbui7HCjU1f/MMtJCJVXtJJ5MzGzNGNEFC4Ec/3ph8
+# H0z+QplzWADYBUa52XCS8uNRNhjOk9Rw7EL4w4Ex+2EAer+EwgJ89Br/zQDznn0A
+# eipt29FqnIMd/bnhxSWJ5YXUoMkuvX7uraCB1YTxpIjd2TFc31Y2x3VQgqTlOdIS
+# /EiZI/F1pAor/0es9K9jKRKKAz6i5VelstrSd5pXU4f7HWFXQxFuHIT1d1q8PyhU
+# yOwUPZI2zbdUalf2F1UxZmWdm7jHcRIsRxlrM3KDcJDcstPcB/dLdRJamkaSJ2QA
+# EnodgXd1IY8DoiB2UlcJ6xwkDk5CnF/qwkhC9iRS/fMpUqNzi5os0EkpnRtbWKqN
+# KcCmT9VU2OACKP49IcZhuZPayfS8cipSdHNZIqNzI8WqtV8WtRURh3GDZftauj/Q
+# gFFC7IO+nbCcDf8oqSp4NGwomN/VxwZL33O/fKQ2sLz5gNCh+QqX8dsgT11SZssG
+# uzUcRLLBqFy+p+5g13/3+Aj14JI45rs/j1/10eXnfF6z2D3SfpXYwRgYbIYLx7It
+# 64VvDv4X5E0UV8rI5cyIlL6vHHIuesujWBzq4OpQb6On4dsopCX2si6n1AiHsou4
+# 8BeQ8XNHnUCc8tuFjNvHQC6HgkuGSgRS1M98DKsSN9TZwqGCAyYwggMiBgkqhkiG
 # 9w0BCQYxggMTMIIDDwIBATB9MGkxCzAJBgNVBAYTAlVTMRcwFQYDVQQKEw5EaWdp
 # Q2VydCwgSW5jLjFBMD8GA1UEAxM4RGlnaUNlcnQgVHJ1c3RlZCBHNCBUaW1lU3Rh
 # bXBpbmcgUlNBNDA5NiBTSEEyNTYgMjAyNSBDQTECEAhP3DNPfkVO28MPj/mSGDUw
 # DQYJYIZIAWUDBAIBBQCgaTAYBgkqhkiG9w0BCQMxCwYJKoZIhvcNAQcBMBwGCSqG
-# SIb3DQEJBTEPFw0yNjEyMDEwMTE4MDVaMC8GCSqGSIb3DQEJBDEiBCA9w03ZxTZU
-# R2Q4Lweus/dSVN4x/WN09vITK9hz2B2tRDANBgkqhkiG9w0BAQEFAASCAgCD890O
-# dAWsFGj18zZbPOsmhkBmo0POCi3V3dNBURBCX2ifOVrSptHA9bbG9UueGeniybsf
-# 4rFQ8vwYkqeD2W5F/kCGHG1QFUgQ8V5ljE54dDvT0I5O9hZFolD11If8U5hhX8vb
-# MgiNdQuIe5uJ6kmnlRwadeTRco2i3CqAyuIkOn7uafmWZbPzz8c4tUuD3uBj/Zk9
-# VvozSyq8QfIjWwVxC+GMKvR2cXZfd0U/m047G3Gyc/dWb+y1yPYoi6G/IHZv1v/i
-# Pfh7nAIYvGpouqSJQ4Trl+CsPp+nJFQexJ5OEaawJwtspImcKukC+GijVrI+oOI2
-# fnPahwPZY8D//0XZquAUYX2BrMqhS0CxBZ05aq2ajjC+piA/Aw5oUR37T/inr2ZH
-# y8gvyR7AtO2T7t8IgPzLS2JXIQzi8247OOIbu8MoITNPzx1FD0ThufSa7x2IK5I5
-# cRI9OSH8TQkhzzFYRFJhkAuPUcez0Cz4WQUAFWZ2+0NGMBz0UZW31xA8LYVXB5U9
-# H7vj98eMIw9DPyIOBBwWhuF4OKE1SuncEYexzM6ChY+zeHLOmigUEepWP+FuVtKX
-# chSqtg27YQJH6UxM3qE+JD8pnWmIHZe9CIEORADHUmVTMZkLwYO7E2f8ZMy5IJ2f
-# /Lz9eTXDmuQn+5rHWjPujyby+NFiBpKRQvsdOg==
+# SIb3DQEJBTEPFw0yNjEyMDEwMTQ1NDlaMC8GCSqGSIb3DQEJBDEiBCCHiIf6s5u4
+# EW/dBKtOv4jxy45DsrbKuKcstbkRufEu8DANBgkqhkiG9w0BAQEFAASCAgCfaFLF
+# WzTGrxxIo0IlhPmiQHhy20bEy7vsRkqfYiDnui/3ZRsAhI3rhBNMYAiK4Qqy9f4l
+# cVMWwNtflyBovJvt5ZC2OqBUsQv7x1uURWKn8Wzg+nDutZyNOadCs5LzMOxSAJiU
+# 2UpFqfqmcqKD573HsSZ9ixT5Ue+LjN+6X0I5EJUQoM7TLkH5trqNTfjHWGtp84H2
+# fil7kvj7hxUAyBLo7gX8F+DEdBoUTJjjJEqjdR8PKrPC66TXLLzNR3V7oaDSNDEy
+# KqfirokYLlCvqYYDUCq2OQyz/e0dYLLm4PH4XKfQ3OcafKj6DD3zws5t2df0oxHp
+# M9uyL3/6ILheokN2zMPcteiRAMy31WHmVXdf+sLGWPnkako4L2BnNdMRW7E1ST/z
+# agCIBiD6HW/mZhxlEJf1KWnXB4MrEl73cj0UlUV5llf8Dr808gSjEuZajFXLwAkG
+# uLrIsAANaOcwM5+HJDy0DEn8LHwszXYsURurUaG2xEPaYOaK0bdFEx2gCi1JCkev
+# syHv7uvRPmKJxyPY/H4Ind6/EnQ7iQMgHEI0YeZHLem+5LYqwbN5bf7kCgTtyiTn
+# YpBraGhIhONgSJZRrNiIxbA8TCjD/0fQQCTsFLICDm8JRMxH01bAJ45umxRk/oZK
+# KZDUC+T8xq+krLUfp/XjwTIfVs9FOFHWXsvcWA==
 # SIG # End signature block

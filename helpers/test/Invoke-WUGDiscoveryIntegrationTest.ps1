@@ -1481,6 +1481,64 @@ function Sync-WUGDiscoveryMonitorAssignments {
     }
 
     $scheduler = Join-Path $discovery 'Register-DiscoveryScheduledTask.ps1'
+    & {
+        $ast = Get-TestAst (Join-Path $discovery 'Setup-NvidiaSmi-Discovery.ps1')
+        $function = $ast.Find({
+            param($node)
+            $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Get-NvidiaSmiResolvedSshSettings'
+        }, $true)
+        . ([scriptblock]::Create($function.Extent.Text))
+        . (Join-Path $discovery 'DiscoveryHelpers.ps1')
+        function Get-DiscoveryCredential { [CmdletBinding()] param($Name) return $script:nvidiaVaultFixture }
+        $VaultName = 'NvidiaSmi.Ssh'; $NonInteractive = $true; $Action = 'Dashboard'
+        $SshUsername = ''; $SshPassword = ''; $SshSecurePassword = $null; $SshKeyFile = ''; $SshPort = 22; $TimeoutSeconds = 10
+        foreach ($script:nvidiaVaultFixture in @('user|password|with-pipe', @{ Username = 'user'; Password = 'password|with-pipe' })) {
+            $settings = Get-NvidiaSmiResolvedSshSettings
+            Assert-True ($settings.Username -eq 'user' -and $settings.Password -eq 'password|with-pipe') 'NvidiaSmi rejected or changed a supported vault credential.'
+        }
+        $script:nvidiaVaultFixture = @{ Username = 'user'; KeyFile = 'fixture-key' }
+        $settings = Get-NvidiaSmiResolvedSshSettings
+        Assert-True ($settings.Username -eq 'user' -and $settings.KeyFile -eq 'fixture-key') 'NvidiaSmi lost an existing SSH key bundle.'
+        $script:nvidiaVaultFixture = 'invalid'
+        $blocked = $false
+        try { Get-NvidiaSmiResolvedSshSettings | Out-Null } catch { $blocked = $_.Exception.Message -match 'Invalid SSH credential format' }
+        Assert-True $blocked 'NvidiaSmi accepted a malformed vault secret.'
+        Remove-Variable nvidiaVaultFixture -Scope Script
+    }
+    Write-Output 'PASS: NvidiaSmi accepts resolver credentials and legacy SSH bundles'
+
+    $unifiSetupDir = Join-Path $fixture 'unifi-setup'
+    $null = New-Item -ItemType Directory -Path $unifiSetupDir
+    Microsoft.PowerShell.Management\Copy-Item -LiteralPath (Join-Path $discovery 'Setup-UniFi-Discovery.ps1') -Destination $unifiSetupDir
+    [IO.File]::WriteAllText((Join-Path $unifiSetupDir 'DiscoveryProvider-UniFi.ps1'), '# fixture')
+    [IO.File]::WriteAllText((Join-Path $unifiSetupDir 'DiscoveryHelpers.ps1'), @'
+function Resolve-DiscoveryCredential { param($Name, $CredType, $ProviderLabel, $NonInteractive) 'fixture-key' }
+function Invoke-Discovery {
+    param($ProviderName, $Target, $ApiPort, $Credential, $Options, $IgnoreCertErrors)
+    [pscustomobject]@{
+        Name = 'fixture'; ItemType = 'ActiveMonitor'; UniFiInventoryRows = @([pscustomobject]@{ Type = 'Device'; Insight = '' })
+        UniFiAdoptedDevices = @(); UniFiMonitorLimitSites = @($global:UniFiLimitFixture)
+    }
+}
+function Connect-WUGDiscoveryServer { param($WUGServer, $WUGCredential) throw 'fixture reached WUG connection' }
+'@)
+    & {
+        function Import-Module { [CmdletBinding()] param($Name, [switch]$Force) }
+        foreach ($limited in @($true, $false)) {
+            $global:UniFiLimitFixture = if ($limited) { @('site-one') } else { @() }
+            $message = ''
+            try {
+                & (Join-Path $unifiSetupDir 'Setup-UniFi-Discovery.ps1') -Target 'fixture' -Action PushToWUG `
+                    -NonInteractive -AllowApiKeyInMonitorLibrary -OutputPath $output
+            }
+            catch { $message = $_.Exception.Message }
+            if ($limited) { Assert-True ($message -match 'monitor limit.*exceeded') 'UniFi did not reject a truncated plan before WUG operations.' }
+            else { Assert-True ($message -match 'fixture reached WUG connection') 'UniFi rejected a complete plan before WUG connection.' }
+        }
+    }
+    Remove-Variable UniFiLimitFixture -Scope Global
+    Write-Output 'PASS: UniFi rejects truncated plans and accepts complete plans before WUG connection'
+
     $global:WUGDiscoveryTestRegistered = $false
     $blocked = $false
     try { & $scheduler -Mode Provider -Provider UniFi -Target 'example.local' -Action PushToWUG -OutputPath $output -ErrorAction Stop }
@@ -1491,7 +1549,7 @@ function Sync-WUGDiscoveryMonitorAssignments {
     foreach ($part in @('IncludeProtect=true', 'UseSeparateProtectKey=true', 'AllowApiKeyInMonitorLibrary=true')) {
         Assert-True ($global:WUGDiscoveryTestTaskArguments.Contains($part)) "Scheduler omitted $part."
     }
-    foreach ($provider in @('AWS', 'Nutanix', 'VMware')) {
+    foreach ($provider in @('AWS', 'Azure', 'Bigleaf', 'GCP', 'Linux', 'NetworkNeighbors', 'Nutanix', 'NvidiaSmi', 'OCI', 'Proxmox', 'Redfish', 'VMware', 'WindowsAttributes', 'WindowsDiskIO')) {
         & $scheduler -Mode Provider -Provider $provider -Target 'target' -Action PushToWUG -OutputPath $output
         Assert-True ($global:WUGDiscoveryTestTaskArguments.Contains('RequireCompletePush=true')) "Scheduler omitted strict completeness for $provider."
         & $scheduler -Mode Provider -Provider $provider -Target 'target' -Action PushToWUG -OutputPath $output -UseEncodedCommand
@@ -2546,7 +2604,7 @@ function Export-DiscoveryPlan {
     [IO.File]::WriteAllText((Join-Path $setupDir 'DiscoveryHelpers.ps1'), $exportFunction.Extent.Text)
     $stub = @(
         '[CmdletBinding()]'
-        'param([string[]]$Target,[int]$ApiPort=2375,[string]$Action,[string]$OutputPath,[string]$PlanOutputPath,[switch]$NonInteractive,[switch]$IncludeProtect,[switch]$UseSeparateProtectKey,[switch]$AllowApiKeyInMonitorLibrary,[switch]$SkipDashboardDeployment,[switch]$RequireCompletePush,[string]$WUGServer,[string[]]$RequiredVpnTunnels,[string[]]$RequiredHaMembers,[string[]]$RequiredLicenseStatuses)'
+        'param([string[]]$Target,[int]$ApiPort=2375,[int]$MaxDevicesPerSite=100,[string]$Action,[string]$OutputPath,[string]$PlanOutputPath,[switch]$NonInteractive,[switch]$IncludeProtect,[switch]$UseSeparateProtectKey,[switch]$AllowApiKeyInMonitorLibrary,[switch]$SkipDashboardDeployment,[switch]$RequireCompletePush,[string]$WUGServer,[string[]]$RequiredVpnTunnels,[string[]]$RequiredHaMembers,[string[]]$RequiredLicenseStatuses)'
         'if (-not $NonInteractive) { throw "Expected non-interactive" }'
         '$provider = (Split-Path -Leaf $MyInvocation.MyCommand.Path) -replace "^Setup-|-Discovery\.ps1$",""'
         '$deploymentProviders = @("AWS","Azure","Bigleaf","CiscoWLC","CUCM","Docker","F5","Fortinet","GCP","HyperV","MSCluster","MSSQL","Nutanix","NvidiaSmi","OCI","Proxmox","VMware","WindowsAttributes","WindowsDiskIO")'
@@ -2558,7 +2616,9 @@ function Export-DiscoveryPlan {
         '$null = New-Item -ItemType Directory -Path $OutputPath -Force'
         '$extension = if ($Action -in @("Dashboard","DashboardAndPush")) { "html" } else { "json" }'
         'Set-Content -LiteralPath (Join-Path $OutputPath "result.$extension") -Value ($Target -join ",")'
-        'if ((Split-Path -Leaf $MyInvocation.MyCommand.Path) -eq "Setup-Docker-Discovery.ps1") { Set-Content -LiteralPath (Join-Path $OutputPath "port.txt") -Value $ApiPort }'
+        'Set-Content -LiteralPath (Join-Path $OutputPath "port.txt") -Value $ApiPort'
+        'if ((Split-Path -Leaf $MyInvocation.MyCommand.Path) -eq "Setup-UniFi-Discovery.ps1") { Set-Content -LiteralPath (Join-Path $OutputPath "unifi-limit.txt") -Value $MaxDevicesPerSite }'
+        'Set-Content -LiteralPath (Join-Path $OutputPath "scope.txt") -Value $env:WUG_VAULT_SCOPE'
         'if ($Action -in @("PushToWUG","DashboardAndPush")) { Set-Content -LiteralPath (Join-Path $OutputPath "push.txt") -Value "$Action|$AllowApiKeyInMonitorLibrary|$WUGServer" }'
         'if ($RequireCompletePush) { Set-Content -LiteralPath (Join-Path $OutputPath "strict.txt") -Value "true" }'
         'if ($RequiredVpnTunnels -or $RequiredHaMembers -or $RequiredLicenseStatuses) { Set-Content -LiteralPath (Join-Path $OutputPath "requirements.txt") -Value (($RequiredVpnTunnels -join ",") + "|" + ($RequiredHaMembers -join ",") + "|" + ($RequiredLicenseStatuses -join ",")) }'
@@ -2663,6 +2723,144 @@ function Get-Date {
     Write-Output 'PASS: same-second scheduler logs remain distinct'
 
     Microsoft.PowerShell.Management\Copy-Item -LiteralPath $wrapperPath -Destination (Join-Path $setupDir 'Invoke-DiscoveryTask.ps1')
+    $previousFixtureScope = $env:WUG_VAULT_SCOPE
+    try {
+        foreach ($mode in @('Provider', 'Runner')) {
+            foreach ($method in @('wrapper', 'encoded', 'runnow')) {
+                $caseOutput = Join-Path $fixture "scope-$mode-$method"
+                $env:WUG_VAULT_SCOPE = 'CurrentUser'
+                $arguments = @{ Mode = $mode; OutputPath = $caseOutput; UseSystemVault = $true; SkipVaultPopulate = $true }
+                if ($mode -eq 'Provider') {
+                    $arguments.Provider = 'UniFi'; $arguments.Target = 'fixture'; $arguments.Action = 'Dashboard'
+                    $arguments.ApiPort = 8443; $arguments.UniFiMaxDevicesPerSite = 250
+                }
+                else {
+                    $arguments.RunnerProviders = @('UniFi'); $arguments.UniFiTarget = @('fixture'); $arguments.UniFiMaxDevicesPerSite = 250
+                }
+                if ($method -eq 'encoded') { $arguments.UseEncodedCommand = $true }
+                if ($method -eq 'runnow') { $arguments.RunNow = $true }
+                & $fixtureScheduler @arguments
+                Assert-True ($env:WUG_VAULT_SCOPE -eq 'CurrentUser') "Scheduler changed caller vault scope for $mode/$method."
+                if ($method -ne 'runnow') {
+                    $stdout = Join-Path $fixture "scope-$mode-$method-out.txt"
+                    $stderr = Join-Path $fixture "scope-$mode-$method-err.txt"
+                    $process = Start-Process -FilePath 'powershell.exe' -ArgumentList $global:WUGDiscoveryTestTaskArguments `
+                        -RedirectStandardOutput $stdout -RedirectStandardError $stderr -Wait -PassThru -NoNewWindow
+                    if ($process.ExitCode -ne 0) { throw "Scope fixture $mode/$method failed: $(Get-Content -LiteralPath $stderr -Raw)" }
+                }
+                $scopeFiles = @(Get-ChildItem -LiteralPath $caseOutput -Filter 'scope.txt' -File -Recurse)
+                $limitFiles = @(Get-ChildItem -LiteralPath $caseOutput -Filter 'unifi-limit.txt' -File -Recurse)
+                Assert-True ($scopeFiles.Count -eq 1 -and (Get-Content -LiteralPath $scopeFiles[0].FullName -Raw).Trim() -eq 'LocalMachine') "Wrong vault scope for $mode/$method."
+                Assert-True ($limitFiles.Count -eq 1 -and (Get-Content -LiteralPath $limitFiles[0].FullName -Raw).Trim() -eq '250') "Missing UniFi limit for $mode/$method."
+                if ($mode -eq 'Provider') {
+                    $portFiles = @(Get-ChildItem -LiteralPath $caseOutput -Filter 'port.txt' -File -Recurse)
+                    Assert-True ($portFiles.Count -eq 1 -and (Get-Content -LiteralPath $portFiles[0].FullName -Raw).Trim() -eq '8443') "Missing provider port for $method."
+                }
+            }
+        }
+        $env:WUG_VAULT_SCOPE = 'LocalMachine'
+        $currentUserOutput = Join-Path $fixture 'scope-current-user'
+        & $fixtureScheduler -Mode Provider -Provider F5 -Target 'fixture' -Action Dashboard -OutputPath $currentUserOutput -RunNow
+        Assert-True ((Get-Content -LiteralPath (Join-Path $currentUserOutput 'scope.txt') -Raw).Trim() -eq 'CurrentUser' -and
+            $env:WUG_VAULT_SCOPE -eq 'LocalMachine') 'CurrentUser RunNow did not select and restore vault scope.'
+        $env:WUG_VAULT_SCOPE = 'CurrentUser'
+        $failed = $false
+        try {
+            & $fixtureScheduler -Mode Provider -Provider F5 -Target 'failed' -Action Dashboard -OutputPath (Join-Path $fixture 'scope-failure') `
+                -UseSystemVault -SkipVaultPopulate -RunNow
+        }
+        catch { $failed = $_.Exception.Message -match 'Fixture discovery failed' }
+        Assert-True ($failed -and $env:WUG_VAULT_SCOPE -eq 'CurrentUser') 'RunNow did not restore vault scope after failure.'
+    }
+    finally { $env:WUG_VAULT_SCOPE = $previousFixtureScope }
+    Write-Output 'PASS: provider ports, UniFi limits and vault scope across scheduler paths'
+
+    foreach ($method in @('wrapper', 'encoded', 'runnow')) {
+        $azureProviderOutput = Join-Path $fixture "azure-provider-$method"
+        $arguments = @{ Mode = 'Provider'; Provider = 'Azure'; Target = @('tenant-a'); AzureSubscriptionFilter = "sub 'one'"; Action = 'Dashboard'; OutputPath = $azureProviderOutput }
+        if ($method -eq 'encoded') { $arguments.UseEncodedCommand = $true }
+        if ($method -eq 'runnow') { $arguments.RunNow = $true }
+        & $fixtureScheduler @arguments
+        if ($method -ne 'runnow') {
+            $stdout = Join-Path $fixture "azure-provider-$method-out.txt"
+            $stderr = Join-Path $fixture "azure-provider-$method-err.txt"
+            $process = Start-Process -FilePath 'powershell.exe' -ArgumentList $global:WUGDiscoveryTestTaskArguments `
+                -RedirectStandardOutput $stdout -RedirectStandardError $stderr -Wait -PassThru -NoNewWindow
+            if ($process.ExitCode -ne 0) { throw "Azure provider $method failed: $(Get-Content -LiteralPath $stderr -Raw)" }
+        }
+        Assert-True ((Get-Content -LiteralPath (Join-Path $azureProviderOutput 'result.html') -Raw).Trim() -eq 'tenant-a' -and
+            (Get-Content -LiteralPath (Join-Path $azureProviderOutput 'subscription.txt') -Raw).Trim() -eq "sub 'one'") "Azure provider $method lost tenant or subscription."
+    }
+    Write-Output 'PASS: Azure provider tenant and subscription across scheduler paths'
+
+    $wizardDir = Join-Path $fixture 'wizard'
+    $null = New-Item -ItemType Directory -Path $wizardDir
+    $wizardText = [IO.File]::ReadAllText((Join-Path $discovery 'Start-WUGDiscoverySetup.ps1'))
+    $wizardText = $wizardText.Replace('if ($isAdmin) {', 'if ($global:WizardFixtureAdmin) {')
+    [IO.File]::WriteAllText((Join-Path $wizardDir 'Start-WUGDiscoverySetup.ps1'), $wizardText)
+    [IO.File]::WriteAllText((Join-Path $wizardDir 'DiscoveryHelpers.ps1'), @'
+function Set-DiscoveryVaultScope { param($Scope) }
+function Resolve-DiscoveryCredential {
+    param($Name, $CredType, $ProviderLabel)
+    $global:WizardCredentials[$Name] = $CredType
+    if ($CredType -eq 'AzureSP') { return [PSCredential]::new('tenant-a|app-a', (ConvertTo-SecureString 'fixture' -AsPlainText -Force)) }
+    if ($CredType -eq 'FilePath') { return 'C:\fixture-key.json' }
+    return [PSCredential]::new('user', (ConvertTo-SecureString 'fixture' -AsPlainText -Force))
+}
+'@)
+    $wizardProviderStub = @'
+[CmdletBinding()]
+param($Target, $TenantId, $SubscriptionFilter, $ApiPort, $Action, $OutputPath, [switch]$NonInteractive)
+$name = (Split-Path -Leaf $MyInvocation.MyCommand.Path) -replace '^Setup-|-Discovery\.ps1$', ''
+$global:WizardRuns[$name] = @{ Target = $Target; TenantId = $TenantId; SubscriptionFilter = $SubscriptionFilter; ApiPort = $ApiPort }
+if ($name -eq 'GCP') { Write-Error 'fixture non-terminating discovery error' -ErrorAction Continue }
+'@
+    foreach ($name in @('Azure', 'F5', 'GCP', 'NvidiaSmi')) {
+        [IO.File]::WriteAllText((Join-Path $wizardDir "Setup-$name-Discovery.ps1"), $wizardProviderStub)
+    }
+    [IO.File]::WriteAllText((Join-Path $wizardDir 'Register-DiscoveryScheduledTask.ps1'), @'
+[CmdletBinding()]
+param($Mode, $Provider, $Target, $Action, $TriggerType, $OutputPath, $ApiPort, $AzureSubscriptionFilter, $RepeatIntervalMinutes, $TimeOfDay)
+$global:WizardRegistrations[$Provider] = @{ Target = $Target; ApiPort = $ApiPort; SubscriptionFilter = $AzureSubscriptionFilter }
+'@)
+    & {
+        function Clear-Host {}
+        function Start-Process {
+            param($FilePath, $Verb, $ArgumentList, [switch]$Wait)
+            & $ArgumentList[-1]
+        }
+        foreach ($global:WizardFixtureAdmin in @($true, $false)) {
+            $global:WizardCredentials = @{}; $global:WizardRuns = @{}; $global:WizardRegistrations = @{}
+            $script:WizardPromptPhase = 0
+            # Dashboard-copy scheduling is deliberately declined.
+            function Read-Host {
+                param($Prompt)
+                if ($Prompt -match 'Choice \[Y/N, default: Y\]') {
+                    $script:WizardPromptPhase++
+                    if ($script:WizardPromptPhase -eq 1) { return 'y' }
+                    return 'n'
+                }
+                if ($Prompt -match 'Choice \[Y/N, default: N\]') { return 'y' }
+                if ($Prompt -match 'Choice \[1-4, default: 3\]') { return '2' }
+                if ($Prompt -match 'Choice \[1-4, default: 2\]') { return '1' }
+                if ($Prompt -like '*Selection*') { return '2,7,10,16' }
+                if ($Prompt -like '*Subscription ID*') { return "sub 'one'" }
+                if ($Prompt -like '*F5 BIG-IP host*') { return 'f5.example' }
+                if ($Prompt -like '*API port*') { return '8443' }
+                if ($Prompt -like '*GCP project ID*') { return 'project-a' }
+                if ($Prompt -like '*Linux GPU host*') { return 'gpu.example' }
+                return ''
+            }
+            $wizardOutput = & (Join-Path $wizardDir 'Start-WUGDiscoverySetup.ps1') -SkipWUG -VaultScope CurrentUser -OutputPath $output 6>&1 | Out-String
+            Assert-True ($global:WizardCredentials['GCP.ServiceAccount'] -eq 'FilePath') 'Wizard did not request GCP key path.'
+            Assert-True ($global:WizardRuns.Azure.TenantId -eq 'tenant-a' -and $global:WizardRuns.Azure.SubscriptionFilter -eq "sub 'one'") 'Wizard test lost Azure tenant or subscription.'
+            Assert-True ($wizardOutput -match 'GCP - test FAILED' -and $wizardOutput -notmatch 'GCP - test passed') 'Wizard reported a non-terminating discovery error as success.'
+            Assert-True (@($global:WizardRegistrations.Azure.Target)[0] -eq 'tenant-a' -and $global:WizardRegistrations.Azure.SubscriptionFilter -eq "sub 'one'") "Wizard lost Azure schedule options (admin=$global:WizardFixtureAdmin)."
+            Assert-True ($global:WizardRegistrations.F5.ApiPort -eq 8443) "Wizard lost provider port (admin=$global:WizardFixtureAdmin)."
+        }
+    }
+    Write-Output 'PASS: wizard credentials, errors and direct/elevated schedule arguments'
+
     $driftCommands = @("printf 'first,second;third'", 'echo $HOME; echo "done"')
     $driftStore = Join-Path $fixture "baselines;name,with'quote"
     foreach ($mode in @('Provider', 'Runner')) {
@@ -3257,8 +3455,8 @@ finally {
 # SIG # Begin signature block
 # MIImiAYJKoZIhvcNAQcCoIImeTCCJnUCAQExDzANBglghkgBZQMEAgEFADB5Bgor
 # BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCCpnp8ltRYEYz0P
-# yqwa2R8an+DBv8SJgJq7VImMTLV/3qCCH5owggWNMIIEdaADAgECAhAOmxiO+dAt
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCBLHO8u35UzgV81
+# caKMwyfJ2emGEgoEsIrpgS4hvgB4gaCCH5owggWNMIIEdaADAgECAhAOmxiO+dAt
 # 5+/bUOIIQBhaMA0GCSqGSIb3DQEBDAUAMGUxCzAJBgNVBAYTAlVTMRUwEwYDVQQK
 # EwxEaWdpQ2VydCBJbmMxGTAXBgNVBAsTEHd3dy5kaWdpY2VydC5jb20xJDAiBgNV
 # BAMTG0RpZ2lDZXJ0IEFzc3VyZWQgSUQgUm9vdCBDQTAeFw0yMjA4MDEwMDAwMDBa
@@ -3431,34 +3629,34 @@ finally {
 # Z28gTGltaXRlZDErMCkGA1UEAxMiU2VjdGlnbyBQdWJsaWMgQ29kZSBTaWduaW5n
 # IENBIFIzNgIQB5zg5NEUf4XNOXPPdi036zANBglghkgBZQMEAgEFAKCBhDAYBgor
 # BgEEAYI3AgEMMQowCKACgAChAoAAMBkGCSqGSIb3DQEJAzEMBgorBgEEAYI3AgEE
-# MBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCD1
-# SG+2UltekYJ1btv2sRImRYxKTLKsYIDgsozXD9JK9jANBgkqhkiG9w0BAQEFAASC
-# AgAHITEF2zd6FBvO6qeNz3h9irEZad2zfKofIkFAzQMRW3o53TsFF7ES6CNfqOv/
-# T9FlPXTp1/k7Z8J8Sq0MpZmc/0iUe2jtjo3KGpu9F5i4gvhGFIS4sqWI8aTYq1Bu
-# 0Qexz8MbNk8SLkwb//Flu9AiliC0OjO9gm6DGsOBuwrnE+dTQikV933WuV5+yKZo
-# GLywzsbb5FdSnThvNKyzNgMxzmeWzUp9cnAc5WiKnNC5KYDkn1EdCjmNq0y3TVJU
-# 6zSd7A9cH2H2ymdEtrsxAv3q50msNtIBTzRjsCiVcYRugjOzj6CLc33QakMyw6Uj
-# IFJgvVPGXmvLj5w39h6yvSNiw50d/5GgaNC0g1WwR1LGxQ63d1VpJ17ZXHFuaMOE
-# y3DBmbv4oVFh7YNAqSOrdpYsSzhFJq2FLNvwI+8TK1omawXVn23X1NnuzGB4song
-# T6TYZCpsu35mfboVTt4UjMACORCezR14CDBSOiXzivt0gUF/4uY8tCS1vRTSwX93
-# 1AIip8E0BoKMwZWnvLaz1XJ32DPnYu/wNo0InIQy8ZLmNa2M0xTfN1fZsIv4i20W
-# AiFouR1UzSHpnZripb/yA4gwee9Y4+51xptE/RIuN6BB+TBKb9xqVAypuVpCb3rt
-# nINxzDqmodeox9a/oITLRcseIqZu2P9a+lgPzHlis3pyUqGCAyYwggMiBgkqhkiG
+# MBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCCC
+# f9FoZnGjg6LfUorPgteCskE4KiWlb+O6+AIraQKH2DANBgkqhkiG9w0BAQEFAASC
+# AgC51s32Jjm3CfZvjrzx4n9qFoGrBKvGOKl2rKpfzdmozA81U4EyCJhsdb5ezj/A
+# HwRWZN7fHnZ5sLDhMtauAdFDZBgs/FUOzT4ixPnXSIfcK8CL3Vwy9RHP3wGmLBNK
+# vxvHrXET0219XJRXkaTz7Dki6hyV3N8OhUEeEqH07nTg3S4z5wuWOfNJ+I3+D39N
+# pL2TU36pE+6g/pg7/bmSun3jNhoFv3Pk+sN5bFamMmEJxWK9aGnyK4l+b+yhBYUd
+# mmGSJ4T4tBNglzf0wd41N6VidbA+nx9gL4bNWu5pPKpF/xkdNAy8RJlSJxPMfV1X
+# VKkspSjDfIXQ4FAi95zaP04J9pGHdzJuor6yb+WOFfbpRYZB33LPOMwSzQGfKLP1
+# noBYjveWcQI0AOF2d9oM2KmF3seXjToDJoXPa8GB42QHOkHWtgJNex+60qwaaSv9
+# awWnA4HcbmSXhIhflP79gOEX1PeuuDPa8g6vksGkxv1OP6ODL3L2fLhcfaW4cO4P
+# 05ELEt5/zVyz6Mz2uUlpWfcfR1Hubh0fBwU4/0n8kShO8ST0t2io9MP+cLCWbCiU
+# MbgeNubSEG5OrCB5xTrgcCOlNrJZENdypJWHDTQcPhFWn2XextbedgTdt8jS5gyV
+# I47OVRCl5WRVBUK4/0eaV5C4oPs4XZSuFcGiFeyOkBiRHKGCAyYwggMiBgkqhkiG
 # 9w0BCQYxggMTMIIDDwIBATB9MGkxCzAJBgNVBAYTAlVTMRcwFQYDVQQKEw5EaWdp
 # Q2VydCwgSW5jLjFBMD8GA1UEAxM4RGlnaUNlcnQgVHJ1c3RlZCBHNCBUaW1lU3Rh
 # bXBpbmcgUlNBNDA5NiBTSEEyNTYgMjAyNSBDQTECEAhP3DNPfkVO28MPj/mSGDUw
 # DQYJYIZIAWUDBAIBBQCgaTAYBgkqhkiG9w0BCQMxCwYJKoZIhvcNAQcBMBwGCSqG
-# SIb3DQEJBTEPFw0yNjEyMDEwMTE4MTBaMC8GCSqGSIb3DQEJBDEiBCALZavaM9gz
-# UFxyEdYUYh+WmhkvGH93apmVLYdQr/Jd9DANBgkqhkiG9w0BAQEFAASCAgAtVVrD
-# sAbqDNecdK2ChUroDrsIRxRqQjIbdfkZm38aDhByxq7m5SVRqukQJFy4AqfGqFNJ
-# 2QHC00rIJaYiJF5+1ibstW1JDn74XiHroEmYOPUbeaz5anZk2Ov9svWTYWWTuiNL
-# CdXYPu+TQCSiFLWcnGuDyWVIqFEuBTHB3+VQZ+eryU0xjPAFalU4ALVaQwp70g3R
-# cttWf7r2Bbk2B6vZJ4hFKt1BsFG28CBp61PZJaGro/EkuSjQ3YOiWbdygN2PosMs
-# tgbBRP1xiyhh9e9B5CshtqXuZf5NjhbBUNRS1gW4C4W9dxawpKa4bAjVsZNKpw6v
-# moNChyYMmaB7bFWl1LWfmtDldoiSO/5X+PsRDkgzzMswimUiCTqA1IJz9DGXO375
-# Ct23NiWgd09VIWzuowU15njVQtSI5bgq3KA//hbAPEuMDNwvc2jFIcwlif4CBGAb
-# 7m39DOjCteVIUklnBBPyNIzX4Vqtu6BThATwJm3yjuuq/wNTPRoAcKGBiMa9GIYB
-# s0BNJ75csR8ZW5jyGCITpNtJy5H6PY6zjXFhezB3uWeR1tCo9W3TD+rlEW+sB4Dy
-# +6/NU2rQhqXytcboKj+/PHhJSG7WZT+bkSufQC4WhXo1VdYf/GE77ON2U1sx9Ou1
-# U3fwyQoChBSrzx4i5CWUq1+P/JZOrVCFhQNsXw==
+# SIb3DQEJBTEPFw0yNjEyMDEwMTQ2MDJaMC8GCSqGSIb3DQEJBDEiBCAD9cXmHN0c
+# u82gdfyZwBRI6wxZOwXKQab6Mi/c1ChifDANBgkqhkiG9w0BAQEFAASCAgCQ75UD
+# 8FMlffal0md+PthOnEsILr3ol5uD2ltJmdO4Bs0Ndv9T8rSufNpGBzcRgsR4f7UO
+# 1nwrAQpF21IEAU1EcJPG1QvB0O64S5vKRsNJ6rL+j7ogwWFN6hCWNQNP844F+zZZ
+# BStB5m9wkL+XOGz2+/D+aPYvbFkGcoTWVxOl+rvg8LH/xzDgqjZANxOE6vcH+HaV
+# /2lRIW3LvQ1odrLq3LpNMx+g4hfjto5l7Y8gCzjhdARxBv+bJkQkkQG6/X57OO4G
+# PRofLq4926kBRyyao3ouWCh+/sGGz0T7h0g6j1XeXlaYjwP0LvBK3I56ubfV+InS
+# WdF6e/WL1ProqXWgta86r2Dk4lHPBPionYE6DGBRpv0M0YOt4Foy5yo2RmyZjNse
+# w0lyFZAwChNUPtHR+qSqCFxCBlN//DvusETLn+JAoN24Hrfz2ZRz+qRsQKC2Shav
+# 4DXKVA0acbqYHTCFxXYgTe6X2IJ2f5wBPFuGcKlbEv+vKnH2yHU9K/gA2/qXV9UB
+# xzs9zH6wXdYSh8w7TLm6EawbxtDN83gP+dzmqmNmPYLOQJv6Imv7w/VUJ4CpgL/7
+# c+SK3WP2BGIeEX4YnbDiiFpuWywq2dnKTbUPc1FCoaMVAi0/r7mrZxONfhZLVEYs
+# iNYOdS9SV3lyrf3nU88iW4vC03NVKZo/n7sHOw==
 # SIG # End signature block

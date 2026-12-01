@@ -244,6 +244,7 @@ Register-DiscoveryProvider -Name 'UniFi' `
         $items = New-Object 'System.Collections.Generic.List[object]'
         $inventoryRows = New-Object 'System.Collections.Generic.List[object]'
         $adoptedDevices = New-Object 'System.Collections.Generic.List[object]'
+        $monitorLimitSites = New-Object 'System.Collections.Generic.List[string]'
         $pendingDevices = @()
         $pendingDevicesSupported = $true
         try {
@@ -467,6 +468,7 @@ Register-DiscoveryProvider -Name 'UniFi' `
             $devicesForMonitors = @($devices)
             if ($devicesForMonitors.Count -gt $maxDevicesPerSite) {
                 Write-Warning "Site '$siteName' has $($devices.Count) devices; limiting per-device monitors to $maxDevicesPerSite."
+                [void]$monitorLimitSites.Add($siteName)
                 $devicesForMonitors = @($devicesForMonitors | Select-Object -First $maxDevicesPerSite)
             }
 
@@ -689,6 +691,7 @@ Register-DiscoveryProvider -Name 'UniFi' `
             $items[0].Attributes = $controllerAttributes
             $items[0] | Add-Member -MemberType NoteProperty -Name 'UniFiInventoryRows' -Value $inventoryRows.ToArray() -Force
             $items[0] | Add-Member -MemberType NoteProperty -Name 'UniFiAdoptedDevices' -Value $adoptedDevices.ToArray() -Force
+            $items[0] | Add-Member -MemberType NoteProperty -Name 'UniFiMonitorLimitSites' -Value $monitorLimitSites.ToArray() -Force
         }
 
         Write-Host "UniFi discovery data collected: $($inventoryRows.Count) inventory rows, $($adoptedDevices.Count) adopted devices, $($items.Count) monitor plan items." -ForegroundColor Green
@@ -699,8 +702,8 @@ Register-DiscoveryProvider -Name 'UniFi' `
 # SIG # Begin signature block
 # MIImiAYJKoZIhvcNAQcCoIImeTCCJnUCAQExDzANBglghkgBZQMEAgEFADB5Bgor
 # BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCA7NbqeZKb9BxV7
-# BkOWzRA6arG/kJ3VprReoGE4bFZOrKCCH5owggWNMIIEdaADAgECAhAOmxiO+dAt
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCBuewnSecBvio8N
+# yCIMGeKvkIAHEoj1WEC0FFYouv93kaCCH5owggWNMIIEdaADAgECAhAOmxiO+dAt
 # 5+/bUOIIQBhaMA0GCSqGSIb3DQEBDAUAMGUxCzAJBgNVBAYTAlVTMRUwEwYDVQQK
 # EwxEaWdpQ2VydCBJbmMxGTAXBgNVBAsTEHd3dy5kaWdpY2VydC5jb20xJDAiBgNV
 # BAMTG0RpZ2lDZXJ0IEFzc3VyZWQgSUQgUm9vdCBDQTAeFw0yMjA4MDEwMDAwMDBa
@@ -873,34 +876,34 @@ Register-DiscoveryProvider -Name 'UniFi' `
 # Z28gTGltaXRlZDErMCkGA1UEAxMiU2VjdGlnbyBQdWJsaWMgQ29kZSBTaWduaW5n
 # IENBIFIzNgIQB5zg5NEUf4XNOXPPdi036zANBglghkgBZQMEAgEFAKCBhDAYBgor
 # BgEEAYI3AgEMMQowCKACgAChAoAAMBkGCSqGSIb3DQEJAzEMBgorBgEEAYI3AgEE
-# MBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCB0
-# Q+uXPUZi7M6BSmCEzTYILoJ5xbZXCog63TZqsJLSYjANBgkqhkiG9w0BAQEFAASC
-# AgDEmq7ekplbl8weik7NFrSqdqXM58qIeZICXtIGXDTdxN52WQCNx4zRk9Wpz2vW
-# Ijy2vbtZyQuKGTf/KevCuYjFO6o/TuU6zdCQKfBmpS37WGDqPEBtVMrt8ZFYMgS4
-# +/7gYdgemDM9YkYcyPCoDFQ6TMjuEq4eCEjodx7LoLE7Fo2KHdbEOuyvSjGJRSzt
-# 83q356axKkZ1aRlYTcQ3i1HOOkPTbOlLGoejo35yHTwylT9ZIYsoLCVO7Zk2vTjw
-# Mjs7aU6NW77IeBsi8cBsvUpCE5h9BDMvR6p/wUo1irEjCi8ss5zp9o24KQJy/Vcv
-# ak/9it79rt8kVVmCrUiR/600Nd1W4NG66cIs1sh020ifiFRv2cxuV48vDwLdQIrF
-# D3t0jxYPR51B4XxVPF7VVmbI7jRzMxXg+UsEuc71H5We9F3KMJA/ZDX7kcPMd/A6
-# fupbeii8CWPefRThiTE/MLVl3Yybv5UQSP1gd9kWMcZwpN7RHqeAisdTTp5ekVnb
-# WRsSIJntHlwVCcBLfGkjuMmcltf0SFBNC1mvPSR3Ry9LLEyw1bVCSYDrDqg2e8un
-# WHa7vXb/b/j5ynxKfVYqeNcNEMy8IX8npPQzE9nVZEFgRn2tRhY0PCRUiL0WnM88
-# JyWctyvL7I/z4zQZVXE38k53pnkEOjGxemO0/TmYEhXCcKGCAyYwggMiBgkqhkiG
+# MBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCC8
+# rFlXJU612NnCcyXTwodQqaNFoLKNJAiptVC10grpCTANBgkqhkiG9w0BAQEFAASC
+# AgBZQNu47KUofjdhRk67zUdU5ltOSABXduX8ziX7rUZS3CRso80j4ALF34wzyNNN
+# PqFOcAYY5olEzBQN/Grm1PTVGncBjpDjvB9DGC/eGc2jLmnxGg9r8yo0wmaQCjFp
+# cIOHWYN8xffKjt+LZKYgi+YwPyK9GnImihvnwETHSvLG3NuSJ6SVI38grtXzCjA9
+# J6sbcE7EkQNBTgxfjOlahkt3iyrIk11tQDIxqwT5WL7yb40CD7PJlGdiFh1PVWSz
+# JnucZuCSKXuVn4laYeoTGAzRJ0HZgtpxlhNXIvEVY4zuAjiN6XNvsTHFUyQBREGI
+# 9iPg165JkN9O5LieZM0HICDqLIy+QpQ6rz+W/kAJv0nyvMQn+GM548QgfRkVl4eV
+# XJOavkAy04BQj9Yv1oMSuHwBwGrcYeTeXnsWU2td5YdQUeFGmX45SE5kXvqjt5ke
+# g262I+d9OUi6owFvUeAUx2REpW8UaHIbrBgk63tDWdSfC0FVE3BYOZk9uu7vKTfr
+# 28aWbN1zrle7Kp/YyV/a3+fp9QR8ymqr2wrScGHyN2lXM3s2hrAiNS3Nn9HOqC5O
+# lw+TlP/4LNdK5cinQ1n01WwbgUgGB6SJ2/OUi0ft42/bCGHdMWcAwfxHrcC94DkJ
+# wsfVVDChnrRWxJYDGy0Gkpo/GboTYr8mOvU2UiTQ9/SayaGCAyYwggMiBgkqhkiG
 # 9w0BCQYxggMTMIIDDwIBATB9MGkxCzAJBgNVBAYTAlVTMRcwFQYDVQQKEw5EaWdp
 # Q2VydCwgSW5jLjFBMD8GA1UEAxM4RGlnaUNlcnQgVHJ1c3RlZCBHNCBUaW1lU3Rh
 # bXBpbmcgUlNBNDA5NiBTSEEyNTYgMjAyNSBDQTECEAhP3DNPfkVO28MPj/mSGDUw
 # DQYJYIZIAWUDBAIBBQCgaTAYBgkqhkiG9w0BCQMxCwYJKoZIhvcNAQcBMBwGCSqG
-# SIb3DQEJBTEPFw0yNjExMjIwMTEyMzFaMC8GCSqGSIb3DQEJBDEiBCCWSRmfWUMh
-# BASVNvo0NhZhFKOylC67pipjJsRMHZUudDANBgkqhkiG9w0BAQEFAASCAgCMwFtj
-# X4bdewV/AedKSMHKD5VZsueFYSNlU2cCnl+vyufyJ50UMTTMbr1gFsSDGiRCSVJK
-# gUtXoLdb6za1+zgbAKTqiGh9ylUeHNJVC3oWausZDjQRuXgErpasfiAoeDRnTr/+
-# PmOl7ZnE/TzFASs3NgyToItevzxhXMBi83eaEkV8NbD5EAbNovcIwTivsaPhDAKn
-# 3yZiKJM6TWe8Ox+0qPAf+/5q4G1to/r1pzfYZYrTnrItTYjz/s/cF8ONMmOqcrsw
-# 0bOfkL6FZH15uJD9SgWArGscyC1WHpLjx1V4AD0KCzjq9G/F033cG3f4B36k4Sqs
-# G4CrVHM76pF3AOuKvPNXRYHgsdVxV7/+QIH2C1sbr4A39aMlXyxy8Sm69EkrLhLB
-# mr8zZ4muMbaaEDslgpBccv/6k/zZFwBfP3LPEudTGYVFme04vfdPhNFlRo/NJnOT
-# BUjU/U/5Cen8T9yyHMYGlnGEJkj8PTA25Gispyd77tfAzKQDpmBOWGBr7LvYmgbO
-# H5hkMf8aYdszZkrgiMJutpbkWmTaJNS3uZ7GTQaR0eZNQBanHjGU1gRtlaVQ4itz
-# miHoDx6lPKxU03lGWsG0Tzarqt1mtt2h8U1g0pMNHb3dDTJILeX9/MyS2YzjWA0/
-# uircoQ1QchqfPMCoaxPtKLyMmmt8PBXrxLr+gw==
+# SIb3DQEJBTEPFw0yNjEyMDEwMTQ1NDZaMC8GCSqGSIb3DQEJBDEiBCCfgXuxpVIO
+# gqqZk32AAlYc1CF1zJPbbp9MOe7od094GjANBgkqhkiG9w0BAQEFAASCAgBR6jg2
+# AktGDAQ2qsvTr5MeFRVu7imcowP5G8e9BcNMwJ+d12cmGvnlIfaKW9B+C/Q8uF4m
+# OwOkkuUT03nTAh+K12pdtQNZnda3h8Ybee6uP0GxS5uFhjTQGKHX9DRdT1qzvotK
+# dxIEiW8mSsoB3unofq7zMDsH0/FLVMEMPNEeabl4wweNl90eFOyqB8dEGDj5ziQB
+# ljKz8QTMVuXnV6DmrRAIB2qVJNKe8lK6K1c/BqPffCaIKnJY2WVr2/G4ocWd9B/y
+# aIH0feYNTZvfxqEQNEzfwuoBjAjxXX8/eNcL6cSOckulbmdr4XgB9GLEBQq+ipky
+# Cb2w+4xoAAweO1lLcZPmSPTbeZ2201zbA/0FPzHZHC/I+aNK6D0N3+Mk1zisgI0Z
+# rAT9onmgwgcMjo+/8+sFsl4169SwtvYuVMVgczictomboTiDU8mOPZycs7nRZ5u3
+# wapTp2WTAY/d6H4FMg5r6d1c6SzufdzQKTzl6i+i/8x6m2nMeoIoR/kkwuJcVT7G
+# PvUVLDGoh8BmqrVMFEHUsuRo3Z1/WQIYuMsL8BQyMo8ckXG4MjdUqul28etprPz2
+# RFBslUcWMXNlVfwKPvYTvLgaKAifXUGe1l/oeEjSkQ1FalfkSzTO4WYu8nVrtbnQ
+# hlm5sYf1AGqSPtWL440w2mQC9cPFBdSFh3DGKA==
 # SIG # End signature block

@@ -915,7 +915,7 @@ Write-Host ''
 Write-Host '--- UniFi Protect discovery regression tests ---' -ForegroundColor Cyan
 . (Join-Path $discoveryDir 'DiscoveryProvider-UniFi.ps1')
 $savedUniFiApiFunction = (Get-Item Function:\Invoke-UniFiNetworkApi).ScriptBlock
-$script:unifiFixture = @{ Requests = New-Object 'System.Collections.Generic.List[object]'; InvalidDetail = $false; NetworkDevice = $false }
+$script:unifiFixture = @{ Requests = New-Object 'System.Collections.Generic.List[object]'; InvalidDetail = $false; NetworkDevice = $false; TwoDevices = $false }
 function Invoke-UniFiNetworkApi {
     param([string]$Uri, [string]$ApiKey, [bool]$IgnoreCertificateErrors)
     [void]$script:unifiFixture.Requests.Add(@{ Uri = $Uri; Key = $ApiKey })
@@ -924,6 +924,12 @@ function Invoke-UniFiNetworkApi {
         return @{ data = @(@{ id = 'site-1'; name = 'Site' }); totalCount = 1 }
     }
     if ($script:unifiFixture.NetworkDevice -and $Uri -match '/sites/site-1/devices\?') {
+        if ($script:unifiFixture.TwoDevices) {
+            return @{ data = @(
+                [PSCustomObject]@{ id = 'device-1'; name = 'Switch'; state = 'ONLINE'; ipAddress = '192.0.2.11' }
+                [PSCustomObject]@{ id = 'device-2'; name = 'Switch 2'; state = 'ONLINE'; ipAddress = '192.0.2.12' }
+            ); totalCount = 2 }
+        }
         return @{ data = @([PSCustomObject]@{ id = 'device-1'; name = 'Switch'; state = 'ONLINE'; ipAddress = '192.0.2.11' }); totalCount = 1 }
     }
     if ($script:unifiFixture.NetworkDevice -and $Uri -match '/sites/site-1/devices/device-1/statistics/latest$') {
@@ -963,6 +969,16 @@ try {
             Assert-Equal '0' $plan[0].UniFiAdoptedDevices[0].Attributes['UniFi.RadioCount']
         }
         finally { $script:unifiFixture.NetworkDevice = $false }
+    }
+    Invoke-Test -Name 'UniFi marks sites with truncated monitor plans' -Group 'UniFi' -Test {
+        $script:unifiFixture.NetworkDevice = $true
+        $script:unifiFixture.TwoDevices = $true
+        try {
+            $plan = @(Invoke-Discovery -ProviderName UniFi -Target '192.0.2.10' -Credential @{ ApiToken = 'network-key' } -Options @{ MaxDevicesPerSite = 1 })
+            Assert-Equal 2 @($plan[0].UniFiAdoptedDevices).Count
+            Assert-Equal 'Site' @($plan[0].UniFiMonitorLimitSites)[0]
+        }
+        finally { $script:unifiFixture.NetworkDevice = $false; $script:unifiFixture.TwoDevices = $false }
     }
     Invoke-Test -Name 'Protect inventory and health monitors use the selected key' -Group 'UniFi' -Test {
         $script:unifiFixture.Requests.Clear()
@@ -1509,8 +1525,8 @@ else {
 # SIG # Begin signature block
 # MIImiAYJKoZIhvcNAQcCoIImeTCCJnUCAQExDzANBglghkgBZQMEAgEFADB5Bgor
 # BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCAXV2MHrGT9oTOG
-# V7A9Cqzr4q+2tCdxMXlwa+MTFXsZPqCCH5owggWNMIIEdaADAgECAhAOmxiO+dAt
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCDx5T9M2DV+mbCo
+# atmeUvz4gX+fUcls+Ks0lFpuCHWSlqCCH5owggWNMIIEdaADAgECAhAOmxiO+dAt
 # 5+/bUOIIQBhaMA0GCSqGSIb3DQEBDAUAMGUxCzAJBgNVBAYTAlVTMRUwEwYDVQQK
 # EwxEaWdpQ2VydCBJbmMxGTAXBgNVBAsTEHd3dy5kaWdpY2VydC5jb20xJDAiBgNV
 # BAMTG0RpZ2lDZXJ0IEFzc3VyZWQgSUQgUm9vdCBDQTAeFw0yMjA4MDEwMDAwMDBa
@@ -1683,34 +1699,34 @@ else {
 # Z28gTGltaXRlZDErMCkGA1UEAxMiU2VjdGlnbyBQdWJsaWMgQ29kZSBTaWduaW5n
 # IENBIFIzNgIQB5zg5NEUf4XNOXPPdi036zANBglghkgBZQMEAgEFAKCBhDAYBgor
 # BgEEAYI3AgEMMQowCKACgAChAoAAMBkGCSqGSIb3DQEJAzEMBgorBgEEAYI3AgEE
-# MBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCBQ
-# l2kzTzvzfTrqm+riwGodx3XnT6+arvP6JbzN6zYIAjANBgkqhkiG9w0BAQEFAASC
-# AgAphG7OyTc2IFVpUTs/wbqfXZti6E7neScI5VFuclmrNrT8Ia234zgcOgihIUyV
-# YYP+XVucZuIEM+UJcUOoqaTW+KRDGOtgQk6HlU7cQgV3i+nW1u6zvOazk4KYckK5
-# MT/qcCAa2XwbKhp6yP5BI70ngub76Pst6BQJnaC9BX7xBsVHcJQJ1OFV5xg091oz
-# 1Bje+YIZ8iuI4gbLYeIwoUJ3x6JDapchPvkx2VXg6xVS1OhJgE3HZtqmQfQfqfpb
-# 5hlFtAx+13rRpDGDLF/b/9+MTJNTboSlhVfZijH2yo7eydvDTTh+HMh/VuB1WVDZ
-# QeoEwvBrPwKX9wwsyoAax+rxntGCYfip+6T2O3NiemIt5S6tjNxqwi7Fo4kgLNkI
-# BPyVPqhlv4yCY99Ab9xmuoOKPfLxP8m8f8mjhfr0P78AfntchVE90fHTHhaRQTT/
-# GOIzPptZsCthTBnvFpD6cq+TK76wCy7y9hpOZG4yrIAvP6yCQzCpfGhhSZEEWxNp
-# fsbZPx/LfzteJ9YW6k02bYLiD69wvSeIEjOR/2MfsJdeBl+VGwAm07KBCLjZXD5N
-# bEYvgiNjXnR2x29YnvbO1wVovCyt7JJdoMEmjQtPzmQfh/E3oiB+45Oi3gRPOPqT
-# G+yqzlmbIBsxyBfVv+nJgSw5y0B0NqqfP/zR63GEpaA276GCAyYwggMiBgkqhkiG
+# MBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCDx
+# 5GnVZ1HqQgIkWgwbPYdMu+mzInLC4fDrYEPWKHm2KjANBgkqhkiG9w0BAQEFAASC
+# AgBvsi22xeuoUVkyS/LNnSCKfTsTqYHvgRwG7ex6NXn4r1LA3DdJbUxQm+xK5K4s
+# Zv8miasr7WyZy2UZg1divrl3T+9t4WS+XW0Q1SYxfvXqIw42U7AY4OWMTGZhqAJZ
+# p4vFnRxpoCF77dmdjQas7lY5AJgSWWQfDhN4/js4CFDS5Lqt3gWAIe4StjMGk6t4
+# 6laZgbcMRNIzcKsAOPGc4ZCT60l6QTwLrZbqLBkowkyHKl31uewE0n9GwCURfRuR
+# G1xLwEYRUZ7OIFTq+v1XfzJnIoR+73Ad1RHnSt7EHH6Joh7hgGuJVwKbDECvKbeL
+# weHes9oAkCh1bDAx3YjJ7z3sA87iMjNhxL3RVewXqFPNEnovyORje8i07wo2cqYu
+# 1J7ye6NaBYeAn70WQ/XHIkgPwufGKOyFk52HzxOR4Z1ktR6Vb1Bs4yH0V/6WrZdy
+# ps0kMwoAcsei8r1VZRWY01lO+U69DfaLYLnzhDG16JWRPQkXkVYIqPoszZI/6EtV
+# Yok3oPSko28GBRK0tuhUINqpttbIV9JDvVyS4UJsBk1yrhVZiPE+17lZ89oDBAjX
+# 2ewaSbFhg8kSiT+Nm5sOWyFNPUhhEDUbisLlrEZfR0DrLYcyxqyD4o1N1nf0sJdX
+# NVT2g4njyQQE1hQ54WXJgXf8yDTApEjxlMleYDcGrKY8taGCAyYwggMiBgkqhkiG
 # 9w0BCQYxggMTMIIDDwIBATB9MGkxCzAJBgNVBAYTAlVTMRcwFQYDVQQKEw5EaWdp
 # Q2VydCwgSW5jLjFBMD8GA1UEAxM4RGlnaUNlcnQgVHJ1c3RlZCBHNCBUaW1lU3Rh
 # bXBpbmcgUlNBNDA5NiBTSEEyNTYgMjAyNSBDQTECEAhP3DNPfkVO28MPj/mSGDUw
 # DQYJYIZIAWUDBAIBBQCgaTAYBgkqhkiG9w0BCQMxCwYJKoZIhvcNAQcBMBwGCSqG
-# SIb3DQEJBTEPFw0yNjExMjIyMzU0NThaMC8GCSqGSIb3DQEJBDEiBCBnVDKKsD8K
-# jVHUaJ9ju/Tuipd9gPnoA+Y9YmQt+2XOXTANBgkqhkiG9w0BAQEFAASCAgB42q3F
-# hnT1zIjPVws0NczKc2UdT93oqSabqFT7qQV3lZXC0fikBdNIRc9uERITYFwiQBe5
-# M3/I5SNdgsKf/X6qJ3epwyq4vTcSon1ixEIDcS2S/amVPubrLQCVwDsMBEe15JaG
-# kfI0MKqd7rOxi1V6kZ475kjjc5gDr4Uusglx9xOSuYAMTLz+6QycQwdRdRWSFfeX
-# BkKGuzYr6It7lcnq1wSlizIQeWkvYFuTt3ouyok+H5J4NIbMpqG7U+3VBst8Nltp
-# 9VJUgC7fAeux95U9aC/oqQvcRH/5pwDXLgA4wIp3WwQ5xfKtIQeutdoSuWQvdSBt
-# RNtA+7U67hr4PHh9TCvqeiSJ/DM40vqVP9KAJY40yjBRI8lFo47ZYmMPu9QeZh9Z
-# Bl2N1wnQNEnkvHNfn30ZOdIAxZ9Y0xvPu1eMJ3rnRndv4mLkjXH6XFRQK4OblG4b
-# FHJ7q2D4ywIg0Z83KP/cE1bvzJj9lDR7x5zJ6msE1601dnPox8UBYflMmT5/ZKHR
-# Csa8pE/LuPcLp3bPWgX4bNHi9bIRPfU6jbyhiz94j1XKZzk2yx0Wh4JdTDE8ycrg
-# NFajg/OFnVpzD3CJtyI6BzGBO988Cod6VE16RtVxzmU5OUrdbNaQsrjoMoUMsMsM
-# Ri5+qiFgpf6K58kPo+zkUf9djsItnmjdfixW/g==
+# SIb3DQEJBTEPFw0yNjEyMDEwMTQ1NTlaMC8GCSqGSIb3DQEJBDEiBCB2zEy7EMay
+# yc508M0FwwQpreZ620BMGNlca5b7kCn+aTANBgkqhkiG9w0BAQEFAASCAgCfL2+u
+# GsXAW26IxiDLMjoeWLUyeyeS090yZUJnuqHEfRbFjDyWTGyWTSrWtRXGf4bWqvKx
+# QjvfLwcc3SidK7po7zxsv09OWwRsNgw61RV8qVBKwo2uq8J4ea0Ce1WdG2n1Q++S
+# U1ds+y9QWEJfdrOdaQ1rJZ8GTF3/KnN3joYu9JPaae8WOBPCf5iKJ43gMRkYA+/6
+# 3WE0G/1AmAjLGzJhQXTVbIOGr8uRkVQi1nLtcjBKVle2GQpCy8dO3Tzo9J9eLdAe
+# k0SzGH5/MEbjAJkLzIQ8Kh7cGCpSYb/BqDxeOb5W64ppniBm2K21wPZJNyU13z0a
+# fKtmdrTqFc8PjEWG36cMsFQflzbz7Dy8UwfTvHfX7X+TnA+DvBKAULDT28f97k4Q
+# z7D4KC7HND7hh4vmEoQEVPVSJ5yEi26j+yl8ZkqV1hkk9LURatnVx3pm6aY+k53l
+# 2O9Bx0mtQedU3CVrLQcX6uU2UsRL+P26wI4CM9x9iRv9hTzJc5431V9hxGEkcTZC
+# Wy9ygej4XwLlMoJtY8VGtk7KZKxvomTCQuu08NNS9DLQ06PHtaOdgDN16h/Msfou
+# gRSQqjzWjyHA9oA6/9BAikcD3//FRsE5FddORHA+A8CYl6onq21cou/9icd9qEZ3
+# EQYAskQkELL0Yq4U0zNCNhjt99xVM5B9VzX93Q==
 # SIG # End signature block

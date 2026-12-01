@@ -55,11 +55,24 @@ UniFi Protect is opt-in. Pass `-IncludeProtect` to include it and
 scheduled UniFi push also requires `-AllowApiKeyInMonitorLibrary`: this
 explicitly acknowledges that the API key is stored in WUG monitor headers.
 The switch does not place the key itself in the task definition.
+Per-device monitor planning defaults to 100 devices per site. A push is
+refused before WUG changes if any site exceeds the limit; increase
+`-UniFiMaxDevicesPerSite` on Provider or Runner schedules (or
+`-MaxDevicesPerSite` on the setup helper) to cover the full site.
 
 ```powershell
 .\Register-DiscoveryScheduledTask.ps1 -Mode Provider -Provider UniFi -Target '<console>' -Action Dashboard -IncludeProtect
 .\Register-DiscoveryScheduledTask.ps1 -Mode Provider -Provider UniFi -Target '<console>' -Action PushToWUG -IncludeProtect -UseSeparateProtectKey -AllowApiKeyInMonitorLibrary
+.\Register-DiscoveryScheduledTask.ps1 -Mode Runner -RunnerProviders UniFi -UniFiTarget '<console>' -PushToWUG -AllowApiKeyInMonitorLibrary -UniFiMaxDevicesPerSite 250
 ```
+
+Provider schedules accept `-ApiPort` for providers with configurable API
+ports. Azure Provider schedules use `-Target` for the tenant ID and optional
+`-AzureSubscriptionFilter` for the subscription. `-RunNow` uses the same
+vault scope as the registered task and restores the caller's scope afterward.
+Scheduled provider pushes use strict completeness checks where supported;
+some providers intentionally reject a strict push until their safety gaps are
+resolved. Dashboard and export schedules remain available.
 
 ### Multi-provider runner
 

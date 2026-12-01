@@ -26,6 +26,7 @@
 
 .PARAMETER MaxDevicesPerSite
     Maximum adopted devices to create per-device monitors for on each site. Default: 100.
+    A WUG push is refused if any site exceeds this limit.
 
 .PARAMETER IncludeProtect
     Include Protect cameras, sensors, lights, bridges, and link stations.
@@ -69,7 +70,7 @@ param(
 
     [string]$ApiPathPrefix = '/proxy/network/integration',
 
-    [ValidateRange(1, 1000)]
+    [ValidateRange(1, 2147483647)]
     [int]$MaxDevicesPerSite = 100,
 
     [switch]$IncludeProtect,
@@ -264,6 +265,13 @@ try {
     }
 
     if (-not $pushToWug) { return }
+    if (-not $inventoryCarrier -or -not $inventoryCarrier.PSObject.Properties['UniFiMonitorLimitSites']) {
+        throw 'Discovery plan did not include UniFi monitor limit metadata; refusing WUG push.'
+    }
+    $limitedSites = @($inventoryCarrier.UniFiMonitorLimitSites | Where-Object { $_ })
+    if ($limitedSites.Count -gt 0) {
+        throw "UniFi per-device monitor limit ($MaxDevicesPerSite) was exceeded for: $($limitedSites -join ', '). Increase -MaxDevicesPerSite before pushing to WUG."
+    }
     $currentPhase = 'WUG push acknowledgement'
     Write-Host 'WUG push: preparing controller, adopted devices, attributes, and REST monitors.' -ForegroundColor Cyan
     if (-not $AllowApiKeyInMonitorLibrary) {
@@ -526,8 +534,8 @@ finally {
 # SIG # Begin signature block
 # MIImiAYJKoZIhvcNAQcCoIImeTCCJnUCAQExDzANBglghkgBZQMEAgEFADB5Bgor
 # BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCCrOWkk+2ze5plH
-# A4K1Ebgd1oW+MDaUqbuTljwSdkwf+KCCH5owggWNMIIEdaADAgECAhAOmxiO+dAt
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCAZqai7XBLkODkX
+# jKhLdqRw5/L2dq67TGd0i3REnXYWWqCCH5owggWNMIIEdaADAgECAhAOmxiO+dAt
 # 5+/bUOIIQBhaMA0GCSqGSIb3DQEBDAUAMGUxCzAJBgNVBAYTAlVTMRUwEwYDVQQK
 # EwxEaWdpQ2VydCBJbmMxGTAXBgNVBAsTEHd3dy5kaWdpY2VydC5jb20xJDAiBgNV
 # BAMTG0RpZ2lDZXJ0IEFzc3VyZWQgSUQgUm9vdCBDQTAeFw0yMjA4MDEwMDAwMDBa
@@ -700,34 +708,34 @@ finally {
 # Z28gTGltaXRlZDErMCkGA1UEAxMiU2VjdGlnbyBQdWJsaWMgQ29kZSBTaWduaW5n
 # IENBIFIzNgIQB5zg5NEUf4XNOXPPdi036zANBglghkgBZQMEAgEFAKCBhDAYBgor
 # BgEEAYI3AgEMMQowCKACgAChAoAAMBkGCSqGSIb3DQEJAzEMBgorBgEEAYI3AgEE
-# MBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCBw
-# m+cmQEztoxxX/MhDlmU9J124X8AXcv4ewy5R9z99wzANBgkqhkiG9w0BAQEFAASC
-# AgB3mImWov5Yi35/dSpKbkOqaFgORsGOQdzViV6T1ilu2pco2GpRtOj3f7XY/rO8
-# eFmJDirMRhIFHUcjbqeky+gzh3e7gOBkMtLMI7bPbRhtSTIGQe+HSL4of+jOb4tt
-# mJqm6ugx5lm1UCvFG/n26cAqbjAAFow7UHCq4yXcaFTtaKXf/obFH0o2OuyLfkn6
-# Y8B6U4CegeoEj9QG44lOJUHzdTTuU2DwJTRrTEUDNdALrv/tRbrJU0iswNdVuaA2
-# Uy0dlZbBFKQMfPKU3t6C+yeUDjJFLoD+vDLFfFS+qnjgKh0/vBjPSp3metMkg4/J
-# tiUBebBFGZlSOy5ZLQayr4Uh3CW7Q/I3S55+kp+ic/mzIJcPQVljHA0QqGP+wdau
-# p1yoWCX8B3IwuXMJyM/iCqhIJahv9/68yCEtAnqoq7vyvmq5tXPEnnyaY3j74Hqt
-# USqVkVCOeCWNYP0B9oOgvDgoMVAGaG6MjrvbBcQsFdIHgKrn0dN7TmgJK1adMb9w
-# +UtFpV6v7OSzNP692Wuc6Y+Fh/uZuSLjaOIQPt1ZxwF0cFOWN0035qCnp5euTMXW
-# q83LRIwryW17Y8MQNOCn7ns0Y5dhYTW5/IZELEdeqSWVngZqc9Mk3UIMbjDOMmH4
-# EhxAiKJhJ6iHRq95nhw3GwXfYWaocC9EIizye1VAHd6iy6GCAyYwggMiBgkqhkiG
+# MBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCBn
+# Pyb5+PbsXNgTNljxnyOyMqjAEzMLBlIa84vwGd+yvTANBgkqhkiG9w0BAQEFAASC
+# AgBM9Gq4iypB5JnE6LLsxL4ifoW19uAbj3sRXE7act7PRILRCQWvUzK1JOOSiBVH
+# ++F+PRgG9zeWMGmzkaiPL+lwrhIY1xX/4osAzWpNeqW5+Cy8yA1d+i4q4bMtGiDy
+# 7I9olct5PiiGg6Kna7fubThCQ5mWOXv0IdU1OylYsTahGOP6062ZclJhCkMXorOa
+# 3eAAx2f8eAI5svVVzzFjKWrTxqROkDBx5i/Ue4z0FUjGA0WRN6esgeQWHCUxYXQT
+# LRxpIfZGJ9wnisAD9IWTYphImVdaZZW0KAq4SfvxkTHnU7ixY2xYqGFl2JijWxoe
+# K1DPr/Kfk0HBK4XdcxYJVf5MeqaPEhNnj9cEgXLEwbx8kyu44l6EcbZcxl0v+Cd0
+# 2M69ARQjaw+6RckZX7iF0xKmyGOxanlVM+Ju/0QpEv2S5muIdXrBJ2wx6DFxF0HQ
+# z3CfNHEUgHRaIBzrqOPDGbGMyjAPB3FmAN937v/a4eK/Y2pDi2XvOc2W8ZzxVzHR
+# Zm5cRM7I1VwItJ6bF/0qZ1tYpHXOC7yCA+3qFSjUh2655oxPBYNqlwnEvf8uGT5o
+# 2/B5EIEOhiN1rJe6qUhHaCnwL+eMe4o/y6oyHbTTtEjMU0ltKB9m5j7gNKCYqyqT
+# ac0x6oofYp4Nm2ZourVhtwFaXnESH9udHHakXeEnhHiX6aGCAyYwggMiBgkqhkiG
 # 9w0BCQYxggMTMIIDDwIBATB9MGkxCzAJBgNVBAYTAlVTMRcwFQYDVQQKEw5EaWdp
 # Q2VydCwgSW5jLjFBMD8GA1UEAxM4RGlnaUNlcnQgVHJ1c3RlZCBHNCBUaW1lU3Rh
 # bXBpbmcgUlNBNDA5NiBTSEEyNTYgMjAyNSBDQTECEAhP3DNPfkVO28MPj/mSGDUw
 # DQYJYIZIAWUDBAIBBQCgaTAYBgkqhkiG9w0BCQMxCwYJKoZIhvcNAQcBMBwGCSqG
-# SIb3DQEJBTEPFw0yNjExMjIyMTQzNTVaMC8GCSqGSIb3DQEJBDEiBCCfmSCGwmNw
-# YYqvHytaVvYyERtvhpXE6FpAxvxEY0+LJjANBgkqhkiG9w0BAQEFAASCAgBFNOQT
-# FyEAiUJD5F8RoEXsq5bSzfPQWHwe6sgtdlKbQ/wcUgbglDv+bon7ei+gkJ40/jAI
-# 5MzWOySkjFQmybBJqeirHYYexlflxFNva3eQdk6+hh12rXEBxy1PSeDnGBOMhCDt
-# jQc3js/JvbIiqiSZ0R71RxcjhpXE8P70V1MErZ1mSDXNb+xibOModMF3CHc1Gaov
-# 6fHMeaA+8UlHbACAhB24QS/xj0ePxuRCFPMUwXASD3BWuVnJ+HgKTYwpmt+qGAD8
-# K1bD45kdnF+8irq9rF2wlAqcdqll+mqeCJpYKMX+5vC3mZB1cC8XU6Wqp65skiZb
-# d0dUlBQ6NaRiw+vY+TmTERqJaG9rhJACXyo/GSOyZayd6bYGVig97z/NFAP5PoGC
-# I/0yUSXRL28KILi7efiyE4FaKHa4IplExuxAjWDL2UUGbUzeUdM7oeEqCmj5Yuse
-# SKSq+iIigOaA8KBiFoLwH6wNFaJ2d8MWXoZhP0FaTM+ttH4BVgZGDFNv0zrBRfLq
-# S8J6ScY4yBJTkJUvvqm0AzcoNV2PTOW2jopdceBvQpsmVwyNCrIPx4gUBKG5uUXK
-# AtRcqAn4UBIQIutYDHkPTaevFq7EQogRRCh6xDzyp7rVioQETsAJjd7K+4jffF5n
-# l31dcIwBzg2rt+0lpIuZxGUIEODH8yPnNQaEBQ==
+# SIb3DQEJBTEPFw0yNjEyMDEwMTQ1NTRaMC8GCSqGSIb3DQEJBDEiBCDBNv+36y+M
+# h/Kxg3GYiFFxWdd/4pcUOkMJc0AvWROZQDANBgkqhkiG9w0BAQEFAASCAgACDMPn
+# 077DaBVUq8ZvFIXMNrSiwQq/UjBfvrAmZR34U3aVkdwNSKKQPIwuMweKVM+HRfhZ
+# 9fjg03OzU/5Rn4Ci4TVeQH9XlMTbmnXxJicCMz2ve16JpEhV7cfLiwb1lgv3x0b7
+# XfEV/+u7cqPGV9y50WEpjmsTsgCWQdlZBS5PVNvMGoC4ioVHkhhwtOXKSnU7k/47
+# uewzhDxbJby1zHQ/ZVu0T75jF9petT+38Kmk4BtHV4mx5bIrhh4q1GVCZG3WdDtk
+# BhFN87O3P/NNwlOMYzit1QaAXjTsxmGHsAConHKfuNdYxB+Dt8gAsth3N3yKuknD
+# /yJOVl7Q4L23ouAmw3N2vz8ucMtRaqmx7Nz4l/qOcOJQWOMYizKe5+Bf80d6DVuw
+# kRejriIFQLYK5MjQ1R8daD3uXoNoSLGmdNii1LxAHmz29AGvtA8tsSH7uVFGudQF
+# QJkW1N76xMkO8IZYGiXnJxARP40QB1J3jSXwC/QIBQSPPucIIffMEaBpk5TbWAPs
+# gLas+wkYVNRmLqfKp0pNrqLi8zjBlmxTqMUey8Mn1mffHLnbEgyI6voYE3FST8pJ
+# GnyUtzghh83QjybwBmm/k8rY1m3GJbZeHBHQlolo80ZUVNKjRM9IMCnpM/e79K51
+# ey3Aac0ICG+HPwSN4SYWnNYb6d6WfNenVT1hIw==
 # SIG # End signature block

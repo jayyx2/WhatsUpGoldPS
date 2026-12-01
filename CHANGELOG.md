@@ -2,6 +2,8 @@
 ## 0.1.23 - 2026-11-18
 
 ### Fixed
+* **Discovery wizard and scheduled tasks** -- The wizard collects GCP key-file paths, preserves Azure tenant and subscription selection, forwards custom API ports, and treats emitted test errors as failures. NvidiaSmi accepts both wizard-created credentials and existing SSH vault bundles. Scheduled provider pushes use available strict completeness checks; `-RunNow` uses the task's vault scope.
+* **UniFi incomplete monitor plans** -- A WUG push stops before changes when a site exceeds its per-device monitor limit. Set `-UniFiMaxDevicesPerSite` on Provider or Runner schedules to raise the limit; reporting remains available.
 * **Scheduled ConfigDrift profiles** -- Provider and runner schedules now forward the vendor profile, collection commands, policy packs and baseline store, including commands containing separators. Linux and generic profiles require commands at registration.
 * **Cisco WLC SNMPv1 discovery** -- Setup and direct provider table queries now use standard walks for SNMPv1 instead of unsupported bulk walks. Direct provider SNMPv3 requests fail explicitly; use the setup helper for v3.
 * **Discovery runner output collisions** -- Master plans, test reports and scheduled-task logs now use unique IDs, preventing separate runs in the same second from overwriting one another.

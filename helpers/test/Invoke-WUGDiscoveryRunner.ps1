@@ -152,6 +152,8 @@
     Redfish BMC targets.
 .PARAMETER UniFiTarget
     UniFi console targets. Each console is scanned separately.
+.PARAMETER UniFiMaxDevicesPerSite
+    Maximum UniFi devices per site for monitor planning. Pushes refuse truncated plans.
 
     Setup-script providers also contribute their native monitor plans to the
     combined master plan. Cisco WLC controllers are scanned separately.
@@ -262,6 +264,8 @@ param(
     [string[]]$NetworkNeighborsTarget,
     [string[]]$RedfishTarget,
     [string[]]$UniFiTarget,
+    [ValidateRange(1, 2147483647)]
+    [int]$UniFiMaxDevicesPerSite = 100,
     [switch]$IncludeProtect,
     [switch]$UseSeparateProtectKey,
     [switch]$PushToWUG,
@@ -665,6 +669,7 @@ foreach ($providerName in $ProviderConfig.Keys) {
                 }
                 if ($providerName -eq 'UniFi') {
                     $setupArgs.Target = [string]$run
+                    $setupArgs.MaxDevicesPerSite = $UniFiMaxDevicesPerSite
                     if ($IncludeProtect) { $setupArgs.IncludeProtect = $true }
                     if ($UseSeparateProtectKey) { $setupArgs.UseSeparateProtectKey = $true }
                     if ($PushToWUG) { $setupArgs.AllowApiKeyInMonitorLibrary = $true }
@@ -1029,8 +1034,8 @@ if ($fail -gt 0) { throw "Discovery runner failed $fail check(s). See the report
 # SIG # Begin signature block
 # MIImiAYJKoZIhvcNAQcCoIImeTCCJnUCAQExDzANBglghkgBZQMEAgEFADB5Bgor
 # BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCBiE6JsCBk+IZ3S
-# z2B7UlQlb7RpFZP2MdflbkziAb9Xw6CCH5owggWNMIIEdaADAgECAhAOmxiO+dAt
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCDbVibxQVQmKajw
+# DLkRog5PEhiV7lldnvFQ9L8aWqXjaKCCH5owggWNMIIEdaADAgECAhAOmxiO+dAt
 # 5+/bUOIIQBhaMA0GCSqGSIb3DQEBDAUAMGUxCzAJBgNVBAYTAlVTMRUwEwYDVQQK
 # EwxEaWdpQ2VydCBJbmMxGTAXBgNVBAsTEHd3dy5kaWdpY2VydC5jb20xJDAiBgNV
 # BAMTG0RpZ2lDZXJ0IEFzc3VyZWQgSUQgUm9vdCBDQTAeFw0yMjA4MDEwMDAwMDBa
@@ -1203,34 +1208,34 @@ if ($fail -gt 0) { throw "Discovery runner failed $fail check(s). See the report
 # Z28gTGltaXRlZDErMCkGA1UEAxMiU2VjdGlnbyBQdWJsaWMgQ29kZSBTaWduaW5n
 # IENBIFIzNgIQB5zg5NEUf4XNOXPPdi036zANBglghkgBZQMEAgEFAKCBhDAYBgor
 # BgEEAYI3AgEMMQowCKACgAChAoAAMBkGCSqGSIb3DQEJAzEMBgorBgEEAYI3AgEE
-# MBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCB6
-# iuVdyUAxazHurCt4rT9QWe9+UZ9OEy7/J+KCzY7A2zANBgkqhkiG9w0BAQEFAASC
-# AgAvnC3LsRUmJaCUGpnt+0XbniEKY38ANGb0BZ3eDZLosTkxwNqSjwKs4k0cCVIO
-# n2i7voQJ/hZh01BT23Apv2c74Jky8CiaLCGtNOnMOzB627JPvEak6slxAG5isibr
-# o62/4Zq/5zIOQis9cOdZdvaDSeihymaAKhMUZtE6ag2QBcznCEtDpld14aXiU99b
-# coy9LCmY/D/sUbSUoWAB2oXXXYHF8UmnMqNg83HpXspgJ17MKqc7fg83lVtpVMqx
-# 1RHGk0ZGdOhkpwPHUt/Q3MUV/s1Jf6sqynJIF0Zb07KYgthVANOtID9dVnpi1zYP
-# mchs5qAGzNBVNnRYQskT2zJ9BTFjgtKhXes9Mgb1EZvgl71WFZsJI41cW0U8fqFD
-# YC7nMl+VFh5O9mKQy1OJcdfYnO/tG0JOqvYZGI9vYaHkBsjuWGUG3Ww48hEBTHwh
-# LaUw3Dr2iTZO+oxAOhrTjpyXxf1o04ZJijC/T6Fjpkhu35tbCxGAiE+K0h/yZfml
-# zjhi+iNcKYzZFou+JvrdT4v2ybsDI/0+M1xixGhkjtQHWzHY9gNLs6gq4Z81TmMU
-# uIkRfdFrcgOVbA0rWiL7KnAi+WUfWDpEyf1gse58iKx8qgjMChJpjJ+UCFb9acTw
-# Vqn+RDAIX5VnTXc7nY1d1Xxvel2jQvXFRhp8LbWdd1b4FKGCAyYwggMiBgkqhkiG
+# MBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCAz
+# oVvd3JzvbNVCF+8+t/Em/2t3KiOYz4tIlD1GpTtQHjANBgkqhkiG9w0BAQEFAASC
+# AgA364owWpPOuoqNwDMDb0+BxkIwQewRdkEeoCoEgSudpL+DEkpn0cXzedTKTlXv
+# xS6sQFsREA7zSrf9ejUaFA6GIhP/jWmumYWgtEQKVKQSkyW2RajBGJswwGZn+wcS
+# 2iE2Pg6DPY8/Sq9Q3ISof5RTi4zOfddTk+pFgrtFwNaRoqQ4hzZKcMSPz2zRqLZk
+# JlYHaXHu/cHnj7cFOlHhVKhZnCHQqK0SBU1oz/a5SF5EgAngpebWRw+nstxkctyL
+# zNnufQ5ToYxEMVPEmj+fxLPn1VMc2aj+7tMzWsVrHKjmbHOof6E0ydAk+tsO0EpE
+# vxeg2yJNq81X+bpIUuLUI4yFgVH7I0ikQdTtQBSFmA8qdfZZQU5LXdYPBWtcld4g
+# 1154kmt5jXfNKTjbQnrqWEBMcX8awrPOmKM0sB24Kr3rCUqISZEJGEZMudDljOC3
+# TEz7Iww0qrSp9mJpErLml7eXUcFwFgYKYtDb1CZzqJLxi6dC1Al33dzV7Qla9FQx
+# RFcwVaNeLkwsB9P/nkEWcu2tl5QeAKC/kTSlwBIA0YIypRJl37ltZZYIjBmSf1Au
+# d6UHapH31MtHzq9fe+sQsGFdnm9f+CiYauMd2KSCm9hAKq5bSlrkcRgrR4eyXHrM
+# Uk7Y9fDqgOgIoccApETjoHyXX7lRP/PhyVSC6vcCdXmr7qGCAyYwggMiBgkqhkiG
 # 9w0BCQYxggMTMIIDDwIBATB9MGkxCzAJBgNVBAYTAlVTMRcwFQYDVQQKEw5EaWdp
 # Q2VydCwgSW5jLjFBMD8GA1UEAxM4RGlnaUNlcnQgVHJ1c3RlZCBHNCBUaW1lU3Rh
 # bXBpbmcgUlNBNDA5NiBTSEEyNTYgMjAyNSBDQTECEAhP3DNPfkVO28MPj/mSGDUw
 # DQYJYIZIAWUDBAIBBQCgaTAYBgkqhkiG9w0BCQMxCwYJKoZIhvcNAQcBMBwGCSqG
-# SIb3DQEJBTEPFw0yNjEyMDEwMTE4MDhaMC8GCSqGSIb3DQEJBDEiBCCNBtGqaKjX
-# f6TlYDrYuDqcRn6XX1jLGw/cjyI351t7JTANBgkqhkiG9w0BAQEFAASCAgAsVwq7
-# SynW2uKgZ0MHBJRKc20ZMi3iqduq9NgEjzE/4woPq7vvzsqW1fTXQalCVKIcFAsi
-# IFk9OqHCyvA9tNufHxmqCvlxBJzLFKVIrvpjVPfmkyVCKureVIs8Atfzjz5dtGfU
-# NUoXdoGOSxan4hMWESmbsDkccqywMJHkj/hG1S2WYLOwOZogzZlXtDku1+4LD2A2
-# ydW5+lljT1LzcplbJsS7hGc881Qf4Zc+4dCZ7Fb/BrpQIGUGTEmcMR/PJ2NiXEWd
-# Z9Tv2x5hyQFGSKgMIkZFx9SRkMErWlwUHUSiuLJAnuXUJalDbEg1LBp1uyfe/I7q
-# j6oosPJ5RkAqElf4/OkLA3UYZskScL4Qeo/Q2kWcQr3qWG0vqGUVEx8NWzZSU4mn
-# ZFaajU5zne+a536El+vmRFuTU+ISL9LAviEAFa5r4e6S5Pb8ofPgt1P6hT7fw/W5
-# HzP8Ugnn9zabHTpHfXzrghEA/18z+oqxp90vTowX7pVSCkyqEUmtAkK2QyQG8yqL
-# PIQH4PJqMLyRmonvjhb05ak4RNpuXEwMVUikWfyVZLexQkBVKHkTyAyHXrDCtKRs
-# HJz+Vr50GqQt1TrXjr7GpPGzcckdn3qlAMcJWgoqisageLbLDRU/0VaZjEXg84A5
-# 4Pv6S7cB0NxNRkeOLIFV/T8Eu/IfCzcOrcPZWw==
+# SIb3DQEJBTEPFw0yNjEyMDEwMTQ2MDRaMC8GCSqGSIb3DQEJBDEiBCDuNxzhE/in
+# LSPvfIcDda1/kEut9562DgwiRJ9zbZfnIzANBgkqhkiG9w0BAQEFAASCAgB9u7Xx
+# D7cWZgwgcFHLjAu9GwBijhTXaxUJKpUmlpgOlWTn79PMm2aMVqtY68NriHJFMSzh
+# s04ODR1/4vd/niyOOed8CtHoDDoZmQmBJdYHEeL8NcZ9WpzeTXE7qgmsy5g+nH7V
+# jlheYPfqX1WYJVLQWgOhgcsRmY1qy+jQmPtV/q1KoNsSfFXKxWqWRGWmdNgxjTTz
+# 0Mtpeqaqn0yEjEfDEWJmYItNZ2rUPAvOWklMgm0VbJqxRKUwsS4UssAVC5VbPO1m
+# MyT+FJHH9dykfNRyyP6r7xCQZPUeawyIVGaJDBeNVRS7N1ejFxnq7LeEoMUgsGPi
+# FO4/ingWTtsBEC9EetuZvoEgXQYLaaNYstrxEyzEfosB6ID4q7kGLC7enCF9wKjV
+# 2F14kKGtf1zbDnPrxUjH9BzDjgvkxQNDc0klelgctgQuXLf9U5pc0lQ2gA7hZfMy
+# 1yyoXV64CPKBsRQ13MsC+Af2hpav3SllzbaMkRRp41BB4+CXT6I/Rl9xG9eDzEKa
+# IU9b4avcgYJmEtzp5St0p6LmswSBEJJWGisHRB+PNjyySM+576efXEOYbyq+a1Mn
+# 5AWl63Waujz4kiISnZjJ8JCmCB3fv97XsolblsBXgrxaR4lsSz9PWG2VPY+JqN49
+# qXpa9XcvBYjIjqaIyPQqwXcF7o/7OIkUXsiGJg==
 # SIG # End signature block

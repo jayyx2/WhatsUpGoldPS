@@ -163,6 +163,8 @@ Register-DiscoveryProvider -Name 'HyperV' `
         param($ctx)
 
         $items = @()
+        $requireComplete = $ctx.Options -and $ctx.Options.RequireComplete
+        $incomplete = [System.Collections.Generic.List[string]]::new()
         $targets = if ($ctx.DeviceIP -is [System.Collections.IEnumerable] -and $ctx.DeviceIP -isnot [string]) {
             @($ctx.DeviceIP)
         } else {
@@ -244,6 +246,7 @@ Register-DiscoveryProvider -Name 'HyperV' `
         # --- Helper: Gather host details ---
         function Get-TargetHostInfo {
             param([string]$Target, [PSCredential]$Cred, $Session, [bool]$UseDirect)
+            if ($requireComplete) { $ErrorActionPreference = 'Stop' }
             if ($UseDirect) {
                 $os  = Get-WmiObject -Class Win32_OperatingSystem -ComputerName $Target -Credential $Cred
                 $cs  = Get-WmiObject -Class Win32_ComputerSystem -ComputerName $Target -Credential $Cred
@@ -252,6 +255,9 @@ Register-DiscoveryProvider -Name 'HyperV' `
                 $os  = Get-CimInstance -CimSession $Session -ClassName Win32_OperatingSystem
                 $cs  = Get-CimInstance -CimSession $Session -ClassName Win32_ComputerSystem
                 $cpu = Get-CimInstance -CimSession $Session -ClassName Win32_Processor | Select-Object -First 1
+            }
+            if ($requireComplete -and (-not $os -or -not $cs -or -not $cs.Name -or -not $cpu)) {
+                throw "Required host inventory is missing for '$Target'."
             }
             $hostIP = $null
             $netConfigs = $null
@@ -405,6 +411,7 @@ Register-DiscoveryProvider -Name 'HyperV' `
                     }
                 })
             } catch {
+                if ($requireComplete) { throw "VM enumeration failed for ${Target}: $($_.Exception.Message)" }
                 Write-Warning "VM enumeration failed for $Target : $_"
                 return @()
             }
@@ -432,6 +439,7 @@ Register-DiscoveryProvider -Name 'HyperV' `
             $conn = Connect-HypervTarget -Target $seedTarget -Cred $cred
             if (-not $conn) {
                 Write-Warning "All connection methods failed for $seedTarget. Skipping."
+                if ($requireComplete) { $incomplete.Add("Cannot connect to '$seedTarget'.") }
                 continue
             }
 
@@ -501,6 +509,7 @@ Register-DiscoveryProvider -Name 'HyperV' `
                             }
                             Write-Host "    Clustered VM roles: $($clusterVMOwners.Count)" -ForegroundColor DarkGray
                         } catch {
+                            if ($requireComplete) { $incomplete.Add("Cluster VM inventory failed for '$seedTarget': $($_.Exception.Message)") }
                             Write-Verbose "Could not enumerate cluster VM groups: $_"
                         }
 
@@ -577,6 +586,7 @@ Register-DiscoveryProvider -Name 'HyperV' `
                 $hostMap[$resolvedHostName] = $hostInfo
             } catch {
                 Write-Warning "Error getting host info for $seedTarget : $_"
+                if ($requireComplete) { $incomplete.Add("Host inventory failed for '$seedTarget': $($_.Exception.Message)") }
             }
 
             # --- Enumerate VMs ---
@@ -625,6 +635,7 @@ Register-DiscoveryProvider -Name 'HyperV' `
                 }
             } catch {
                 Write-Warning "Error enumerating VMs on $seedTarget : $_"
+                if ($requireComplete) { $incomplete.Add("VM inventory failed for '$seedTarget': $($_.Exception.Message)") }
             }
 
             # Cleanup CIM session
@@ -632,6 +643,7 @@ Register-DiscoveryProvider -Name 'HyperV' `
                 try { Remove-CimSession -CimSession $conn.Session -ErrorAction SilentlyContinue } catch { }
             }
         }
+        if ($incomplete.Count) { throw "Incomplete Hyper-V discovery: $($incomplete -join '; ')" }
 
         # --- If cluster detected, also enumerate VMs from cluster resource
         #     groups that weren't found on any live node (failed/offline VMs) ---
@@ -756,12 +768,14 @@ Register-DiscoveryProvider -Name 'HyperV' `
             $vmHost = $vmInfo.Host
             $vmHostIP = if ($hostMap.ContainsKey($vmHost)) { $hostMap[$vmHost].IP } else { $null }
             if (-not $vmHostIP) {
+                if ($requireComplete) { throw "No reachable owner address for VM '$vmName'." }
                 Write-Warning "No reachable owner address for VM '$vmName'; skipping monitor creation."
                 continue
             }
             $vmId = $vmInfo.VMId
             $parsedVmId = [guid]::Empty
             if (-not [guid]::TryParse($vmId, [ref]$parsedVmId)) {
+                if ($requireComplete) { throw "VM '$vmName' has no resolved Hyper-V GUID." }
                 Write-Warning "VM '$vmName' has no resolved Hyper-V GUID; skipping monitors rather than querying a cluster role name."
                 continue
             }
@@ -906,8 +920,8 @@ function Export-HypervDiscoveryDashboardHtml {
 # SIG # Begin signature block
 # MIImiAYJKoZIhvcNAQcCoIImeTCCJnUCAQExDzANBglghkgBZQMEAgEFADB5Bgor
 # BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCCOpNVYktvwDvEf
-# 70H/Et0XRXUbqdKXAnBUgA6CPF8MKaCCH5owggWNMIIEdaADAgECAhAOmxiO+dAt
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCAC3CRa93mfFtO+
+# ZRwR5953jNhT0WfXgtYTtI5Tp+VWUqCCH5owggWNMIIEdaADAgECAhAOmxiO+dAt
 # 5+/bUOIIQBhaMA0GCSqGSIb3DQEBDAUAMGUxCzAJBgNVBAYTAlVTMRUwEwYDVQQK
 # EwxEaWdpQ2VydCBJbmMxGTAXBgNVBAsTEHd3dy5kaWdpY2VydC5jb20xJDAiBgNV
 # BAMTG0RpZ2lDZXJ0IEFzc3VyZWQgSUQgUm9vdCBDQTAeFw0yMjA4MDEwMDAwMDBa
@@ -1080,34 +1094,34 @@ function Export-HypervDiscoveryDashboardHtml {
 # Z28gTGltaXRlZDErMCkGA1UEAxMiU2VjdGlnbyBQdWJsaWMgQ29kZSBTaWduaW5n
 # IENBIFIzNgIQB5zg5NEUf4XNOXPPdi036zANBglghkgBZQMEAgEFAKCBhDAYBgor
 # BgEEAYI3AgEMMQowCKACgAChAoAAMBkGCSqGSIb3DQEJAzEMBgorBgEEAYI3AgEE
-# MBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCBh
-# iyOUw7pyKEq4rhoDQl2ZfX5Y8vAuWvAvnDSyWeIOVTANBgkqhkiG9w0BAQEFAASC
-# AgDke/gDvzSlABA3CIqwjUWtjxGTgauM2xi9c8BMJIePhydlhkVxtdsCsxAKPze/
-# QQMyQSmaEeLdkeVBYRLPJ+7UCGkSHgI9rf2NtZCSLBBerdWd+Hfp9ThpZAcHEJXy
-# HM7o6L0Vjt/tlLz9ON8p0pUYAd6jU3s6fzD0XgLcGetZjcCu6wqPS2dhdJekgoWT
-# R0EL3JXiHT6pGB/MNufLAAE4bXlf5uexl+n5tJ4nP97/wblOMQF258BJKbhWF9N1
-# RcMFeArZL/hQPICkBnFEAxGSn4elddOb8ZZHTmG/0/EDep2sST7+zXEkWbAnyUY2
-# CM/5ToYzDjYuA7tpLNib2pms8CkcB9eM+kLThi8vTamyqqFJicYfpz5MX0uBXseO
-# D3NQf0a5iP4ACtQUdxbx1h4ir7QW86zBW6LBwnACHWBT/HePdGc9CfN9MCt+IeM9
-# AL46gUGzIOIWwGXRnrN2vuBRrE9kTTXIgCR/AuzcLk/BNSvSyBtucXxUe0P4wsgd
-# lToV+xVdzhkhwwtTIvqbIfqenA4CcQaKeBcOaZEgZoNBvUu1UZy6rpoJfyvslpIk
-# eGGHSIC7XdC0BNS9KRbklRl2ggxDqh9mlq0dNrhvFWMQKP93X7ppmn56w+2fW/Df
-# abQAdwbZaGPTd95tLGZCPj/xrZMRv5SVrE3gz5sCu2SCyqGCAyYwggMiBgkqhkiG
+# MBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCC6
+# 6skJIs8E0VnWmPnBaowF0hJgcl493g0xZSJ7NwCByjANBgkqhkiG9w0BAQEFAASC
+# AgCzqq4h9NmkKUorchOVlWWqalmcZvh1r5lzch/GX6Ep6DrWhwOwVU/Nbt2eol9l
+# uCB0wNZUk1C2tJ8wQhEpkmwD8G7+hvfcEyqbPHy87pPZQSQOpQi1ko/xCyIu08J2
+# lE5GyvaKWs37hikO99PoZpFmeTeP70TVImmnLPOTqcfYSxHK2zQBSyVwcYVvvxD2
+# Nsd3vJgCtbhrdV1cU4TpvVbBz6Ps67/mPmpKt7TyYZ78xlcci/A1adL8HXPTRBpF
+# /N9axS82STvm4pe7b+Z6Nu0VHQceGUOgyFY6L34gPVtmmzqOX6C7ZhJqv+meflwq
+# 6U1mfdFa/9RZ6+16gGmVfyh1u5y7JpmAf7BHGUvcUDrSHp4AUkAuK8o/ApC+rnUb
+# eiW86nHpfsTcR7Stdh3K7eaZTFYjVsboSeOyMOhFEDOQ+KdvNX3JU+zlozH17M1C
+# 6KWGJlWmuv3xaDNIHl2cp5fP1b7Ow9plroCm92ltwBrqClqCVd0zNSAJxpkRgTEr
+# KxVregxFZOYk/FO59NZrFCuGwjw4Q/Hwz0PvUjeClipyGGEty9O5zH97cm0VXXvN
+# jvZUKvlLdHQ/UlkLU4MHVCnCIYmqZumApGmi1bcEBD11m4vjFWB+gQ/1B6jt8h9x
+# BRKBsf9a8/T1oOIe01vgQQTyI0mq7jZWHHGtw77JpBGt66GCAyYwggMiBgkqhkiG
 # 9w0BCQYxggMTMIIDDwIBATB9MGkxCzAJBgNVBAYTAlVTMRcwFQYDVQQKEw5EaWdp
 # Q2VydCwgSW5jLjFBMD8GA1UEAxM4RGlnaUNlcnQgVHJ1c3RlZCBHNCBUaW1lU3Rh
 # bXBpbmcgUlNBNDA5NiBTSEEyNTYgMjAyNSBDQTECEAhP3DNPfkVO28MPj/mSGDUw
 # DQYJYIZIAWUDBAIBBQCgaTAYBgkqhkiG9w0BCQMxCwYJKoZIhvcNAQcBMBwGCSqG
-# SIb3DQEJBTEPFw0yNjExMTQwMjQwNTlaMC8GCSqGSIb3DQEJBDEiBCAcU3zx4L2j
-# M3SbnLb66T2/PCCxl/mwK4fYH6FpOga2XzANBgkqhkiG9w0BAQEFAASCAgBsSL4Q
-# uyV4VEJJuRD9JnZHLDHzQsEtXREsxyTLPuu+c6srRAk1RrYUMP3MFkcDb+5kw4ro
-# TRsaS91wbfImD5A8BBYFp4l4s6+aLCbZb/5e0DodHWtIZR0+VRm6FcibVs2EXi7T
-# WU7zei0NKiLDDkNoZ8zVW36P1kipl2Yo6nOAdqYjOY4sDQyZ1nfmEKA7AWP8FFcq
-# TZ3H1sawM8UWt1zMeI7yBwRV5xH1ZRz9aH1jkx/QAlq4+rXBnsBWyu5C9ySiSaGn
-# B28e3alPiPY9fhAd7ac4RG43zEDDm+RpatzG/q41jWyW+B/Yhau2XhEC50jXr/4x
-# yQn//W5P/+LsAze5KiFJmJtm49iaZIata6yJUIe/arHA1EmX6Z+wcUbn0Sl27iRP
-# TtwgUeCnitRRF12Qv5SZbZEUCy4IH4iHfUF1Kg1GcogAWu9Jnos7aKv38s6DVPjm
-# gc1elZ9Ak+hBTtvX97gZFRzdG/KTiQY1Q9Afp7URY0E60LekyXm419V3yJ7Nf4zB
-# A+kuBjXZJDLPV5f8EXWW1f/bIN7TS4ra3bkMZIf21xO5tG3hzxWsRSNlLrXHXlAD
-# 4XZj2DCEQP2cBCuaN/nAacSOPPv9/I/DqyIQPqLi30D7GNs0SKs+qEhMVrWawDqL
-# IvIYSP3R+0aasrmAxvMhXZB0Lg4UevYHDO9vgw==
+# SIb3DQEJBTEPFw0yNjExMjIyMzMzNTdaMC8GCSqGSIb3DQEJBDEiBCDtMIifuqqC
+# 6TMp3YSvT4G1aeGwt/nEd0ibO9Fp+5dRXjANBgkqhkiG9w0BAQEFAASCAgBGlaLC
+# iJ+Vpmm2+nO3TNaUvRQAm63wg7kwX5E5p+PogdLteCj6L2nS6tYAmqILd+EVqtQm
+# N0hRiGA1B5oMxU5AZFrOOvrvqTadfhpcb6u6lTXXIXBQh7C/F8goL5//NCgWp+dl
+# 7kKL41KDjV30T41Vu1fd3VqfIsrx3yhBsdcIIYik+3RWXCOGkNF2s6/B1D2G7ZYy
+# Hz/wuy0ATJf5CBMZZprweUU6FGGtLcEuGXMq9JSngiVJ0yC9Mm3OFNX1XvH+9DRl
+# UsEIgIsGmbvMZ3/VMTIP8qKb4wEA7bPXOjmcAeLXJDhUie9KJYhTct7AmLxiOS/S
+# lY0w9b7t+Akdlg5IC6G7s/oAIhz732QX0QfM0i1YP7zM0UPkvhraAVFnvZvMcrdz
+# XUXOqSrfqJxp9ZrveM0vmA2hvpZmk93wciwX6fc0z7ZPqhnUlFz490xSMr1tYUMj
+# jwOu/7EryPWW2Dv2JPMBTDv98Za0SB+UPWAdwU0uPtwdavPKPdAsj4CIzrsOIe6b
+# 86jm3llfZKg5rYnNmSdn6sTBSn2uWSEa+uEcjIbOOe1tSwl69x61KRjROXSCsRlQ
+# qnQACckwo268xd5kMPBuModCAyTNah1uRRpT2Bm3cYqPvzOL1GBAsEviERPua+WD
+# XCN72rEoSY6fMNVCmgjFNrIYFYBUSiL1Ibpo3g==
 # SIG # End signature block

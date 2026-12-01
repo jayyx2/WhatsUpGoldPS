@@ -40,17 +40,23 @@
     Valid values: PushToWUG, ExportJSON, ExportCSV, ShowTable, None.
 
 .PARAMETER WUGServer
-    WhatsUp Gold server address. Default: 192.168.74.74.
+    Optional WhatsUp Gold server address. If omitted, use the saved connection.
 
 .PARAMETER WUGCredential
     PSCredential for WhatsUp Gold admin login (non-interactive WUG push).
+
+.PARAMETER SkipDashboardDeployment
+    Do not copy the generated dashboard to a local WUG installation.
+
+.PARAMETER PlanOutputPath
+    Optional secret-redacted CLIXML monitor plan for the discovery runner.
 
 .PARAMETER NonInteractive
     Suppress all prompts. Uses parameter defaults.
 
 .NOTES
-    Docker Engine API must be exposed on a TCP port (default 2375).
-    For TLS-secured Docker (port 2376), certificate auth is required.
+    Docker Engine API must be accessible over HTTP (default 2375).
+    TLS and client-certificate authentication are not supported by this script.
     Anonymous monitors do not require a WUG REST API credential.
     Restrict API access to trusted pollers; the full Docker API allows host control.
 
@@ -63,23 +69,28 @@
     # Discover two Docker hosts and push to WUG.
 
 .EXAMPLE
-    .\Setup-Docker-Discovery.ps1 -Target '10.0.0.5' -ApiPort 2376 -Action ExportJSON
-    # Discover a TLS Docker host and export plan.
+    .\Setup-Docker-Discovery.ps1 -Target '10.0.0.5' -ApiPort 12375 -Action ExportJSON
+    # Discover a Docker host on a custom HTTP port and export the plan.
 #>
 [CmdletBinding()]
 param(
     [string[]]$Target,
 
+    [ValidateRange(1, 65535)]
     [int]$ApiPort = 2375,
 
     [ValidateSet('PushToWUG', 'ExportJSON', 'ExportCSV', 'ShowTable', 'Dashboard', 'DashboardAndPush', 'None')]
     [string]$Action,
 
-    [string]$WUGServer = '192.168.74.74',
+    [string]$WUGServer,
 
     [PSCredential]$WUGCredential,
 
     [string]$OutputPath,
+
+    [string]$PlanOutputPath,
+
+    [switch]$SkipDashboardDeployment,
 
     [switch]$NonInteractive
 )
@@ -117,7 +128,7 @@ if ($Target) {
     $DockerHosts = @($Target)
 }
 elseif ($NonInteractive) {
-    $DockerHosts = @($DefaultHost)
+    throw 'Docker targets must be specified in non-interactive mode.'
 }
 else {
     Write-Host "Enter Docker host(s) -- IP address or FQDN." -ForegroundColor Cyan
@@ -154,9 +165,13 @@ $plan = @(Invoke-Discovery -ProviderName 'Docker' `
     -Credential $dockerCredential)
 
 if (-not $plan -or $plan.Count -eq 0) {
+    if ($Action -in @('PushToWUG', 'DashboardAndPush')) {
+        throw 'No Docker items were discovered; WUG was not changed.'
+    }
     Write-Warning "No items discovered. Check Docker connectivity and API port."
     return
 }
+if ($PlanOutputPath) { Export-DiscoveryRunnerPlan -Plan $plan -Path $PlanOutputPath }
 
 # ==============================================================================
 # STEP 4: Show the plan
@@ -166,7 +181,7 @@ $devicePlan = [ordered]@{}
 foreach ($item in $plan) {
     $hostName = $item.Attributes['Docker.HostName']
     if (-not $hostName) { $hostName = $item.Attributes['Docker.HostIP'] }
-    $key = "host:$hostName"
+    $key = "host:$($item.DeviceIP)"
 
     if (-not $devicePlan.Contains($key)) {
         $devicePlan[$key] = @{
@@ -244,6 +259,14 @@ if ($choice -eq '7') {
     $actionsToRun = @($choice)
 }
 
+if ($choice -in @('1', '7')) {
+    foreach ($dockerHost in $DockerHosts) {
+        if (-not @($plan | Where-Object { $_.DeviceIP -eq $dockerHost -and $_.UniqueKey -eq "Docker:${dockerHost}:active:host" }).Count) {
+            throw "Docker discovery did not cover '$dockerHost'; WUG was not changed."
+        }
+    }
+}
+
 foreach ($currentChoice in $actionsToRun) {
 switch ($currentChoice) {
     '1' {
@@ -255,16 +278,13 @@ switch ($currentChoice) {
             if (Test-Path $repoPsd1) { Import-Module $repoPsd1 -Force -ErrorAction Stop }
             else { Import-Module WhatsUpGoldPS -ErrorAction Stop }
         }
-        catch { Write-Error "Could not load WhatsUpGoldPS module: $_"; return }
+        catch { throw "Could not load WhatsUpGoldPS module: $_" }
         # Dot-source internal helper so scripts can call Get-WUGAPIResponse directly
         $apiResponsePath = Join-Path $PSScriptRoot '..\..\functions\Get-WUGAPIResponse.ps1'
         if (Test-Path $apiResponsePath) { . $apiResponsePath }
 
-        if ($WUGCredential) {
-            Connect-WUGServer -serverUri $WUGServer -Credential $WUGCredential -IgnoreSSLErrors
-        }
-        else {
-            Connect-WUGServer -AutoConnect -IgnoreSSLErrors
+        if (-not (Connect-WUGDiscoveryServer -WUGServer $WUGServer -WUGCredential $WUGCredential -NonInteractive:$NonInteractive -ErrorAction Stop)) {
+            throw 'Could not connect to WhatsUp Gold.'
         }
 
         $stats = @{
@@ -294,13 +314,13 @@ switch ($currentChoice) {
         # One library read: per-name search returns device assignments, which never match by name.
         $existingActiveNames = @{}
         try {
-            $activeLibrary = Get-WUGMonitorLibraryMap -Type active
+            $activeLibrary = Get-WUGMonitorLibraryMap -Type active -RejectDuplicateNames
             foreach ($actName in @($uniqueActiveMonitors.Keys)) {
                 if ($activeLibrary.ContainsKey($actName)) { $existingActiveNames[$actName] = [int]$activeLibrary[$actName] }
             }
         }
         catch {
-            Write-Warning "    Could not read the active monitor library: $($_.Exception.Message). Monitors may be created again."
+            throw "Could not read the active monitor library: $($_.Exception.Message)"
         }
 
         $toCreateActive = @($uniqueActiveMonitors.Keys | Where-Object { -not $existingActiveNames.ContainsKey($_) })
@@ -340,7 +360,7 @@ switch ($currentChoice) {
             }
 
             try {
-                $bulkActResult = Add-WUGMonitorTemplate -ActiveMonitors $activeTemplateArr
+                $bulkActResult = Add-WUGMonitorTemplate -ActiveMonitors $activeTemplateArr -Confirm:$false -ErrorAction Stop
                 if ($bulkActResult.idMap) {
                     foreach ($mapping in $bulkActResult.idMap) {
                         if ($actTplIdMap.ContainsKey($mapping.templateId) -and $mapping.resultId) {
@@ -356,8 +376,12 @@ switch ($currentChoice) {
                     }
                 }
             }
-            catch { Write-Warning "Bulk active monitor creation failed: $_"; $stats.HealthFailed += $toCreateActive.Count }
+            catch { throw "Bulk active monitor creation failed: $_" }
         }
+        foreach ($name in $uniqueActiveMonitors.Keys) {
+            if (-not $existingActiveNames.ContainsKey($name)) { throw "Docker active monitor '$name' was not created; no devices were changed." }
+        }
+        if ($stats.HealthFailed) { throw 'Docker active monitor creation reported failures; no devices were changed.' }
         Write-Host "    Active monitors: $($stats.HealthCreated) created, $($stats.HealthSkipped) existing, $($stats.HealthFailed) failed" -ForegroundColor DarkGray
 
         # ---- 2b. Create perf monitors ---
@@ -374,13 +398,13 @@ switch ($currentChoice) {
 
         $existingPerfNames = @{}
         try {
-            $perfLibrary = Get-WUGMonitorLibraryMap -Type performance
+            $perfLibrary = Get-WUGMonitorLibraryMap -Type performance -RejectDuplicateNames
             foreach ($monName in @($uniquePerfMonitors.Keys)) {
                 if ($perfLibrary.ContainsKey($monName)) { $existingPerfNames[$monName] = "$($perfLibrary[$monName])" }
             }
         }
         catch {
-            Write-Warning "    Could not read the performance monitor library: $($_.Exception.Message). Monitors may be created again."
+            throw "Could not read the performance monitor library: $($_.Exception.Message)"
         }
 
         $toCreatePerf = @($uniquePerfMonitors.Keys | Where-Object { -not $existingPerfNames.ContainsKey($_) })
@@ -417,7 +441,7 @@ switch ($currentChoice) {
             }
 
             try {
-                $bulkPerfResult = Add-WUGMonitorTemplate -PerformanceMonitors $perfTemplateArr
+                $bulkPerfResult = Add-WUGMonitorTemplate -PerformanceMonitors $perfTemplateArr -Confirm:$false -ErrorAction Stop
                 if ($bulkPerfResult.idMap) {
                     foreach ($mapping in $bulkPerfResult.idMap) {
                         if ($perfTplIdMap.ContainsKey($mapping.templateId) -and $mapping.resultId) {
@@ -433,9 +457,57 @@ switch ($currentChoice) {
                     }
                 }
             }
-            catch { Write-Warning "Bulk perf monitor creation failed: $_"; $stats.PerfFailed += $toCreatePerf.Count }
+            catch { throw "Bulk performance monitor creation failed: $_" }
         }
+        foreach ($name in $uniquePerfMonitors.Keys) {
+            if (-not $existingPerfNames.ContainsKey($name)) { throw "Docker performance monitor '$name' was not created; no devices were changed." }
+        }
+        if ($stats.PerfFailed) { throw 'Docker performance monitor creation reported failures; no devices were changed.' }
         Write-Host "    Perf monitors: $($stats.PerfCreated) created, $($stats.PerfSkipped) existing, $($stats.PerfFailed) failed" -ForegroundColor DarkGray
+
+        $activeDetails = Get-WUGMonitorLibraryMap -Type active -AsObject -RejectDuplicateNames
+        $perfDetails = Get-WUGMonitorLibraryMap -Type performance -AsObject -RejectDuplicateNames
+        foreach ($item in $plan) {
+            $mp = $item.MonitorParams
+            if ($item.ItemType -eq 'ActiveMonitor') {
+                $map = $activeDetails
+                $expectedId = $existingActiveNames[$item.Name]
+                $bags = @{
+                    'MonRestApi:RestUrl' = [string]$mp.RestApiUrl
+                    'MonRestApi:HttpMethod' = if ($mp.RestApiMethod) { [string]$mp.RestApiMethod } else { 'GET' }
+                    'MonRestApi:HttpTimeoutMs' = if ($mp.RestApiTimeoutMs) { [string]$mp.RestApiTimeoutMs } else { '10000' }
+                    'MonRestApi:IgnoreCertErrors' = if ($mp.RestApiIgnoreCertErrors) { [string]$mp.RestApiIgnoreCertErrors } else { '0' }
+                    'MonRestApi:UseAnonymousAccess' = if ($mp.RestApiUseAnonymous) { [string]$mp.RestApiUseAnonymous } else { '1' }
+                    'MonRestApi:CustomHeader' = ''
+                    'MonRestApi:DownIfResponseCodeIsIn' = if ($mp.RestApiDownIfResponseCodeIsIn) { [string]$mp.RestApiDownIfResponseCodeIsIn } else { '[]' }
+                    'MonRestApi:ComparisonList' = if ($mp.RestApiComparisonList) { [string]$mp.RestApiComparisonList } else { '[]' }
+                }
+            }
+            elseif ($item.ItemType -eq 'PerformanceMonitor') {
+                $map = $perfDetails
+                $expectedId = $existingPerfNames[$item.Name]
+                $bags = @{
+                    'RdcRestApi:RestUrl' = [string]$mp.RestApiUrl
+                    'RdcRestApi:JsonPath' = [string]$mp.RestApiJsonPath
+                    'RdcRestApi:HttpMethod' = if ($mp.RestApiHttpMethod) { [string]$mp.RestApiHttpMethod } else { 'GET' }
+                    'RdcRestApi:HttpTimeoutMs' = if ($mp.RestApiHttpTimeoutMs) { [string]$mp.RestApiHttpTimeoutMs } else { '10000' }
+                    'RdcRestApi:IgnoreCertErrors' = if ($mp.RestApiIgnoreCertErrors) { [string]$mp.RestApiIgnoreCertErrors } else { '0' }
+                    'RdcRestApi:UseAnonymousAccess' = if ($mp.RestApiUseAnonymousAccess) { [string]$mp.RestApiUseAnonymousAccess } else { '1' }
+                    'RdcRestApi:CustomHeader' = ''
+                }
+            }
+            else { throw "Unsupported Docker item type '$($item.ItemType)'." }
+            if (-not $map.ContainsKey($item.Name)) { throw "Docker monitor '$($item.Name)' is missing from the WUG library." }
+            $monitor = $map[$item.Name]
+            $id = if ($monitor.monitorId) { $monitor.monitorId } else { $monitor.id }
+            if (-not $id -or [string]$id -ne [string]$expectedId) { throw "Docker monitor '$($item.Name)' has an unexpected library ID." }
+            foreach ($bagName in $bags.Keys) {
+                $actual = @($monitor.propertyBags | Where-Object { $_.name -eq $bagName })
+                if ($actual.Count -ne 1 -or [string]$actual[0].value -cne [string]$bags[$bagName]) {
+                    throw "Docker monitor '$($item.Name)' has a missing or different $bagName property; no devices were changed."
+                }
+            }
+        }
 
         # ---- 2c. Check existing vs new devices ---
         Write-Host "  Checking for existing devices..." -ForegroundColor Cyan
@@ -444,26 +516,23 @@ switch ($currentChoice) {
 
         foreach ($key in $deviceKeys) {
             $dev = $devicePlan[$key]
-            $displayName = "$($dev.Name) (Docker)"
-            $deviceId = $null
             try {
-                $searchResults = @(Get-WUGDevice -SearchValue $dev.Name)
-                if ($searchResults.Count -gt 0) {
-                    $match = $searchResults | Where-Object { $_.displayName -eq $dev.Name -or $_.displayName -eq $displayName -or $_.hostName -eq $dev.Name } | Select-Object -First 1
-                    if ($match) { $deviceId = $match.id }
-                }
-                if (-not $deviceId -and $dev.IP) {
-                    $searchResults = @(Get-WUGDevice -SearchValue $dev.IP)
-                    $match = $searchResults | Where-Object { $_.networkAddress -eq $dev.IP } | Select-Object -First 1
-                    if ($match) { $deviceId = $match.id }
-                }
+                $searchResults = @(Get-WUGDevice -SearchValue $dev.IP -ErrorAction Stop)
             }
-            catch {
-                Write-Warning "    Device lookup failed for '$($dev.Name)': $($_.Exception.Message). A duplicate may be created."
+            catch { throw "Device lookup failed for '$($dev.IP)': $($_.Exception.Message)" }
+            $matches = @($searchResults | Where-Object {
+                $_.address -eq $dev.IP -or $_.networkAddress -eq $dev.IP -or $_.hostName -eq $dev.IP -or $_.displayName -eq $dev.IP
+            } | Group-Object -Property id)
+            if ($matches.Count -gt 1) { throw "More than one WUG device matches Docker target '$($dev.IP)'." }
+            $deviceId = if ($matches.Count) { $matches[0].Name } else { $null }
+            if ($matches.Count -and (-not $deviceId -or [int]$deviceId -le 0)) { throw "WUG returned an invalid device ID for '$($dev.IP)'." }
+            if ($deviceId -and @($wugDeviceMap.Values | Where-Object { [int]$_ -eq [int]$deviceId }).Count) {
+                throw "Multiple Docker targets resolve to WUG device $deviceId."
             }
 
             if ($deviceId) { $existingDevices[$key] = $deviceId; $wugDeviceMap[$key] = $deviceId; $stats.DevicesFound++ }
-            else { $newDeviceKeys.Add($key) }
+            elseif ($dev.IP -match '^\d{1,3}(\.\d{1,3}){3}$') { $newDeviceKeys.Add($key) }
+            else { throw "Docker target '$($dev.IP)' is not in WUG; add hostname targets before discovery." }
         }
         Write-Host "    Found $($stats.DevicesFound) existing, $($newDeviceKeys.Count) new" -ForegroundColor DarkGray
 
@@ -472,7 +541,7 @@ switch ($currentChoice) {
             Write-Host "  Creating $($newDeviceKeys.Count) devices..." -ForegroundColor Yellow
             foreach ($key in $newDeviceKeys) {
                 $dev = $devicePlan[$key]
-                $addIP = if ($dev.IP) { $dev.IP } else { '0.0.0.0' }
+                $addIP = $dev.IP
                 $displayName = "$($dev.Name) (Docker)"
 
                 $devAttrs = @()
@@ -496,7 +565,7 @@ switch ($currentChoice) {
                     }
                 }
 
-                if ($actNames.Count -eq 0 -and $perfNames.Count -eq 0) { continue }
+                if ($actNames.Count -eq 0) { throw "Docker target '$addIP' has no active monitor." }
 
                 $splat = @{
                     displayName            = $displayName
@@ -511,7 +580,7 @@ switch ($currentChoice) {
                 if ($perfNames.Count -gt 0) { $splat['PerformanceMonitors'] = $perfNames }
 
                 try {
-                    $devResult = Add-WUGDeviceTemplate @splat
+                    $devResult = Add-WUGDeviceTemplate @splat -Confirm:$false -ErrorAction Stop
 
                     $isErrorResult = $false
                     if ($devResult -is [array]) { $isErrorResult = $true }
@@ -522,30 +591,31 @@ switch ($currentChoice) {
                         if ($devResult.idMap) { $newDeviceId = ($devResult.idMap | Select-Object -First 1).resultId }
                         elseif ($devResult.PSObject.Properties['resultId']) { $newDeviceId = $devResult.resultId }
                         if ($newDeviceId) {
+                            if (@($wugDeviceMap.Values | Where-Object { [int]$_ -eq [int]$newDeviceId }).Count) { throw "WUG returned duplicate device ID $newDeviceId." }
                             $wugDeviceMap[$key] = $newDeviceId
                             $stats.DevicesCreated++
                             Write-Verbose "Created device '$displayName' (ID: $newDeviceId)"
                         } else {
-                            Write-Warning "Device '$displayName' - API returned success but no device ID."
+                            throw "Device '$displayName' returned no device ID."
                         }
                     } else {
                         $errMsgs = @()
                         if ($devResult -is [array]) { foreach ($e in $devResult) { if ($e.PSObject.Properties['messages']) { $errMsgs += ($e.messages -join '; ') } } }
                         elseif ($devResult -and $devResult.PSObject.Properties['messages']) { $errMsgs += ($devResult.messages -join '; ') }
                         $errText = if ($errMsgs.Count -gt 0) { $errMsgs -join ' | ' } else { 'Unknown error (no details returned)' }
-                        Write-Warning "Failed to create device '$displayName': $errText"
+                        throw "Failed to create device '$displayName': $errText"
                     }
                 }
-                catch { Write-Warning "Error creating device '$displayName': $_" }
+                catch { throw "Error creating device '$displayName': $_" }
             }
             Write-Host "    Devices created: $($stats.DevicesCreated)" -ForegroundColor Green
         }
 
-        # ---- 2e. Update existing devices ---
-        if ($existingDevices.Count -gt 0) {
-            Write-Host "  Updating $($existingDevices.Count) existing devices..." -ForegroundColor Cyan
-            foreach ($key in $existingDevices.Keys) {
-                $deviceId = [int]$existingDevices[$key]
+        # ---- 2e. Assign and verify monitors on every device ---
+        if ($wugDeviceMap.Count -gt 0) {
+            Write-Host "  Synchronizing monitors on $($wugDeviceMap.Count) devices..." -ForegroundColor Cyan
+            foreach ($key in $wugDeviceMap.Keys) {
+                $deviceId = [int]$wugDeviceMap[$key]
                 $dev = $devicePlan[$key]
 
                 $actMonitorIds = @()
@@ -554,6 +624,9 @@ switch ($currentChoice) {
                 }
                 if ($actMonitorIds.Count -gt 0) {
                     $sync = Sync-WUGDiscoveryMonitorAssignments -DeviceId $deviceId -Type active -MonitorId $actMonitorIds
+                    if (-not $sync -or $sync.Failed) { throw "Active monitor assignment failed for '$($dev.IP)'." }
+                    $verified = Sync-WUGDiscoveryMonitorAssignments -DeviceId $deviceId -Type active -MonitorId $actMonitorIds -VerifyOnly
+                    if (-not $verified -or $verified.Failed) { throw "Active monitor assignments were not verified for '$($dev.IP)'." }
                     Write-Host "    $($dev.Name) active: $($sync.Assigned) assigned, $($sync.Skipped) existing, $($sync.Failed) failed" -ForegroundColor Gray
                 }
 
@@ -563,6 +636,9 @@ switch ($currentChoice) {
                 }
                 if ($perfMonitorIds.Count -gt 0) {
                     $sync = Sync-WUGDiscoveryMonitorAssignments -DeviceId $deviceId -Type performance -MonitorId $perfMonitorIds -PerfPollingIntervalMinutes 5
+                    if (-not $sync -or $sync.Failed) { throw "Performance monitor assignment failed for '$($dev.IP)'." }
+                    $verified = Sync-WUGDiscoveryMonitorAssignments -DeviceId $deviceId -Type performance -MonitorId $perfMonitorIds -VerifyOnly
+                    if (-not $verified -or $verified.Failed) { throw "Performance monitor assignments were not verified for '$($dev.IP)'." }
                     Write-Host "    $($dev.Name) performance: $($sync.Assigned) assigned, $($sync.Skipped) existing, $($sync.Failed) failed" -ForegroundColor Gray
                 }
             }
@@ -570,6 +646,7 @@ switch ($currentChoice) {
 
         foreach ($key in $wugDeviceMap.Keys) {
             $sync = Sync-WUGDiscoveryDeviceAttributes -DeviceId ([int]$wugDeviceMap[$key]) -Attributes $devicePlan[$key].Attrs
+            if (-not $sync -or $sync.Failed) { throw "Docker attributes were not synchronized for '$($devicePlan[$key].IP)'." }
             Write-Host "  $($devicePlan[$key].Name) attributes: $($sync.Updated) written, $($sync.Unchanged) unchanged, $($sync.Failed) failed" -ForegroundColor Gray
         }
 
@@ -647,13 +724,13 @@ switch ($currentChoice) {
                 "${env:ProgramFiles(x86)}\Ipswitch\WhatsUp\Html\NmConsole"
                 "${env:ProgramFiles}\Ipswitch\WhatsUp\Html\NmConsole"
             )
-            $nmConsolePath = $nmConsolePaths | Where-Object { Test-Path $_ } | Select-Object -First 1
+            $nmConsolePath = if (-not $SkipDashboardDeployment) { $nmConsolePaths | Where-Object { Test-Path $_ } | Select-Object -First 1 }
             if ($nmConsolePath) {
                 $wugDashDir = Join-Path $nmConsolePath 'dashboards'
                 if (-not (Test-Path $wugDashDir)) { New-Item -ItemType Directory -Path $wugDashDir -Force | Out-Null }
                 $wugDashPath = Join-Path $wugDashDir 'Docker-Dashboard.html'
                 try {
-                    Copy-Item -Path $dashTempPath -Destination $wugDashPath -Force
+                    Copy-Item -Path $dashPath -Destination $wugDashPath -Force
                     Write-Host "Copied to WUG: $wugDashPath" -ForegroundColor Green
                     Write-Host "  Access via WUG web UI: /NmConsole/dashboards/Docker-Dashboard.html" -ForegroundColor Cyan
                 }
@@ -679,8 +756,8 @@ Write-Host "Re-run anytime to discover new Docker containers." -ForegroundColor 
 # SIG # Begin signature block
 # MIImiAYJKoZIhvcNAQcCoIImeTCCJnUCAQExDzANBglghkgBZQMEAgEFADB5Bgor
 # BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCA4epy81Kr1foQn
-# Mn13YTcUsr0o5RX9dkVjqa2HPpZrdKCCH5owggWNMIIEdaADAgECAhAOmxiO+dAt
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCDq3sxuWQABrZmP
+# XiTIZE/VYi1rKT9MDgmSlF4JZtkEl6CCH5owggWNMIIEdaADAgECAhAOmxiO+dAt
 # 5+/bUOIIQBhaMA0GCSqGSIb3DQEBDAUAMGUxCzAJBgNVBAYTAlVTMRUwEwYDVQQK
 # EwxEaWdpQ2VydCBJbmMxGTAXBgNVBAsTEHd3dy5kaWdpY2VydC5jb20xJDAiBgNV
 # BAMTG0RpZ2lDZXJ0IEFzc3VyZWQgSUQgUm9vdCBDQTAeFw0yMjA4MDEwMDAwMDBa
@@ -853,34 +930,34 @@ Write-Host "Re-run anytime to discover new Docker containers." -ForegroundColor 
 # Z28gTGltaXRlZDErMCkGA1UEAxMiU2VjdGlnbyBQdWJsaWMgQ29kZSBTaWduaW5n
 # IENBIFIzNgIQB5zg5NEUf4XNOXPPdi036zANBglghkgBZQMEAgEFAKCBhDAYBgor
 # BgEEAYI3AgEMMQowCKACgAChAoAAMBkGCSqGSIb3DQEJAzEMBgorBgEEAYI3AgEE
-# MBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCCb
-# ATN2n69fQUYPdf1HSoLKcgLNpXYy7GMzbiMOi7ZEUzANBgkqhkiG9w0BAQEFAASC
-# AgC/xUcNzRar/AqU8aSxF7gZJL2xVU4ywfaKUR9tLGuCBp2IHLqzfF7GqB0Tsgec
-# Qou+5Mew5Ucc12JCuyKgSxLX+PO6ac7CaOdBW6n99Xak9UCjvGv3A84IOutLN2Xc
-# BdnFwGmprk4t+DQpbSmI1JNi3Yok2MUwuiY0dXbHC7za4+5WirHHHW+smu8IPZuW
-# TAf50PpGIJM+xpmGKywW4Wvd5xSF7xDVC5HeMOBupHldVXtClelrgmOeSipvblCx
-# Wdgs9G76ZzCjIH+hGHrbtvagZd4Fu6EbMlh5GOPeFatTIXjyFDNn87mrkoshPD/q
-# axm/7EqfepiYD5GB1t2GWSgFWE0RnEPeVxVFpWsVP/XpNbdn8BMSw0mZsLI2lQGS
-# 5DQArT5FNuLudDsx3vLmQomg7G6hCWJvuOMp+VMQrHLIIuraGcmUlT9BjG/8ZKv5
-# s4IuKdDMXE1Fgxvb/CMn/LV2zVRNn2DRrdfZUI/zvvQ3YtMRB3YijDXUIYltxMe5
-# 2ykeJzgD14+ctpSFG/lkWyMlI6lz1sLJAwRRJiLdVm0zdTHYy6qmYBpmb4W5kO+q
-# 4D94bFcDQKQjdEbvgPh45HrclWuBUzD5iZ+wkRP6eAFKB4V4JKUjPB3ooLZtTqik
-# lZ6GdGVDNkBH9p0lZIbHhhLIW45/sHV8dXHdSkbEbf2JPaGCAyYwggMiBgkqhkiG
+# MBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCD6
+# Pe1Co8hFktsOtcwgTuWF8DqDOI20xERlq9XGX9QOcjANBgkqhkiG9w0BAQEFAASC
+# AgDqA7NIKDMRzxt8ugiKu1sMHxNjhdyCEOw/L0uOXjYbGrcFv7AqsUiznYchMfm1
+# dffacIl4h/q6TfqP/EjRLxm5A7cx/LUSY70XQ8J+3BGRYe46ybVrNBtlFi29zFyD
+# qOhO8r37zVspA013JVHUQIdANAyi/Zf3pvEFFTQFRt3tXHCf00FGLNkykVcjZAMb
+# +lF3xzGGdk+6vPb8OlL5CJ+klZeaUkwwZP5Rj7MjrPyMgtcapPhnKDk5ewcO/jpv
+# CdKcWXZ15LN7kWxSlo2Vzj6SP9OsPz+d8a4zzrjwVN1lVRxMNpLF9rOSnxK+ZjW0
+# AK+so/8ib3zFtHm2HRBNW2ECRFODJ36QYV42oeRWNGAZpetzQTGjb/MvwL54n5Bw
+# /hRE6h05oKWlQy8YXELICZRjbKn3aGHIbQ7QvV1TDt/dxy7WEE6kw90mbNyqLV4t
+# IQ664BJEjhbx+sd98dWgPTq4ry3wk8ERciV/1KXSlDFOXhVOCAkw8qSQiGZ+eGgm
+# t31UW0m7pJ1RlTEGQtu2UaxjHCMZV3rGDRUAR3RHjcfFdiyH5EEZRTip170BufRP
+# jjEW+muhStwPtdcTwDrtYqlBySvsnwgDSuzbHdhvLI8TxuNNrPSwzKiQBvAUutTZ
+# ke3WHlmKGPK19iv1jNZvBuolGYChKPORZ78VnPEZa+Wxk6GCAyYwggMiBgkqhkiG
 # 9w0BCQYxggMTMIIDDwIBATB9MGkxCzAJBgNVBAYTAlVTMRcwFQYDVQQKEw5EaWdp
 # Q2VydCwgSW5jLjFBMD8GA1UEAxM4RGlnaUNlcnQgVHJ1c3RlZCBHNCBUaW1lU3Rh
 # bXBpbmcgUlNBNDA5NiBTSEEyNTYgMjAyNSBDQTECEAhP3DNPfkVO28MPj/mSGDUw
 # DQYJYIZIAWUDBAIBBQCgaTAYBgkqhkiG9w0BCQMxCwYJKoZIhvcNAQcBMBwGCSqG
-# SIb3DQEJBTEPFw0yNjExMTQwMDQxMzlaMC8GCSqGSIb3DQEJBDEiBCA95rySTcs3
-# 7qXIkH9srTNQ/dSrh2A5W/Wiukclgl+r4DANBgkqhkiG9w0BAQEFAASCAgCqCjSc
-# PTkoHJs4gjYiAa+WoGmqxvwuyqm+4JXQhnQRL5mMU0GX0Dsry7PsOzcM8ACRiw58
-# 0KOShpzMq/iLp7f6VLuNplzJfwhJ9O/jIgPwxxBO3obZ5z0UhCWrZKXtU26J2VSc
-# AUNwiiGur+ig5oAazXUCqsVzy+fV0fAjGzn8YuCX8xZ2JEFk0OWbY6dj4KKHWr2I
-# joJh61q/5rVys6OtyGmjtbQN4PrBSmV43C1FRCVrsx/nI34KBfCXgLH4KnirAnMZ
-# EvKDM4d2yYaQURZegJAfN9rKn1ah5tROeBAqloVoVBaPiwWrc0OcXTNNEQIdyZjI
-# N2AkDdRQWUpNM+Y0+acaesQYJUs3zJETLJH6B+28eVGuOQdjcMygIGbhKzYAYASG
-# 1Rr5QyczqSjFd3eBGW7sNKPjJjc/SCH7P6MPXJFwgF6u63QKXdw/u2iJROwsxgyx
-# OfqR+Ql5TysnTmIB/f19T9FcrXB1GVLKmhhaFzn3AJ6uqZcnvz2ejuywQSkLuqLR
-# eIN63l2GiHrpx4yFkL6NJwgKYAVGuqVM6rTytRSlh5QYVDY06fBDOA0DBjoDNzDD
-# JVB2F7Nz5dWV+wirkGdVFcVI24kv/PuzinvfJlxby4paqxHKUUa45gFt1acS2+D8
-# WWm0Gv/PzUMFYt7lsbCllI0rVVYQbYzyT3/Bzg==
+# SIb3DQEJBTEPFw0yNjEyMDEwMDQwMDJaMC8GCSqGSIb3DQEJBDEiBCA5JHefGFG8
+# hMscGaK6pjW/e5WWCZhKUEePJ0WpLFAQKTANBgkqhkiG9w0BAQEFAASCAgB6vE/2
+# qBIR4JWQTU06hSKNT7ecGvUA+CTe7Y0z25soj74/YVHnwYbr7rW4YEh8+Ixza0KL
+# KWJ7LfumTLiaqxyAyx47zLyvtFuzSKhu+yvmMtn10oCZWAdVQ5dzJDVU1PPUpYB3
+# 0pVGkacaDgep4WF+80J7MXLoD7zl8gIX7P4RwnOvKuafv5euqt8gPNhoGzNz68GY
+# 2iF5COTO2tufVkWQsD5dD6ag3GYDGfxHm/CuHFAl1mr6qvbIFTvmHEKzG/c/XR4S
+# l2q2jqXLTsP6pXzrSFQqrblsXn0sGchGUjPFM5OsF3NvabSBxLxxjwBvCLmawz7r
+# 3rokZghyLVpBF/Lylm1Wom4ENQHMeQGvyUJll20laNyBuqwOy9BCaYQscBJvLC87
+# QOdP87ifcCg6fXL2iVQWqSNlLxnRmkXdop359sPIDTdQjfkGwhVkhe1iABGdxia1
+# jEPHBleh95EBmp1ik5WfuCorF3i+kJcvwAx9Ok5KrqeWkDVWhlT0GwBdhuooMO0J
+# 7i212jNvN7UWUtT38JX352Oc1IUZ4i+sLu+qg0DPoIdFbHp8mL95L6hoQgShRfr+
+# RtWYTRRYFm3xbyJMRkLi7YyhWnab+ZwD7XwH1W7BJnuIBihMJdFT1IO9eCqPp1KU
+# q5GEmpUWsW/EAjri2pMAaPO6Pf5sdGUqq5YuTQ==
 # SIG # End signature block

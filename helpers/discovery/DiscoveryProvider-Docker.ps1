@@ -15,13 +15,12 @@
       - Container Network Rx/Tx bytes via stats endpoint
 
     Authentication:
-      Docker API uses no auth (port 2375) or X.509 client certs (port 2376).
-      This provider connects to the Docker host's exposed API.
+      The setup script uses anonymous HTTP. It does not support TLS client
+      certificates. Restrict access to trusted pollers: the API controls the host.
 
     Prerequisites:
-      1. Docker Engine API exposed (tcp://host:2375 or tls://host:2376)
-      2. For TLS: client certificate accessible
-      3. Device attribute 'DiscoveryHelper.Docker' = 'true'
+      1. Docker Engine HTTP API accessible to trusted pollers
+      2. Device attribute 'DiscoveryHelper.Docker' = 'true'
 
 .NOTES
     Author: Jason Alberino (jason@wug.ninja)
@@ -70,7 +69,7 @@ Register-DiscoveryProvider -Name 'Docker' `
             param([string]$Endpoint)
             $uri = "${baseUri}${Endpoint}"
             $response = Invoke-RestMethod -Uri $uri -Method GET -ErrorAction Stop
-            return $response
+            return ,$response
         }
 
         Write-Host "  Querying Docker host $hostTarget..." -ForegroundColor DarkGray
@@ -81,9 +80,9 @@ Register-DiscoveryProvider -Name 'Docker' `
             $hostInfo = Invoke-DockerREST -Endpoint '/info'
         }
         catch {
-            Write-Warning "Docker: Could not reach host $hostTarget`: $_"
-            return $items
+            throw "Docker: Could not reach host $hostTarget`: $_"
         }
+        if (-not $hostInfo) { throw "Docker host '$hostTarget' returned no host information." }
 
         $hostName = if ($hostInfo.Name) { $hostInfo.Name } else { $hostTarget }
         $containersRunning = if ($hostInfo.ContainersRunning) { $hostInfo.ContainersRunning } else { 0 }
@@ -104,7 +103,7 @@ Register-DiscoveryProvider -Name 'Docker' `
 
         # Active Monitor: Docker host availability
         $items += New-DiscoveredItem `
-            -Name "Docker Host Health - $hostName" `
+            -Name "Docker Host Health - $hostName [$hostTarget]" `
             -ItemType 'ActiveMonitor' `
             -MonitorType 'RestApi' `
             -MonitorParams @{
@@ -119,19 +118,25 @@ Register-DiscoveryProvider -Name 'Docker' `
             -Tags @('docker', 'host', $hostName)
 
         # Get running containers
-        $containers = @()
         try {
-            $containers = @(Invoke-DockerREST -Endpoint '/containers/json?all=false')
+            $containers = Invoke-DockerREST -Endpoint '/containers/json?all=false'
         }
         catch {
-            Write-Warning "Docker: Could not list containers on $hostTarget`: $_"
+            throw "Docker: Could not list containers on $hostTarget`: $_"
+        }
+        if ($null -eq $containers -or $containers -isnot [array]) {
+            throw "Docker: Container inventory on '$hostTarget' was not an array."
         }
 
         Write-Host "  Found $($containers.Count) running containers" -ForegroundColor DarkGray
 
         foreach ($ctr in $containers) {
-            $ctrId    = $ctr.Id
-            $ctrShort = if ($ctrId.Length -gt 12) { $ctrId.Substring(0, 12) } else { $ctrId }
+            $ctrId = [string]$ctr.Id
+            if ($ctrId -notmatch '^[0-9a-f]{64}$' -or -not $ctr.Names -or
+                [string]::IsNullOrWhiteSpace([string]$ctr.Names[0]) -or $ctr.State -ne 'running') {
+                throw "Docker: Invalid running container inventory on '$hostTarget'."
+            }
+            $ctrShort = $ctrId.Substring(0, 12)
             $ctrName  = $ctr.Names[0] -replace '^/', ''
             $ctrImage = $ctr.Image
             $ctrState = $ctr.State
@@ -150,7 +155,7 @@ Register-DiscoveryProvider -Name 'Docker' `
 
             # Active Monitor: Container running check
             $items += New-DiscoveredItem `
-                -Name "Container Health - $ctrName" `
+                -Name "Container Health - $ctrName [$hostTarget/$ctrId]" `
                 -ItemType 'ActiveMonitor' `
                 -MonitorType 'RestApi' `
                 -MonitorParams @{
@@ -161,14 +166,23 @@ Register-DiscoveryProvider -Name 'Docker' `
                     RestApiComparisonList         = "[{`"JsonPathQuery`":`"['State']['Running']`",`"AttributeType`":1,`"ComparisonType`":3,`"CompareValue`":`"true`"}]"
                     RestApiDownIfResponseCodeIsIn = '[404,500,502,503]'
                 } `
-                -UniqueKey "Docker:${hostTarget}:ctr:${ctrShort}:active:health" `
+                -UniqueKey "Docker:${hostTarget}:ctr:${ctrId}:active:health" `
                 -Attributes $ctrAttrs `
                 -Tags @('docker', 'container', $ctrName, $hostName)
 
             # Performance Monitor: Container memory usage in bytes
             $statsUrl = "${baseUri}/containers/${ctrId}/stats?stream=false"
+            try { $containerStats = Invoke-DockerREST -Endpoint "/containers/${ctrId}/stats?stream=false" }
+            catch { throw "Docker: Could not read statistics for '$ctrName' on '$hostTarget': $_" }
+            $memoryUsage = if ($containerStats.memory_stats) { $containerStats.memory_stats.usage } else { $null }
+            $number = 0.0
+            if ($null -eq $memoryUsage -or -not [double]::TryParse([string]$memoryUsage, [Globalization.NumberStyles]::Float,
+                [Globalization.CultureInfo]::InvariantCulture, [ref]$number) -or [double]::IsNaN($number) -or
+                [double]::IsInfinity($number) -or $number -lt 0) {
+                throw "Docker: Invalid memory statistic for '$ctrName' on '$hostTarget'."
+            }
             $items += New-DiscoveredItem `
-                -Name "Memory Usage - $ctrName ($hostName)" `
+                -Name "Memory Usage - $ctrName [$hostTarget/$ctrId]" `
                 -ItemType 'PerformanceMonitor' `
                 -MonitorType 'RestApi' `
                 -MonitorParams @{
@@ -180,45 +194,44 @@ Register-DiscoveryProvider -Name 'Docker' `
                     _MetricName               = 'memory_usage'
                     _MetricDisplayName        = 'Memory Usage (bytes)'
                 } `
-                -UniqueKey "Docker:${hostTarget}:ctr:${ctrShort}:perf:memory" `
+                -UniqueKey "Docker:${hostTarget}:ctr:${ctrId}:perf:memory" `
                 -Attributes $ctrAttrs `
                 -Tags @('docker', 'container', $ctrName, 'memory')
 
-            # Performance Monitor: Container Network Rx bytes
-            $items += New-DiscoveredItem `
-                -Name "Network Rx Bytes - $ctrName ($hostName)" `
-                -ItemType 'PerformanceMonitor' `
-                -MonitorType 'RestApi' `
-                -MonitorParams @{
-                    RestApiUrl                = $statsUrl
-                    RestApiJsonPath           = '$.networks.eth0.rx_bytes'
-                    RestApiHttpMethod         = 'GET'
-                    RestApiHttpTimeoutMs      = '15000'
-                    RestApiUseAnonymousAccess = '1'
-                    _MetricName               = 'network_rx_bytes'
-                    _MetricDisplayName        = 'Network Rx Bytes'
-                } `
-                -UniqueKey "Docker:${hostTarget}:ctr:${ctrShort}:perf:net_rx" `
-                -Attributes $ctrAttrs `
-                -Tags @('docker', 'container', $ctrName, 'network')
-
-            # Performance Monitor: Container Network Tx bytes
-            $items += New-DiscoveredItem `
-                -Name "Network Tx Bytes - $ctrName ($hostName)" `
-                -ItemType 'PerformanceMonitor' `
-                -MonitorType 'RestApi' `
-                -MonitorParams @{
-                    RestApiUrl                = $statsUrl
-                    RestApiJsonPath           = '$.networks.eth0.tx_bytes'
-                    RestApiHttpMethod         = 'GET'
-                    RestApiHttpTimeoutMs      = '15000'
-                    RestApiUseAnonymousAccess = '1'
-                    _MetricName               = 'network_tx_bytes'
-                    _MetricDisplayName        = 'Network Tx Bytes'
-                } `
-                -UniqueKey "Docker:${hostTarget}:ctr:${ctrShort}:perf:net_tx" `
-                -Attributes $ctrAttrs `
-                -Tags @('docker', 'container', $ctrName, 'network')
+            if ($containerStats.networks) {
+                foreach ($interface in $containerStats.networks.PSObject.Properties) {
+                    if ([string]::IsNullOrWhiteSpace($interface.Name)) { throw "Docker: A network interface has no name on '$ctrName'." }
+                    $escapedInterface = $interface.Name.Replace('\', '\\').Replace("'", "\'")
+                    foreach ($metric in @(
+                        @{ Field = 'rx_bytes'; Label = 'Rx'; Name = 'network_rx_bytes' }
+                        @{ Field = 'tx_bytes'; Label = 'Tx'; Name = 'network_tx_bytes' }
+                    )) {
+                        $value = $interface.Value.($metric.Field)
+                        $number = 0.0
+                        if ($null -eq $value -or -not [double]::TryParse([string]$value, [Globalization.NumberStyles]::Float,
+                            [Globalization.CultureInfo]::InvariantCulture, [ref]$number) -or [double]::IsNaN($number) -or
+                            [double]::IsInfinity($number) -or $number -lt 0) {
+                            throw "Docker: Invalid $($metric.Field) for '$ctrName' interface '$($interface.Name)'."
+                        }
+                        $items += New-DiscoveredItem `
+                            -Name "Network $($metric.Label) Bytes - $ctrName $($interface.Name) [$hostTarget/$ctrId]" `
+                            -ItemType 'PerformanceMonitor' `
+                            -MonitorType 'RestApi' `
+                            -MonitorParams @{
+                                RestApiUrl                = $statsUrl
+                                RestApiJsonPath           = "`$['networks']['$escapedInterface']['$($metric.Field)']"
+                                RestApiHttpMethod         = 'GET'
+                                RestApiHttpTimeoutMs      = '15000'
+                                RestApiUseAnonymousAccess = '1'
+                                _MetricName               = $metric.Name
+                                _MetricDisplayName        = "Network $($metric.Label) Bytes ($($interface.Name))"
+                            } `
+                            -UniqueKey "Docker:${hostTarget}:ctr:${ctrId}:perf:$($interface.Name):$($metric.Field)" `
+                            -Attributes $ctrAttrs `
+                            -Tags @('docker', 'container', $ctrName, 'network')
+                    }
+                }
+            }
         }
 
         return $items
@@ -227,8 +240,8 @@ Register-DiscoveryProvider -Name 'Docker' `
 # SIG # Begin signature block
 # MIImiAYJKoZIhvcNAQcCoIImeTCCJnUCAQExDzANBglghkgBZQMEAgEFADB5Bgor
 # BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCBQuv4URH4An+8S
-# Y1So6k9oQM1LAYPDCXD7cV7f9agf0KCCH5owggWNMIIEdaADAgECAhAOmxiO+dAt
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCAGLmm3aCBveJEt
+# ct5v/pU6YIU9kCQ3J0va1KuhAOvJSaCCH5owggWNMIIEdaADAgECAhAOmxiO+dAt
 # 5+/bUOIIQBhaMA0GCSqGSIb3DQEBDAUAMGUxCzAJBgNVBAYTAlVTMRUwEwYDVQQK
 # EwxEaWdpQ2VydCBJbmMxGTAXBgNVBAsTEHd3dy5kaWdpY2VydC5jb20xJDAiBgNV
 # BAMTG0RpZ2lDZXJ0IEFzc3VyZWQgSUQgUm9vdCBDQTAeFw0yMjA4MDEwMDAwMDBa
@@ -401,34 +414,34 @@ Register-DiscoveryProvider -Name 'Docker' `
 # Z28gTGltaXRlZDErMCkGA1UEAxMiU2VjdGlnbyBQdWJsaWMgQ29kZSBTaWduaW5n
 # IENBIFIzNgIQB5zg5NEUf4XNOXPPdi036zANBglghkgBZQMEAgEFAKCBhDAYBgor
 # BgEEAYI3AgEMMQowCKACgAChAoAAMBkGCSqGSIb3DQEJAzEMBgorBgEEAYI3AgEE
-# MBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCAx
-# Z7af9UuqYiffy1+qzZSC0unLh7cyuCb7DiODK4zczDANBgkqhkiG9w0BAQEFAASC
-# AgC8fy8LHto1oRCwh+xyBvvz8TwkDR9DjkF9zFFRp/WbXozPOXQcHR7A1XPgcHlk
-# +aQvrI6vFWYmxgzlnD7jlOY9XNB4efAx4z+tSLfgB/KymSYsp0BHQalWX8JAjDWd
-# +mE9JPGTSYWsUwlVpGGVsaG5zrKdTlQmyWJBKBXIkrfHt/O6If4RyaQdl3XcszAz
-# 7h1syaaF8HAlGLQcLwidfuynv7cwW1wqKVnNxyzFWbkDRr6V1oEnWHLwPqNwXO7q
-# oRiw7TX78BrVkAN/zYNUjf5Nmf+geIlKFvD/4DHjT0OU8KF4mWm1htMuNd5gxFau
-# 63nPSOdGXk4EWrNjK9gecf8mXWKRTsm6cbcxFHZCfdNTJFYqOKM+jzbj58b6LPl6
-# yTLFl7KhJJJgqmc6vBH5xp1O1fa+kjO3PlCtiFBrl2sDFW6Nb8/I4NyhmDTlRBK+
-# ziUaIuZKjPXRWMojrwtAhDRtGXrqhafFQu+wUw0JNX9x4MvVOJ4xJQSoyqo1uuX0
-# /jltkZ2C4MqpQ+BOZcgJDD/VREE8FpOsCecNRf4blrsKwo28apm+sg6Ei8X1Cgvf
-# 1r8UK/NfUntiJEUYLga7uAEL8NxW/MeTFqj6mETnJVhtTze3QsKN1R917J5AWJE1
-# T6ebfsPErDg8gTQfs8+uctBzs+IMFy63DaRPbBPsYExxOaGCAyYwggMiBgkqhkiG
+# MBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCDA
+# Xad6hgFTYytMK3+x+qNSxFDb7FIQXOAv0NSekl1wSDANBgkqhkiG9w0BAQEFAASC
+# AgB/XUOytFH8ZinhsNSsmNo+DJjeFQZIs1QQeoSki+7dhnhAsUJT7deSwsJU16+C
+# c9ycDGqASgyLkAGNFPNa6iBpFx502flEyRwb4ctetJ/57HVhdhO7dQl3/1IpjHmb
+# FvDwU9pQNDdfjUKQ64o61BwXykvJJxvnHJ6eT2YyIHyPmMXJqAzI2Ht12C2hSZ6l
+# rMY08/scmlPOkOsm6+JmfLJA6mPCu0zKGvr5a/uHvTP8dQZTsX8oMth63HbD1Krd
+# 2Y6RSKd+j2vodph796KKjSoO/1wfUFdPy33TJOb6VXvODGcr9xBrRqXy45I0UQVf
+# aOMHrXvOTHLS/Oy/6Bn5Zq+9w2m6Y93f5g9FL5v5lMjI174VnZnntn91NM6zCQeT
+# hI8Qa1HUthBuQLkLeF6pGjNcbaypnPM3/F97OzJ1ufGV3tudHebgcgWZTSiMiF2s
+# bj9SdhenY+avAtCcn+BOGCMU/9XnvOaypyZXfVq2xPXf2c7tiAnNW7TwvQ95qlzg
+# wKqRoCeBA/VK2yZNXkBY1gUfqj66BwtQRoJFei8fzmEMCT0/lGi+UJrQYys5vsTR
+# 94gUi8J4W6zzB3cgt6D64cx00lPv3KUoOCCKpBNhLB1W+bohLB1wVPPib3F2B5vJ
+# SXd8NCUGXRJIEtW3hUociDOI9cawRd2ny5gUKPhqHLoTr6GCAyYwggMiBgkqhkiG
 # 9w0BCQYxggMTMIIDDwIBATB9MGkxCzAJBgNVBAYTAlVTMRcwFQYDVQQKEw5EaWdp
 # Q2VydCwgSW5jLjFBMD8GA1UEAxM4RGlnaUNlcnQgVHJ1c3RlZCBHNCBUaW1lU3Rh
 # bXBpbmcgUlNBNDA5NiBTSEEyNTYgMjAyNSBDQTECEAhP3DNPfkVO28MPj/mSGDUw
 # DQYJYIZIAWUDBAIBBQCgaTAYBgkqhkiG9w0BCQMxCwYJKoZIhvcNAQcBMBwGCSqG
-# SIb3DQEJBTEPFw0yNjExMTQwMDQxMzZaMC8GCSqGSIb3DQEJBDEiBCAu2QTsfubV
-# zT69bTTrFgeH37EP0fS+y0penB11VjGxDjANBgkqhkiG9w0BAQEFAASCAgAV8UFv
-# Ixbsn+SYjN3iZowDk8O2jCRaNXN0p9ePQGaHAzow93KdKhjXM4aO83k5w+27NMrw
-# s1auz1OsgX4ezHpOzURiNRA/gc4XpbWKxKgZCKig4JjPVC1UxbLtVjr8pHPVjeJF
-# XKhweuXOG9YJBiQc38vKnIXlpNDViaF7L13EJ3kGiWISTmbVJqciw/9H7DuaxmE0
-# FgYuTbSTevudb2ZaO2Tf/ShgxhVKs/d5e09rfkR8ry/pBhHY5vJWBkePsoKncnci
-# l7z/3A0EfvZW/CHUqe+/GPyAWHQk5FWLYyrhQ/4NEkLielEKuNTn7e8ORyyhyUYI
-# 5zoTslP24OhpG0bys4Sf7ukLFTcWM7Ib6CLbvTHqC/SHcWSW6xefilhqncCFogcD
-# v8U0Qr2cfWWQ9Y3Fu7D7KZPt+Kn4bNeTo/X7O09I3GuNNLOPNEhbAQ96ZsH9Jyei
-# dWlf/WzZIJLrqDTZdySbgmjLDBbzKBU65BowIjtFc76z4Nj8adeZ8dp1KPQK7hZT
-# HkpLNAHsAtsnwNPGCRgkKB+kwQcYTwYGs/Ki9FirscBDZDOzBh0Hc7QSjQLh+A+3
-# 8DhTC7tm6zCNQlOp6+t6uUfdsYiq73xrtpV67BBef5WPaU8hnqJwoHhMbw8Xs0TZ
-# GftmGYpgghTLFvjm/xHmIc7DSPCbSkvkoMex9w==
+# SIb3DQEJBTEPFw0yNjExMjIyMzA4NDhaMC8GCSqGSIb3DQEJBDEiBCCyiLZAB1pS
+# 4eWH5VKSpBU8CxMpKWVo4iG9ba9F6rDOuzANBgkqhkiG9w0BAQEFAASCAgCc6t4X
+# l5QKNTV6lCKWnKX8HVwLAv3CfkQsZQqDltw+gOvBlA1Fe2dw5tF07uprvc0FYAQj
+# B7nieCQ2EXFbgaFhTK1eJn8S0QrnEHa199iAATtBZGsYtfxJNQrdkifetraTJP+4
+# c2oprH30siIgSaeDcdtv2zLw7xtH8f5WQFjkqyjwxhy74a0k8c/JclAQJAedP4up
+# pCHsxQ8izgmWmfJkVFnCEUvx3u6CQGxe+VjU+thqwM0lG6o9dBburKV+VYINC/6H
+# ze6+4ll6DM0NNAXi+1vkWBnw0Xsixw3oDzs2ECIUgVfxMU6Z89WvR5LO2Z6BLwi9
+# INzOMujph46MJbYt1EsnbcUSv+ssb+4eZkmjoIxZyf1YoirKWh6BabYFZw+aMNyF
+# s77lICIa/XolIkDRG/JqFPpQPW55pv8tynY5ZlT9XylWAvLGMd+4923TU0T55Ipu
+# TwS3H7epElXTX56agONzdegJdtYP5Ii4V8w0jEPVqJLZJYMR2O/StDT/c29xmbM3
+# B4IB0gZQqQULTBcVOZGlieTf7Hlj7+ncCeIT9bjYkiS/yxRrPimCnFv4zdZn0PX6
+# pTmYyqHtjJrf0xqjHpRJk/QRrGakd8eRtP3pI5ZmDGRuAS2rxjWWZRyi7phkQdwx
+# WTWanAIIOgFBas6orJ27ey+xhuC/rQI/Tfum5g==
 # SIG # End signature block

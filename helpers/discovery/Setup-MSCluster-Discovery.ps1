@@ -120,9 +120,19 @@
 .PARAMETER WUGCredential
     PSCredential for WhatsUp Gold. When omitted, Connect-WUGServer -AutoConnect is used.
 
+.PARAMETER WUGWindowsUser
+    Windows username for a newly created WUG credential. Defaults to the WMI
+    credential username. Existing WUG credentials are reused without changes.
+
 .PARAMETER OutputPath
     Directory for exports and dashboards.
     Default: %LOCALAPPDATA%\WhatsUpGoldPS\DiscoveryHelpers\Output.
+
+.PARAMETER SkipDashboardDeployment
+    Do not copy the generated dashboard to a local WUG installation.
+
+.PARAMETER PlanOutputPath
+    Optional secret-redacted CLIXML monitor plan for the discovery runner.
 
 .PARAMETER NonInteractive
     Suppress prompts. Uses cached vault credentials.
@@ -207,9 +217,13 @@ param(
 
     [PSCredential]$WUGCredential,
 
-    [string]$WUGWindowsUser = 'wugninja\jason',
+    [string]$WUGWindowsUser,
 
     [string]$OutputPath,
+
+    [string]$PlanOutputPath,
+
+    [switch]$SkipDashboardDeployment,
 
     [switch]$NonInteractive
 )
@@ -282,6 +296,7 @@ if (-not $wmiCred) {
     Write-Error 'No credentials available. Provide -Credential or configure the vault. Exiting.'
     return
 }
+if (-not $WUGWindowsUser) { $WUGWindowsUser = $wmiCred.UserName }
 
 # ==============================================================================
 # STEP 3: Discover
@@ -300,6 +315,8 @@ $credHash = @{
 # discovered in the same run.
 $plan = @()
 $seenClusters = @{}
+$coveredTargets = @{}
+$incompleteInventory = @{}
 $pending = [System.Collections.Generic.List[string]]::new()
 foreach ($t in $clusterTargets) { $pending.Add($t) }
 
@@ -312,7 +329,24 @@ while ($pending.Count -gt 0) {
         CounterClass         = $CounterClass
     }
     $result = @(Invoke-Discovery -ProviderName 'MSCluster' -Target @($currentTarget) -Credential $credHash -Options $discoveryOptions)
+    if ($discoveryOptions.RequiredInventoryError) {
+        $incompleteInventory[$currentTarget] = $discoveryOptions.RequiredInventoryError
+        if ($Action -in @('PushToWUG', 'DashboardAndPush')) {
+            Write-Warning "Incomplete cluster inventory from '$currentTarget'; trying another target."
+            continue
+        }
+    }
     if ($result.Count -eq 0) { continue }
+
+    $coveredTargets[$currentTarget] = $true
+    foreach ($it in $result) {
+        foreach ($member in @($it.Attributes['MSCluster.NodeName'], $it.Attributes['MSCluster.NodeIP'])) {
+            if ($member) { $coveredTargets[$member] = $true }
+        }
+    }
+    foreach ($member in @($result[0].Attributes['MSCluster.Nodes'] -split ',')) {
+        if ($member.Trim()) { $coveredTargets[$member.Trim()] = $true }
+    }
 
     $foundCluster = $result[0].Attributes['MSCluster.ClusterName']
     if ($foundCluster -and $seenClusters.ContainsKey($foundCluster)) {
@@ -336,7 +370,7 @@ while ($pending.Count -gt 0) {
 
     for ($p = $pending.Count - 1; $p -ge 0; $p--) {
         $cand = $pending[$p]
-        $short = if ($cand -match '^([^.]+)\.') { $Matches[1] } else { $cand }
+        $short = if ($cand -notmatch '^\d{1,3}(\.\d{1,3}){3}$' -and $cand -match '^([^.]+)\.') { $Matches[1] } else { $cand }
         if ($members.ContainsKey($cand) -or $members.ContainsKey($short)) {
             Write-Host "  $cand is a node of '$foundCluster'. Already covered." -ForegroundColor DarkGray
             $pending.RemoveAt($p)
@@ -345,6 +379,9 @@ while ($pending.Count -gt 0) {
 }
 
 if ($plan.Count -eq 0) {
+    if ($Action -in @('PushToWUG', 'DashboardAndPush')) {
+        throw 'No MSCluster plan was discovered; no WUG push was started.'
+    }
     Write-Warning "Nothing discovered. Check connectivity, credentials, and that the target is a cluster node."
     return
 }
@@ -459,8 +496,130 @@ if ($MaxPerfMonitorsPerNode -gt 0) {
 }
 
 $nodeDevices = @($devicePlan.Values | Where-Object { $_.Type -eq 'Node' })
+if ($PlanOutputPath) { Export-DiscoveryRunnerPlan -Plan $plan -Path $PlanOutputPath }
 $roleDevices = @($devicePlan.Values | Where-Object { $_.Type -eq 'Role' })
 $nodesNoIP   = @($nodeDevices | Where-Object { -not $_.IP })
+
+function Get-MSClusterWUGCredential {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)][string]$Name,
+        [Parameter(Mandatory = $true)][string]$UserName,
+        [Parameter(Mandatory = $true)][PSCredential]$Credential
+    )
+
+    $matches = @(Get-WUGCredential -SearchValue $Name -Type windows -ErrorAction Stop |
+        Where-Object { $_.name -eq $Name })
+    if ($matches.Count -gt 1) { throw "More than one WUG credential is named '$Name'." }
+    if ($matches.Count -eq 1) {
+        $credentialResult = $matches[0]
+    }
+    else {
+        $credentialResult = Add-WUGCredential -Name $Name -Description "Windows WMI credential for $Name" `
+            -Type windows -WindowsUser $UserName -WindowsPassword $Credential.GetNetworkCredential().Password `
+            -Confirm:$false -ErrorAction Stop
+    }
+    $id = if ($credentialResult.id) { $credentialResult.id } else { $credentialResult.resourceId }
+    if (-not $id) {
+        $matches = @(Get-WUGCredential -SearchValue $Name -Type windows -ErrorAction Stop |
+            Where-Object { $_.name -eq $Name })
+        if ($matches.Count -ne 1) { throw "Could not uniquely resolve Windows credential '$Name'." }
+        $id = if ($matches[0].id) { $matches[0].id } else { $matches[0].resourceId }
+    }
+    if (-not $id) { throw "WUG returned no ID for Windows credential '$Name'." }
+    return [PSCustomObject]@{ Name = $Name; Id = $id }
+}
+
+function Find-MSClusterWUGDevice {
+    [CmdletBinding()]
+    param([Parameter(Mandatory = $true)][string]$Name, [Parameter(Mandatory = $true)][string]$Address)
+
+    $matches = @{}
+    foreach ($term in @($Address, $Name) | Select-Object -Unique) {
+        foreach ($device in @(Get-WUGDevice -SearchValue $term -ErrorAction Stop)) {
+            if ($device.address -eq $Address -or $device.networkAddress -eq $Address -or
+                $device.hostName -eq $Name -or $device.displayName -eq $Name) {
+                if (-not $device.id) { throw "WUG returned a matching device without an ID for '$Name'." }
+                $matches[[string]$device.id] = $device
+            }
+        }
+    }
+    if ($matches.Count -gt 1) { throw "Multiple WUG devices match '$Name' or '$Address'; refusing to choose one." }
+    if ($matches.Count -eq 1) { return @($matches.Values)[0] }
+}
+
+function Assert-MSClusterMonitorAssignments {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)][object[]]$Plan,
+        [Parameter(Mandatory = $true)][AllowEmptyCollection()][hashtable]$ActiveLibrary,
+        [Parameter(Mandatory = $true)][AllowEmptyCollection()][hashtable]$PerformanceLibrary
+    )
+
+    foreach ($deviceId in @($Plan | ForEach-Object { [int]$_.DeviceId } | Select-Object -Unique)) {
+        foreach ($type in @('active', 'performance')) {
+            $itemType = if ($type -eq 'active') { 'ActiveMonitor' } else { 'PerformanceMonitor' }
+            $library = if ($type -eq 'active') { $ActiveLibrary } else { $PerformanceLibrary }
+            $expected = @($Plan | Where-Object { $_.DeviceId -eq $deviceId -and $_.ItemType -eq $itemType } |
+                ForEach-Object { [string]$library[$_.Name] } | Select-Object -Unique)
+            if (-not $expected.Count) { continue }
+            $assigned = @{}
+            $seenPages = @{}
+            $pageId = $null
+            do {
+                $uri = "$($global:WhatsUpServerBaseURI)/api/v1/devices/$deviceId/monitors/-?type=$type&view=basic&limit=250"
+                if ($pageId) { $uri += "&pageId=$([uri]::EscapeDataString($pageId))" }
+                $response = Get-WUGAPIResponse -Uri $uri -Method GET -ErrorAction Stop
+                if (-not $response -or -not $response.PSObject.Properties['data']) {
+                    throw "WUG returned an invalid $type assignment response for device $deviceId."
+                }
+                foreach ($entry in @($response.data)) {
+                    if ($entry.monitorTypeId) { $assigned[[string]$entry.monitorTypeId] = $true }
+                }
+                $pageId = if ($response.paging) { [string]$response.paging.nextPageId } else { $null }
+                if ($pageId) {
+                    if ($seenPages.ContainsKey($pageId)) { throw "WUG repeated assignment page '$pageId'." }
+                    $seenPages[$pageId] = $true
+                }
+            } while ($pageId)
+            $missing = @($expected | Where-Object { -not $assigned.ContainsKey($_) })
+            if ($missing.Count) { throw "Device $deviceId is missing $type monitor ID(s): $($missing -join ', ')." }
+        }
+    }
+}
+
+function Sync-MSClusterPrimaryInterface {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)][int]$DeviceId,
+        [Parameter(Mandatory = $true)][string]$DeviceName,
+        [Parameter(Mandatory = $true)][string]$Address
+    )
+
+    $interfaces = @(Get-WUGDeviceInterface -DeviceId $DeviceId -ErrorAction Stop)
+    $defaults = @($interfaces | Where-Object { $_.defaultInterface -eq $true })
+    if ($defaults.Count -ne 1 -or -not $defaults[0].interfaceId) {
+        throw "Cannot resolve the default interface for '$DeviceName' (device $DeviceId)."
+    }
+
+    if ($defaults[0].address -eq $Address) { return }
+    $matching = @($interfaces | Where-Object { $_.address -eq $Address })
+    if ($matching.Count -gt 1) { throw "Multiple interfaces on '$DeviceName' have address '$Address'." }
+    if ($matching.Count -eq 1) {
+        if (-not $matching[0].interfaceId) { throw "The interface for '$Address' on '$DeviceName' has no ID." }
+        Set-WUGDeviceInterface -DeviceId $DeviceId -InterfaceId $matching[0].interfaceId `
+            -IsDefault $true -Confirm:$false -ErrorAction Stop | Out-Null
+    }
+    else {
+        Set-WUGDeviceInterface -DeviceId $DeviceId -InterfaceId $defaults[0].interfaceId `
+            -NetworkAddress $Address -IsDefault $true -Confirm:$false -ErrorAction Stop | Out-Null
+    }
+
+    $updated = @(Get-WUGDeviceInterface -DeviceId $DeviceId -Default -ErrorAction Stop)
+    if ($updated.Count -ne 1 -or $updated[0].address -ne $Address) {
+        throw "WUG did not confirm '$Address' as the default interface for '$DeviceName'."
+    }
+}
 
 function Sync-MSClusterDeviceInterfaces {
     [CmdletBinding()]
@@ -478,47 +637,40 @@ function Sync-MSClusterDeviceInterfaces {
 
     $existingAddresses = @{}
     $existingInterfaces = @{}
-    try {
-        foreach ($iface in @(Get-WUGDeviceInterface -DeviceId $DeviceId)) {
-            $address = if ($iface.address) { [string]$iface.address } else { [string]$iface.networkAddress }
-            if ($address) {
-                $existingAddresses[$address] = $true
-                $existingInterfaces[$address] = $iface
-            }
+    foreach ($iface in @(Get-WUGDeviceInterface -DeviceId $DeviceId -ErrorAction Stop)) {
+        $address = if ($iface.address) { [string]$iface.address } else { [string]$iface.networkAddress }
+        if ($address) {
+            $existingAddresses[$address] = $true
+            $existingInterfaces[$address] = $iface
         }
-    }
-    catch {
-        Write-Verbose "Could not list interfaces for '$DeviceName': $_"
-        return
     }
 
     foreach ($address in $desired) {
         if ($existingAddresses.ContainsKey($address)) {
-            if ($pollByName -and $existingInterfaces[$address].pollUsingName -ne $true) {
+            if ($pollByName -and ($existingInterfaces[$address].pollUsingName -ne $true -or
+                $existingInterfaces[$address].hostName -ne $DeviceName)) {
                 $interfaceId = if ($existingInterfaces[$address].interfaceId) {
                     [string]$existingInterfaces[$address].interfaceId
                 }
                 else { [string]$existingInterfaces[$address].id }
-                if ($interfaceId) {
-                    try {
-                        Set-WUGDeviceInterface -DeviceId $DeviceId -InterfaceId $interfaceId `
-                            -NetworkName $DeviceName -PollUsingName $true | Out-Null
-                        Write-Host "           Set interface $address to poll by hostname ($DeviceName)" -ForegroundColor Green
-                    }
-                    catch {
-                        Write-Warning "  Failed to set interface $address to poll by hostname: $_"
-                    }
-                }
+                if (-not $interfaceId) { throw "The interface for '$address' on '$DeviceName' has no ID." }
+                Set-WUGDeviceInterface -DeviceId $DeviceId -InterfaceId $interfaceId `
+                    -NetworkName $DeviceName -PollUsingName $true -Confirm:$false -ErrorAction Stop | Out-Null
+                Write-Host "           Set interface $address to poll by hostname ($DeviceName)" -ForegroundColor Green
             }
             continue
         }
-        try {
-            Add-WUGDeviceInterface -DeviceId $DeviceId -Address $address -HostName $DeviceName `
-                -PollUsingName $pollByName | Out-Null
-            Write-Host "           Added interface $address$(if ($pollByName) { ' (poll by hostname)' })" -ForegroundColor Green
-        }
-        catch {
-            Write-Warning "  Failed to add interface $address to '$DeviceName': $_"
+        Add-WUGDeviceInterface -DeviceId $DeviceId -Address $address -HostName $DeviceName `
+            -PollUsingName $pollByName -Confirm:$false -ErrorAction Stop | Out-Null
+        Write-Host "           Added interface $address$(if ($pollByName) { ' (poll by hostname)' })" -ForegroundColor Green
+    }
+
+    $verified = @(Get-WUGDeviceInterface -DeviceId $DeviceId -ErrorAction Stop)
+    foreach ($address in $desired) {
+        $matches = @($verified | Where-Object { $_.address -eq $address })
+        if ($matches.Count -ne 1 -or ($pollByName -and
+            ($matches[0].pollUsingName -ne $true -or $matches[0].hostName -ne $DeviceName))) {
+            throw "WUG did not confirm the expected interface '$address' for '$DeviceName'."
         }
     }
 }
@@ -538,6 +690,42 @@ function Sync-MSClusterDevicePolling {
     catch {
         Write-Warning "  Failed to set device polling for '$DeviceName': $_"
     }
+}
+
+function Wait-MSClusterDeviceScans {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)][string[]]$ScanId,
+        [Parameter(Mandatory = $true)][int]$TimeoutMinutes
+    )
+
+    $deadline = (Get-Date).AddMinutes($TimeoutMinutes)
+    do {
+        $pageId = $null
+        $seenPages = @{}
+        $activeIds = @()
+        do {
+            $uri = "$($global:WhatsUpServerBaseURI)/api/v1/device-scan/-/status?activeOnly=true&limit=250"
+            if ($pageId) { $uri += "&pageId=$([uri]::EscapeDataString($pageId))" }
+            $response = Get-WUGAPIResponse -Uri $uri -Method GET -ErrorAction Stop
+            if (-not $response -or -not $response.PSObject.Properties['data']) {
+                throw 'WUG returned an invalid scan status response.'
+            }
+            $activeIds += @($response.data | Where-Object { $_ -and $_.id } | ForEach-Object { [string]$_.id })
+            $pageId = [string]$response.paging.nextPageId
+            if ($pageId) {
+                if ($seenPages.ContainsKey($pageId)) { throw "WUG repeated scan status page '$pageId'." }
+                $seenPages[$pageId] = $true
+            }
+        } while ($pageId)
+
+        $remaining = @($ScanId | Where-Object { $activeIds -contains $_ })
+        if ($remaining.Count -eq 0) { return }
+        if ((Get-Date) -ge $deadline) { break }
+        Start-Sleep -Seconds 20
+    } while ((Get-Date) -lt $deadline)
+
+    throw "MSCluster scan(s) $($remaining -join ', ') did not finish within $TimeoutMinutes minutes."
 }
 
 # ==============================================================================
@@ -729,6 +917,29 @@ foreach ($currentChoice in $actionsToRun) {
 switch ($currentChoice) {
     '1' {
         # ---------------------------------------------------------------- Push
+        $uncoveredTargets = @($clusterTargets | Where-Object {
+            $candidate = $_
+            $short = if ($candidate -notmatch '^\d{1,3}(\.\d{1,3}){3}$' -and $candidate -match '^([^.]+)\.') { $Matches[1] } else { $candidate }
+            -not $coveredTargets.ContainsKey($candidate) -and -not $coveredTargets.ContainsKey($short)
+        })
+        if ($uncoveredTargets.Count) {
+            throw "MSCluster discovery did not cover target(s) $($uncoveredTargets -join ', '); no WUG push was started."
+        }
+        if ($incompleteInventory.Count -and $Action -notin @('PushToWUG', 'DashboardAndPush')) {
+            throw "MSCluster inventory was incomplete for $(@($incompleteInventory.Keys) -join ', '); no WUG push was started."
+        }
+        $plannedNames = @{}
+        $plannedAddresses = @{}
+        foreach ($dev in $devicePlan.Values) {
+            if (-not $dev.Name -or -not $dev.IP -or $dev.IP -notmatch '^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}$') {
+                throw "MSCluster device '$($dev.Name)' has no usable name or IPv4 address; no WUG push was started."
+            }
+            if ($plannedNames.ContainsKey($dev.Name) -or $plannedAddresses.ContainsKey($dev.IP)) {
+                throw "MSCluster plan has duplicate device name '$($dev.Name)' or address '$($dev.IP)'; no WUG push was started."
+            }
+            $plannedNames[$dev.Name] = $true
+            $plannedAddresses[$dev.IP] = $true
+        }
         Write-Host ""
         Write-Host "Loading WhatsUpGoldPS module..." -ForegroundColor Cyan
         try {
@@ -774,6 +985,24 @@ switch ($currentChoice) {
             $script:PSDefaultParameterValues['Invoke-WebRequest:SkipCertificateCheck'] = $true
         }
 
+        $wugWindowsCredentialName = "MSCluster WMI - $clusterName"
+        $wugWindowsCredential = Get-MSClusterWUGCredential -Name $wugWindowsCredentialName `
+            -UserName $WUGWindowsUser -Credential $wmiCred
+        $wugWindowsCredentialId = $wugWindowsCredential.Id
+
+        $libraryStats = Invoke-WUGDiscoverySync -Plan $plan -LibraryOnly -Confirm:$false -ErrorAction Stop
+        if (-not $libraryStats -or $libraryStats.Failed) {
+            throw 'MSCluster monitor library synchronization failed; no devices were created or updated.'
+        }
+        $activeLibrary = Get-WUGMonitorLibraryMap -Type active
+        $performanceLibrary = Get-WUGMonitorLibraryMap -Type performance
+        foreach ($item in $plan) {
+            if (($item.ItemType -eq 'ActiveMonitor' -and -not $activeLibrary.ContainsKey($item.Name)) -or
+                ($item.ItemType -eq 'PerformanceMonitor' -and -not $performanceLibrary.ContainsKey($item.Name))) {
+                throw "MSCluster monitor '$($item.Name)' is missing from the WUG library."
+            }
+        }
+
         $msClusterGroupName = 'MSCluster-WhatsUpGoldPS'
         $msClusterGroupId = $null
 
@@ -783,86 +1012,26 @@ switch ($currentChoice) {
         $wugDeviceMap   = @{}
         $devicesCreated = 0
         $devicesFound   = 0
-        $devicesSkipped = 0
+        $existingDevices = @{}
+        $newDeviceKeys = [System.Collections.Generic.List[string]]::new()
+        $matchedIds = @{}
 
         foreach ($key in $devicePlan.Keys) {
             $dev = $devicePlan[$key]
-            if (-not $dev.IP -or $dev.IP -notmatch '^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}$') {
-                Write-Warning "  '$($dev.Name)' has no IPv4 address. Skipping device creation."
-                $devicesSkipped++
-                continue
-            }
-
-            # Pre-check before creating; the API rejects duplicates rather than merging.
-            $existingDevice = $null
-            try {
-                $searchResults = @(Get-WUGDevice -SearchValue $dev.IP)
-                if ($searchResults.Count -gt 0) {
-                    $existingDevice = $searchResults | Where-Object {
-                        $_.networkAddress -eq $dev.IP -or $_.hostName -eq $dev.Name -or $_.displayName -eq $dev.Name
-                    } | Select-Object -First 1
-                }
-                if (-not $existingDevice) {
-                    $byName = @(Get-WUGDevice -SearchValue $dev.Name)
-                    $existingDevice = $byName | Where-Object {
-                        $_.displayName -eq $dev.Name -or $_.hostName -eq $dev.Name -or $_.networkAddress -eq $dev.IP
-                    } | Select-Object -First 1
-                }
-            }
-            catch {
-                Write-Verbose "Device search for '$($dev.Name)' failed: $_"
-            }
-
+            $existingDevice = Find-MSClusterWUGDevice -Name $dev.Name -Address $dev.IP
             if ($existingDevice) {
-                $wugDeviceMap[$key] = $existingDevice.id
-                $devicesFound++
-                $existingLabel = if ($existingDevice.displayName) { $existingDevice.displayName } else { $dev.Name }
-                Write-Host "  [EXISTS] $existingLabel (ID: $($existingDevice.id)) [$($dev.Type)]" -ForegroundColor Gray
-
-                # A role can keep the same name while its VIP moves to a new
-                # subnet. Reconcile the default WUG interface so reruns follow
-                # the current VIP instead of leaving the device on an old IP.
-                $currentAddress = [string]$existingDevice.networkAddress
-                $defaultInterface = $null
-                try {
-                    $defaultInterface = @(Get-WUGDeviceInterface -DeviceId $existingDevice.id -Default) | Select-Object -First 1
-                }
-                catch {
-                    Write-Verbose "Could not retrieve the default interface for '$($dev.Name)': $_"
-                }
-                if (-not $defaultInterface -and $existingDevice.PSObject.Properties['interfaces']) {
-                    $defaultInterface = @($existingDevice.interfaces | Where-Object { $_.isDefault -eq $true }) | Select-Object -First 1
-                    if (-not $defaultInterface) {
-                        $defaultInterface = @($existingDevice.interfaces) | Select-Object -First 1
-                    }
-                }
-                if ($defaultInterface -and $defaultInterface.networkAddress) {
-                    $currentAddress = [string]$defaultInterface.networkAddress
-                }
-
-                if ($currentAddress -and $currentAddress -ne $dev.IP) {
-                    if ($defaultInterface -and $defaultInterface.interfaceId) {
-                        try {
-                            Set-WUGDeviceInterface `
-                                -DeviceId $existingDevice.id `
-                                -InterfaceId $defaultInterface.interfaceId `
-                                -NetworkAddress $dev.IP `
-                                -IsDefault $true
-                            Write-Host "           Updated address: $currentAddress -> $($dev.IP)" -ForegroundColor Yellow
-                        }
-                        catch {
-                            Write-Warning "  Failed to update address for '$($dev.Name)' ($currentAddress -> $($dev.IP)): $_"
-                        }
-                    }
-                    else {
-                        Write-Warning "  Existing device '$($dev.Name)' has no resolvable default interface; address remains $currentAddress (discovered $($dev.IP))."
-                    }
-                }
-                $desiredAddresses = if (@($dev.IPs).Count -gt 0) { @($dev.IPs) } else { @($dev.IP) }
-                Sync-MSClusterDeviceInterfaces -DeviceId ([int]$existingDevice.id) -DeviceName $dev.Name -Addresses $desiredAddresses
-                continue
+                $id = [string]$existingDevice.id
+                if ($matchedIds.ContainsKey($id)) { throw "Multiple MSCluster devices match WUG device $id." }
+                $matchedIds[$id] = $true
+                $existingDevices[$key] = $existingDevice
             }
+            else {
+                $newDeviceKeys.Add($key)
+            }
+        }
 
+        foreach ($key in $newDeviceKeys) {
+            $dev = $devicePlan[$key]
             if ($dev.Type -eq 'Role') {
                 $note = "Clustered role '$($dev.Attrs['MSCluster.ResourceGroup'])' in cluster '$($dev.Cluster)'. " +
                         "This device owns SHARED cluster resources and follows the role across failover. " +
@@ -880,33 +1049,51 @@ switch ($currentChoice) {
                 Brand         = 'Microsoft'
                 OS            = 'Windows'
                 Note          = $note
+                NoDefaultActiveMonitor = $true
+                CredentialWindows = $wugWindowsCredentialName
             }
             if ($DeviceGroupName) { $splat['GroupName'] = $DeviceGroupName }
 
             Write-Host "  [CREATE] $($dev.Name) ($($dev.IP)) [$($dev.Type)]" -ForegroundColor White
             try {
-                Add-WUGDeviceTemplate @splat | Out-Null
-
-                $newDevice = @(Get-WUGDevice -SearchValue $dev.IP) | Where-Object {
-                    $_.networkAddress -eq $dev.IP -or $_.displayName -eq $dev.Name
-                } | Select-Object -First 1
-
-                if ($newDevice) {
-                    $wugDeviceMap[$key] = $newDevice.id
-                    $devicesCreated++
-                    Write-Host "           Created (ID: $($newDevice.id))" -ForegroundColor Green
-                    $desiredAddresses = if (@($dev.IPs).Count -gt 0) { @($dev.IPs) } else { @($dev.IP) }
-                    Sync-MSClusterDeviceInterfaces -DeviceId ([int]$newDevice.id) -DeviceName $dev.Name -Addresses $desiredAddresses
+                $newDevice = Add-WUGDeviceTemplate @splat -Confirm:$false -ErrorAction Stop
+                $newId = if ($newDevice.idMap) { @($newDevice.idMap)[0].resultId } else { $newDevice.resultId }
+                if (-not $newId -or $matchedIds.ContainsKey([string]$newId)) {
+                    throw "WUG returned no unique device ID for '$($dev.Name)'."
                 }
-                else {
-                    Write-Warning "  Created '$($dev.Name)' but could not resolve its device ID."
-                    $devicesSkipped++
-                }
+                $matchedIds[[string]$newId] = $true
+                $wugDeviceMap[$key] = $newId
+                $devicesCreated++
+                Write-Host "           Created (ID: $newId)" -ForegroundColor Green
+                $desiredAddresses = if (@($dev.IPs).Count -gt 0) { @($dev.IPs) } else { @($dev.IP) }
+                Sync-MSClusterDeviceInterfaces -DeviceId ([int]$newId) -DeviceName $dev.Name -Addresses $desiredAddresses
             }
             catch {
-                Write-Warning "  Failed to create device '$($dev.Name)' ($($dev.IP)): $_"
-                $devicesSkipped++
+                throw "Failed to create or configure device '$($dev.Name)' ($($dev.IP)): $_"
             }
+        }
+
+        foreach ($key in $existingDevices.Keys) {
+            $dev = $devicePlan[$key]
+            $existingDevice = $existingDevices[$key]
+            $wugDeviceMap[$key] = $existingDevice.id
+            $devicesFound++
+            Write-Host "  [EXISTS] $($dev.Name) (ID: $($existingDevice.id)) [$($dev.Type)]" -ForegroundColor Gray
+            Sync-MSClusterPrimaryInterface -DeviceId ([int]$existingDevice.id) -DeviceName $dev.Name -Address $dev.IP
+            $desiredAddresses = if (@($dev.IPs).Count -gt 0) { @($dev.IPs) } else { @($dev.IP) }
+            Sync-MSClusterDeviceInterfaces -DeviceId ([int]$existingDevice.id) -DeviceName $dev.Name -Addresses $desiredAddresses
+        }
+
+        if ($DeviceGroupName -and $newDeviceKeys.Count) {
+            $groups = @(Get-WUGDeviceGroup -SearchValue $DeviceGroupName -GroupType all -View detail -ErrorAction Stop |
+                Where-Object { $_.Name -eq $DeviceGroupName })
+            if ($groups.Count -ne 1 -or -not $groups[0].Id) {
+                throw "Could not uniquely resolve requested device group '$DeviceGroupName'."
+            }
+            $groupDevices = @(Get-WUGDeviceGroup -ConfigGroupId $groups[0].Id -GroupDevices -GroupDevicesView id -ErrorAction Stop |
+                ForEach-Object { [string]$_.id })
+            $missing = @($newDeviceKeys | Where-Object { $groupDevices -notcontains [string]$wugDeviceMap[$_] })
+            if ($missing.Count) { throw "Requested device group '$DeviceGroupName' is missing newly created device(s): $($missing -join ', ')." }
         }
 
         # Bind every plan item to its resolved device
@@ -918,72 +1105,20 @@ switch ($currentChoice) {
             }
         }
 
-        # Create or reuse the Windows credential used for WMI monitoring, then
-        # assign it to every node and role device in this cluster plan.
-        $wugWindowsCredentialId = $null
-        $wugWindowsCredentialName = "MSCluster WMI - $clusterName"
-        try {
-            $existingWindowsCredential = @(Get-WUGCredential -SearchValue $wugWindowsCredentialName -Type windows) |
-                Where-Object { $_.name -eq $wugWindowsCredentialName } |
-                Select-Object -First 1
-            if ($existingWindowsCredential) {
-                $wugWindowsCredentialId = if ($existingWindowsCredential.id) { $existingWindowsCredential.id } else { $existingWindowsCredential.resourceId }
-                Write-Host "Windows credential exists: $wugWindowsCredentialName (ID: $wugWindowsCredentialId)" -ForegroundColor Gray
-            }
-            else {
-                $wugCredentialResult = Add-WUGCredential `
-                    -Name $wugWindowsCredentialName `
-                    -Description "Windows WMI credential for cluster $clusterName" `
-                    -Type windows `
-                    -WindowsUser $WUGWindowsUser `
-                    -WindowsPassword $wmiCred.GetNetworkCredential().Password `
-                    -ErrorAction Stop
-                $wugWindowsCredentialId = if ($wugCredentialResult.id) { $wugCredentialResult.id } else { $wugCredentialResult.resourceId }
-
-                if (-not $wugWindowsCredentialId) {
-                    $wugWindowsCredentialId = @(
-                        Get-WUGCredential -SearchValue $wugWindowsCredentialName -Type windows
-                    ) | Where-Object { $_.name -eq $wugWindowsCredentialName } |
-                        Select-Object -ExpandProperty id -First 1
-                }
-                if (-not $wugWindowsCredentialId) {
-                    throw "WUG did not return an ID for Windows credential '$wugWindowsCredentialName'."
-                }
-                Write-Host "Created Windows credential: $wugWindowsCredentialName (ID: $wugWindowsCredentialId)" -ForegroundColor Green
-            }
-
-            $credentialUpdateUri = "$($global:WhatsUpServerBaseURI)/api/v1/credentials/$wugWindowsCredentialId"
-            $credentialUpdateBody = @{
-                name        = $wugWindowsCredentialName
-                description = "Windows WMI credential for cluster $clusterName"
-                propertyBags = @(
-                    @{ name = 'CredWindows:DomainAndUserid'; value = $WUGWindowsUser }
-                )
-            } | ConvertTo-Json -Depth 5
-            Get-WUGAPIResponse -Uri $credentialUpdateUri -Method PUT -Body $credentialUpdateBody -ErrorAction Stop | Out-Null
-            Write-Host "Windows credential $wugWindowsCredentialId configured for $WUGWindowsUser" -ForegroundColor Gray
-
-            foreach ($wugId in @($wugDeviceMap.Values | Select-Object -Unique)) {
-                try {
-                    Set-WUGDeviceCredential -DeviceId ([string]$wugId) -CredentialId ([string]$wugWindowsCredentialId) -Assign -ErrorAction Stop | Out-Null
-                    Write-Verbose "Assigned Windows credential $wugWindowsCredentialId to device $wugId"
-                }
-                catch {
-                    if ($_.Exception.Message -match 'already|assigned|exists|duplicate') {
-                        Write-Verbose "Windows credential already assigned to device $wugId"
-                    }
-                    else {
-                        Write-Warning "Failed to assign Windows credential to device $wugId`: $_"
-                    }
+        foreach ($wugId in @($wugDeviceMap.Values | Select-Object -Unique)) {
+            $assigned = @(Get-WUGDeviceCredential -DeviceId ([string]$wugId) -Type windows -ErrorAction Stop)
+            if (-not @($assigned | Where-Object { $_.id -eq $wugWindowsCredentialId -or $_.credentialId -eq $wugWindowsCredentialId }).Count) {
+                $confirmation = Set-WUGDeviceCredential -DeviceId ([string]$wugId) -CredentialId ([string]$wugWindowsCredentialId) -Assign -Confirm:$false -ErrorAction Stop
+                if (-not $confirmation -or -not $confirmation.success) { throw "WUG did not confirm Windows credential assignment on device $wugId." }
+                $assigned = @(Get-WUGDeviceCredential -DeviceId ([string]$wugId) -Type windows -ErrorAction Stop)
+                if (-not @($assigned | Where-Object { $_.id -eq $wugWindowsCredentialId -or $_.credentialId -eq $wugWindowsCredentialId }).Count) {
+                    throw "Windows credential is not assigned to device $wugId."
                 }
             }
-        }
-        catch {
-            Write-Warning "Windows WUG credential provisioning failed: $_"
         }
 
         Write-Host ""
-        Write-Host "Devices: $devicesCreated created, $devicesFound existing, $devicesSkipped skipped" -ForegroundColor Cyan
+        Write-Host "Devices: $devicesCreated created, $devicesFound existing" -ForegroundColor Cyan
 
         # ------------------------------------------------------------------
         # Scan first, then rename, then add the cluster monitors.
@@ -1000,6 +1135,9 @@ switch ($currentChoice) {
         if ($allDeviceIds.Count -gt 0) {
             $clusterGroup = Sync-WUGDiscoveryDeviceGroup -Name $msClusterGroupName -DeviceId $allDeviceIds `
                 -Description 'Devices managed by WhatsUpGoldPS Microsoft Failover Cluster discovery.' -Confirm:$false
+            if (-not $clusterGroup -or $clusterGroup.Error -or -not $clusterGroup.GroupId) {
+                throw "Could not synchronize the MSCluster device group: $($clusterGroup.Error)"
+            }
             $msClusterGroupId = $clusterGroup.GroupId
             if ($msClusterGroupId) {
                 Write-Host "  Using WUG device group '$msClusterGroupName' (ID: $msClusterGroupId); added $($clusterGroup.Added) device(s)." -ForegroundColor Gray
@@ -1014,11 +1152,14 @@ switch ($currentChoice) {
 
             try {
                 $primaryBody = @{ devices = $roleDeviceList; name = $PrimaryRole } | ConvertTo-Json -Depth 4
-                Set-WUGDeviceRole -BatchDeviceRole -RoleKind primary -Body $primaryBody -Confirm:$false -ErrorAction Stop | Out-Null
+                $roleResult = Set-WUGDeviceRole -BatchDeviceRole -RoleKind primary -Body $primaryBody -Confirm:$false -ErrorAction Stop
+                if (-not $roleResult -or -not $roleResult.success -or $roleResult.errors -or
+                    $roleResult.resourcesNotAllowed -or $roleResult.resourcesWithErros -or
+                    $roleResult.limitReached -or $roleResult.maximumReached) { throw 'WUG did not confirm the primary role batch.' }
                 Write-Host "  Primary role '$PrimaryRole' applied to $($roleDeviceList.Count) device(s)." -ForegroundColor Green
             }
             catch {
-                Write-Warning "  Failed to apply primary role '$PrimaryRole': $_"
+                throw "Failed to apply primary role '$PrimaryRole': $_"
             }
 
             if ($SubRole.Count -gt 0) {
@@ -1028,11 +1169,28 @@ switch ($currentChoice) {
                         operation = 'add'
                         subroles  = @($SubRole)
                     } | ConvertTo-Json -Depth 4
-                    Set-WUGDeviceRole -BatchDeviceRole -RoleKind sub-role -Body $subRoleBody -Confirm:$false -ErrorAction Stop | Out-Null
+                    $roleResult = Set-WUGDeviceRole -BatchDeviceRole -RoleKind sub-role -Body $subRoleBody -Confirm:$false -ErrorAction Stop
+                    if (-not $roleResult -or -not $roleResult.success -or $roleResult.errors -or
+                        $roleResult.resourcesNotAllowed -or $roleResult.resourcesWithErros -or
+                        $roleResult.limitReached -or $roleResult.maximumReached) { throw 'WUG did not confirm the sub-role batch.' }
                     Write-Host "  Sub-roles applied: $($SubRole -join ', ')" -ForegroundColor Green
                 }
                 catch {
-                    Write-Warning "  Failed to apply sub-roles: $_"
+                    throw "Failed to apply sub-roles: $_"
+                }
+            }
+
+            foreach ($devId in $allDeviceIds) {
+                $roles = @(Get-WUGDeviceRole -DeviceId $devId -ErrorAction Stop)
+                $primaryMatches = @($roles | Where-Object {
+                    $_.kind -eq 'role' -and ($_.name -eq $PrimaryRole -or $_.alternateName -eq $PrimaryRole -or $_.id -eq $PrimaryRole)
+                })
+                if (-not $primaryMatches.Count) { throw "Primary role '$PrimaryRole' is not assigned to device $devId." }
+                foreach ($role in $SubRole) {
+                    $subMatches = @($roles | Where-Object {
+                        $_.kind -eq 'subRole' -and ($_.name -eq $role -or $_.alternateName -eq $role -or $_.id -eq $role)
+                    })
+                    if (-not $subMatches.Count) { throw "Sub-role '$role' is not assigned to device $devId." }
                 }
             }
 
@@ -1049,10 +1207,14 @@ switch ($currentChoice) {
                     $perfCount = 0
                     try {
                         $perfUri = "$($global:WhatsUpServerBaseURI)/api/v1/devices/$devId/monitors/-?type=performance&view=basic"
-                        $perfCount = @((Get-WUGAPIResponse -Uri $perfUri -Method GET).data).Count
+                        $perfResponse = Get-WUGAPIResponse -Uri $perfUri -Method GET -ErrorAction Stop
+                        if (-not $perfResponse -or -not $perfResponse.PSObject.Properties['data']) {
+                            throw 'WUG returned an invalid performance monitor response.'
+                        }
+                        $perfCount = @($perfResponse.data | Where-Object { $_ }).Count
                     }
                     catch {
-                        Write-Verbose "Could not read performance monitors for device ${devId}: $_"
+                        throw "Could not read performance monitors for device ${devId}: $_"
                     }
 
                     if ($perfCount -gt 0) {
@@ -1092,29 +1254,19 @@ switch ($currentChoice) {
                             -Confirm:$false -ErrorAction Stop)
                         Write-Host "  Rescan queued for: $(@($scanDeviceIds) -join ', ')" -ForegroundColor Green
                     }
-                    if ($scanIds.Count -gt 0) { Write-Host "  Scan IDs: $($scanIds -join ', ')" -ForegroundColor Gray }
+                    $scanIds = @($scanIds | Where-Object { $_ })
+                    if ($scanIds.Count -eq 0) { throw 'WUG did not return a scan ID.' }
+                    Write-Host "  Scan IDs: $($scanIds -join ', ')" -ForegroundColor Gray
                 }
                 catch {
-                    Write-Warning "  Failed to queue rescan: $_"
+                    throw "Failed to queue rescan: $_"
                 }
 
                 # A rescan renames a role VIP to whichever node currently owns
                 # it, so names are corrected once the queue drains.
                 Write-Host "  Waiting for rescan to finish (up to $RescanTimeoutMinutes min)..." -ForegroundColor Gray
-                $scanDeadline = (Get-Date).AddMinutes($RescanTimeoutMinutes)
-                $scanUri = "$($global:WhatsUpServerBaseURI)/api/v1/device-scan/-/status"
-                while ((Get-Date) -lt $scanDeadline) {
-                    Start-Sleep -Seconds 20
-                    $active = @()
-                    try { $active = @((Get-WUGAPIResponse -Uri $scanUri -Method GET).data) } catch { }
-                    if ($active.Count -eq 0) { break }
-                }
-                if ((Get-Date) -ge $scanDeadline) {
-                    Write-Warning "  Rescan did not finish within $RescanTimeoutMinutes minutes; display names may be overwritten later."
-                }
-                else {
-                    Write-Host "  Rescan finished." -ForegroundColor Green
-                }
+                Wait-MSClusterDeviceScans -ScanId $scanIds -TimeoutMinutes $RescanTimeoutMinutes
+                Write-Host "  Rescan finished." -ForegroundColor Green
             }
             elseif (-not $SkipRescan) {
                 Write-Host ""
@@ -1138,21 +1290,20 @@ switch ($currentChoice) {
                     Set-WUGDeviceProperties @nameSplat -Confirm:$false -ErrorAction Stop | Out-Null
                 }
                 catch {
-                    Write-Warning "  Failed to set display name on device ${devId}: $_"
-                    continue
+                    throw "Failed to set display name on device ${devId}: $_"
                 }
 
                 $actualName = $null
                 try {
-                    $actualName = (Get-WUGAPIResponse -Uri "$($global:WhatsUpServerBaseURI)/api/v1/devices/${devId}?view=card" -Method GET).data.name
+                    $actualName = (Get-WUGAPIResponse -Uri "$($global:WhatsUpServerBaseURI)/api/v1/devices/${devId}?view=card" -Method GET -ErrorAction Stop).data.name
                 }
-                catch { }
+                catch { throw "Could not verify display name on device ${devId}: $_" }
 
                 if ($actualName -eq $devName) {
                     Write-Host "  $devId -> $devName" -ForegroundColor Gray
                 }
                 else {
-                    Write-Warning "  Device $devId shows '$actualName' but should be '$devName'."
+                    throw "Device $devId shows '$actualName' but should be '$devName'."
                 }
             }
         }
@@ -1162,16 +1313,20 @@ switch ($currentChoice) {
         Write-Host ""
         Write-Host "Syncing cluster monitors..." -ForegroundColor Cyan
 
-        $syncSplat = @{ Plan = $plan }
+        $syncSplat = @{ Plan = $plan; AssignmentsOnly = $true }
         if ($PSBoundParameters.ContainsKey('PollingIntervalSeconds')) { $syncSplat['PollingIntervalSeconds'] = $PollingIntervalSeconds }
         if ($PSBoundParameters.ContainsKey('PollingIntervalMinutes')) { $syncSplat['PerfPollingIntervalMinutes'] = $PollingIntervalMinutes }
         $result = Invoke-WUGDiscoverySync @syncSplat
+        if (-not $result -or $result.Failed) {
+            throw "MSCluster monitor synchronization failed: $($result.Failed) item(s)."
+        }
+        Assert-MSClusterMonitorAssignments -Plan $plan -ActiveLibrary $activeLibrary -PerformanceLibrary $performanceLibrary
 
         Write-Host ""
         Write-Host "=== Push Complete ===" -ForegroundColor Cyan
         Write-Host "  Devices in WUG:               $($wugDeviceMap.Count)" -ForegroundColor White
-        Write-Host "  Active monitors created:      $($result.ActiveCreated)" -ForegroundColor White
-        Write-Host "  Performance monitors created: $($result.PerfCreated)" -ForegroundColor White
+        Write-Host "  Active monitors created:      $($libraryStats.ActiveCreated)" -ForegroundColor White
+        Write-Host "  Performance monitors created: $($libraryStats.PerfCreated)" -ForegroundColor White
         Write-Host "  Assigned to devices:          $($result.Assigned)" -ForegroundColor White
         Write-Host "  Skipped (already exist):      $($result.Skipped)" -ForegroundColor White
         Write-Host "  Attributes set:               $($result.AttrsUpdated)" -ForegroundColor White
@@ -1225,7 +1380,7 @@ switch ($currentChoice) {
             "${env:ProgramFiles(x86)}\Ipswitch\WhatsUp\Html\NmConsole"
             "${env:ProgramFiles}\Ipswitch\WhatsUp\Html\NmConsole"
         )
-        $nmConsolePath = $nmConsolePaths | Where-Object { Test-Path $_ } | Select-Object -First 1
+        $nmConsolePath = if (-not $SkipDashboardDeployment) { $nmConsolePaths | Where-Object { Test-Path $_ } | Select-Object -First 1 }
         if ($nmConsolePath) {
             $wugDashDir = Join-Path $nmConsolePath 'dashboards'
             if (-not (Test-Path $wugDashDir)) { New-Item -ItemType Directory -Path $wugDashDir -Force | Out-Null }
@@ -1255,239 +1410,210 @@ Write-Host "=== Failover Cluster Discovery Complete ===" -ForegroundColor Cyan
 Write-Host ""
 
 # SIG # Begin signature block
-# MIIr+wYJKoZIhvcNAQcCoIIr7DCCK+gCAQExDzANBglghkgBZQMEAgEFADB5Bgor
+# MIImiAYJKoZIhvcNAQcCoIImeTCCJnUCAQExDzANBglghkgBZQMEAgEFADB5Bgor
 # BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCA229mXM8dID6Eh
-# rstGX7EMi7E2o8YDmODJZ0jiR6sxsqCCJQ0wggVvMIIEV6ADAgECAhBI/JO0YFWU
-# jTanyYqJ1pQWMA0GCSqGSIb3DQEBDAUAMHsxCzAJBgNVBAYTAkdCMRswGQYDVQQI
-# DBJHcmVhdGVyIE1hbmNoZXN0ZXIxEDAOBgNVBAcMB1NhbGZvcmQxGjAYBgNVBAoM
-# EUNvbW9kbyBDQSBMaW1pdGVkMSEwHwYDVQQDDBhBQUEgQ2VydGlmaWNhdGUgU2Vy
-# dmljZXMwHhcNMjEwNTI1MDAwMDAwWhcNMjgxMjMxMjM1OTU5WjBWMQswCQYDVQQG
-# EwJHQjEYMBYGA1UEChMPU2VjdGlnbyBMaW1pdGVkMS0wKwYDVQQDEyRTZWN0aWdv
-# IFB1YmxpYyBDb2RlIFNpZ25pbmcgUm9vdCBSNDYwggIiMA0GCSqGSIb3DQEBAQUA
-# A4ICDwAwggIKAoICAQCN55QSIgQkdC7/FiMCkoq2rjaFrEfUI5ErPtx94jGgUW+s
-# hJHjUoq14pbe0IdjJImK/+8Skzt9u7aKvb0Ffyeba2XTpQxpsbxJOZrxbW6q5KCD
-# J9qaDStQ6Utbs7hkNqR+Sj2pcaths3OzPAsM79szV+W+NDfjlxtd/R8SPYIDdub7
-# P2bSlDFp+m2zNKzBenjcklDyZMeqLQSrw2rq4C+np9xu1+j/2iGrQL+57g2extme
-# me/G3h+pDHazJyCh1rr9gOcB0u/rgimVcI3/uxXP/tEPNqIuTzKQdEZrRzUTdwUz
-# T2MuuC3hv2WnBGsY2HH6zAjybYmZELGt2z4s5KoYsMYHAXVn3m3pY2MeNn9pib6q
-# RT5uWl+PoVvLnTCGMOgDs0DGDQ84zWeoU4j6uDBl+m/H5x2xg3RpPqzEaDux5mcz
-# mrYI4IAFSEDu9oJkRqj1c7AGlfJsZZ+/VVscnFcax3hGfHCqlBuCF6yH6bbJDoEc
-# QNYWFyn8XJwYK+pF9e+91WdPKF4F7pBMeufG9ND8+s0+MkYTIDaKBOq3qgdGnA2T
-# OglmmVhcKaO5DKYwODzQRjY1fJy67sPV+Qp2+n4FG0DKkjXp1XrRtX8ArqmQqsV/
-# AZwQsRb8zG4Y3G9i/qZQp7h7uJ0VP/4gDHXIIloTlRmQAOka1cKG8eOO7F/05QID
-# AQABo4IBEjCCAQ4wHwYDVR0jBBgwFoAUoBEKIz6W8Qfs4q8p74Klf9AwpLQwHQYD
-# VR0OBBYEFDLrkpr/NZZILyhAQnAgNpFcF4XmMA4GA1UdDwEB/wQEAwIBhjAPBgNV
-# HRMBAf8EBTADAQH/MBMGA1UdJQQMMAoGCCsGAQUFBwMDMBsGA1UdIAQUMBIwBgYE
-# VR0gADAIBgZngQwBBAEwQwYDVR0fBDwwOjA4oDagNIYyaHR0cDovL2NybC5jb21v
-# ZG9jYS5jb20vQUFBQ2VydGlmaWNhdGVTZXJ2aWNlcy5jcmwwNAYIKwYBBQUHAQEE
-# KDAmMCQGCCsGAQUFBzABhhhodHRwOi8vb2NzcC5jb21vZG9jYS5jb20wDQYJKoZI
-# hvcNAQEMBQADggEBABK/oe+LdJqYRLhpRrWrJAoMpIpnuDqBv0WKfVIHqI0fTiGF
-# OaNrXi0ghr8QuK55O1PNtPvYRL4G2VxjZ9RAFodEhnIq1jIV9RKDwvnhXRFAZ/ZC
-# J3LFI+ICOBpMIOLbAffNRk8monxmwFE2tokCVMf8WPtsAO7+mKYulaEMUykfb9gZ
-# pk+e96wJ6l2CxouvgKe9gUhShDHaMuwV5KZMPWw5c9QLhTkg4IUaaOGnSDip0TYl
-# d8GNGRbFiExmfS9jzpjoad+sPKhdnckcW67Y8y90z7h+9teDnRGWYpquRRPaf9xH
-# +9/DUp/mBlXpnYzyOmJRvOwkDynUWICE5EV7WtgwggWNMIIEdaADAgECAhAOmxiO
-# +dAt5+/bUOIIQBhaMA0GCSqGSIb3DQEBDAUAMGUxCzAJBgNVBAYTAlVTMRUwEwYD
-# VQQKEwxEaWdpQ2VydCBJbmMxGTAXBgNVBAsTEHd3dy5kaWdpY2VydC5jb20xJDAi
-# BgNVBAMTG0RpZ2lDZXJ0IEFzc3VyZWQgSUQgUm9vdCBDQTAeFw0yMjA4MDEwMDAw
-# MDBaFw0zMTExMDkyMzU5NTlaMGIxCzAJBgNVBAYTAlVTMRUwEwYDVQQKEwxEaWdp
-# Q2VydCBJbmMxGTAXBgNVBAsTEHd3dy5kaWdpY2VydC5jb20xITAfBgNVBAMTGERp
-# Z2lDZXJ0IFRydXN0ZWQgUm9vdCBHNDCCAiIwDQYJKoZIhvcNAQEBBQADggIPADCC
-# AgoCggIBAL/mkHNo3rvkXUo8MCIwaTPswqclLskhPfKK2FnC4SmnPVirdprNrnsb
-# hA3EMB/zG6Q4FutWxpdtHauyefLKEdLkX9YFPFIPUh/GnhWlfr6fqVcWWVVyr2iT
-# cMKyunWZanMylNEQRBAu34LzB4TmdDttceItDBvuINXJIB1jKS3O7F5OyJP4IWGb
-# NOsFxl7sWxq868nPzaw0QF+xembud8hIqGZXV59UWI4MK7dPpzDZVu7Ke13jrclP
-# XuU15zHL2pNe3I6PgNq2kZhAkHnDeMe2scS1ahg4AxCN2NQ3pC4FfYj1gj4QkXCr
-# VYJBMtfbBHMqbpEBfCFM1LyuGwN1XXhm2ToxRJozQL8I11pJpMLmqaBn3aQnvKFP
-# ObURWBf3JFxGj2T3wWmIdph2PVldQnaHiZdpekjw4KISG2aadMreSx7nDmOu5tTv
-# kpI6nj3cAORFJYm2mkQZK37AlLTSYW3rM9nF30sEAMx9HJXDj/chsrIRt7t/8tWM
-# cCxBYKqxYxhElRp2Yn72gLD76GSmM9GJB+G9t+ZDpBi4pncB4Q+UDCEdslQpJYls
-# 5Q5SUUd0viastkF13nqsX40/ybzTQRESW+UQUOsxxcpyFiIJ33xMdT9j7CFfxCBR
-# a2+xq4aLT8LWRV+dIPyhHsXAj6KxfgommfXkaS+YHS312amyHeUbAgMBAAGjggE6
-# MIIBNjAPBgNVHRMBAf8EBTADAQH/MB0GA1UdDgQWBBTs1+OC0nFdZEzfLmc/57qY
-# rhwPTzAfBgNVHSMEGDAWgBRF66Kv9JLLgjEtUYunpyGd823IDzAOBgNVHQ8BAf8E
-# BAMCAYYweQYIKwYBBQUHAQEEbTBrMCQGCCsGAQUFBzABhhhodHRwOi8vb2NzcC5k
-# aWdpY2VydC5jb20wQwYIKwYBBQUHMAKGN2h0dHA6Ly9jYWNlcnRzLmRpZ2ljZXJ0
-# LmNvbS9EaWdpQ2VydEFzc3VyZWRJRFJvb3RDQS5jcnQwRQYDVR0fBD4wPDA6oDig
-# NoY0aHR0cDovL2NybDMuZGlnaWNlcnQuY29tL0RpZ2lDZXJ0QXNzdXJlZElEUm9v
-# dENBLmNybDARBgNVHSAECjAIMAYGBFUdIAAwDQYJKoZIhvcNAQEMBQADggEBAHCg
-# v0NcVec4X6CjdBs9thbX979XB72arKGHLOyFXqkauyL4hxppVCLtpIh3bb0aFPQT
-# SnovLbc47/T/gLn4offyct4kvFIDyE7QKt76LVbP+fT3rDB6mouyXtTP0UNEm0Mh
-# 65ZyoUi0mcudT6cGAxN3J0TU53/oWajwvy8LpunyNDzs9wPHh6jSTEAZNUZqaVSw
-# uKFWjuyk1T3osdz9HNj0d1pcVIxv76FQPfx2CWiEn2/K2yCNNWAcAgPLILCsWKAO
-# QGPFmCLBsln1VWvPJ6tsds5vIy30fnFqI2si/xK4VC0nftg62fC2h5b9W9FcrBjD
-# TZ9ztwGpn1eqXijiuZQwggYaMIIEAqADAgECAhBiHW0MUgGeO5B5FSCJIRwKMA0G
-# CSqGSIb3DQEBDAUAMFYxCzAJBgNVBAYTAkdCMRgwFgYDVQQKEw9TZWN0aWdvIExp
-# bWl0ZWQxLTArBgNVBAMTJFNlY3RpZ28gUHVibGljIENvZGUgU2lnbmluZyBSb290
-# IFI0NjAeFw0yMTAzMjIwMDAwMDBaFw0zNjAzMjEyMzU5NTlaMFQxCzAJBgNVBAYT
-# AkdCMRgwFgYDVQQKEw9TZWN0aWdvIExpbWl0ZWQxKzApBgNVBAMTIlNlY3RpZ28g
-# UHVibGljIENvZGUgU2lnbmluZyBDQSBSMzYwggGiMA0GCSqGSIb3DQEBAQUAA4IB
-# jwAwggGKAoIBgQCbK51T+jU/jmAGQ2rAz/V/9shTUxjIztNsfvxYB5UXeWUzCxEe
-# AEZGbEN4QMgCsJLZUKhWThj/yPqy0iSZhXkZ6Pg2A2NVDgFigOMYzB2OKhdqfWGV
-# oYW3haT29PSTahYkwmMv0b/83nbeECbiMXhSOtbam+/36F09fy1tsB8je/RV0mIk
-# 8XL/tfCK6cPuYHE215wzrK0h1SWHTxPbPuYkRdkP05ZwmRmTnAO5/arnY83jeNzh
-# P06ShdnRqtZlV59+8yv+KIhE5ILMqgOZYAENHNX9SJDm+qxp4VqpB3MV/h53yl41
-# aHU5pledi9lCBbH9JeIkNFICiVHNkRmq4TpxtwfvjsUedyz8rNyfQJy/aOs5b4s+
-# ac7IH60B+Ja7TVM+EKv1WuTGwcLmoU3FpOFMbmPj8pz44MPZ1f9+YEQIQty/NQd/
-# 2yGgW+ufflcZ/ZE9o1M7a5Jnqf2i2/uMSWymR8r2oQBMdlyh2n5HirY4jKnFH/9g
-# Rvd+QOfdRrJZb1sCAwEAAaOCAWQwggFgMB8GA1UdIwQYMBaAFDLrkpr/NZZILyhA
-# QnAgNpFcF4XmMB0GA1UdDgQWBBQPKssghyi47G9IritUpimqF6TNDDAOBgNVHQ8B
-# Af8EBAMCAYYwEgYDVR0TAQH/BAgwBgEB/wIBADATBgNVHSUEDDAKBggrBgEFBQcD
-# AzAbBgNVHSAEFDASMAYGBFUdIAAwCAYGZ4EMAQQBMEsGA1UdHwREMEIwQKA+oDyG
-# Omh0dHA6Ly9jcmwuc2VjdGlnby5jb20vU2VjdGlnb1B1YmxpY0NvZGVTaWduaW5n
-# Um9vdFI0Ni5jcmwwewYIKwYBBQUHAQEEbzBtMEYGCCsGAQUFBzAChjpodHRwOi8v
-# Y3J0LnNlY3RpZ28uY29tL1NlY3RpZ29QdWJsaWNDb2RlU2lnbmluZ1Jvb3RSNDYu
-# cDdjMCMGCCsGAQUFBzABhhdodHRwOi8vb2NzcC5zZWN0aWdvLmNvbTANBgkqhkiG
-# 9w0BAQwFAAOCAgEABv+C4XdjNm57oRUgmxP/BP6YdURhw1aVcdGRP4Wh60BAscjW
-# 4HL9hcpkOTz5jUug2oeunbYAowbFC2AKK+cMcXIBD0ZdOaWTsyNyBBsMLHqafvIh
-# rCymlaS98+QpoBCyKppP0OcxYEdU0hpsaqBBIZOtBajjcw5+w/KeFvPYfLF/ldYp
-# mlG+vd0xqlqd099iChnyIMvY5HexjO2AmtsbpVn0OhNcWbWDRF/3sBp6fWXhz7Dc
-# ML4iTAWS+MVXeNLj1lJziVKEoroGs9Mlizg0bUMbOalOhOfCipnx8CaLZeVme5yE
-# Lg09Jlo8BMe80jO37PU8ejfkP9/uPak7VLwELKxAMcJszkyeiaerlphwoKx1uHRz
-# NyE6bxuSKcutisqmKL5OTunAvtONEoteSiabkPVSZ2z76mKnzAfZxCl/3dq3dUNw
-# 4rg3sTCggkHSRqTqlLMS7gjrhTqBmzu1L90Y1KWN/Y5JKdGvspbOrTfOXyXvmPL6
-# E52z1NZJ6ctuMFBQZH3pwWvqURR8AgQdULUvrxjUYbHHj95Ejza63zdrEcxWLDX6
-# xWls/GDnVNueKjWUH3fTv1Y8Wdho698YADR7TNx8X8z2Bev6SivBBOHY+uqiirZt
-# g0y9ShQoPzmCcn63Syatatvx157YK9hlcPmVoa1oDE5/L9Uo2bC5a4CH2RwwggY+
-# MIIEpqADAgECAhAHnODk0RR/hc05c892LTfrMA0GCSqGSIb3DQEBDAUAMFQxCzAJ
-# BgNVBAYTAkdCMRgwFgYDVQQKEw9TZWN0aWdvIExpbWl0ZWQxKzApBgNVBAMTIlNl
-# Y3RpZ28gUHVibGljIENvZGUgU2lnbmluZyBDQSBSMzYwHhcNMjYwMjA5MDAwMDAw
-# WhcNMjkwNDIxMjM1OTU5WjBVMQswCQYDVQQGEwJVUzEUMBIGA1UECAwLQ29ubmVj
-# dGljdXQxFzAVBgNVBAoMDkphc29uIEFsYmVyaW5vMRcwFQYDVQQDDA5KYXNvbiBB
-# bGJlcmlubzCCAiIwDQYJKoZIhvcNAQEBBQADggIPADCCAgoCggIBAPN6aN4B1yYW
-# kI5b5TBj3I0VV/peETrHb6EY4BHGxt8Ap+eT+WpEpJyEtRYPxEmNJL3A38Bkg7mw
-# zPE3/1NK570ZBCuBjSAn4mSDIgIuXZnvyBO9W1OQs5d67MlJLUAEufl18tOr3ST1
-# DeO9gSjQSAE5Nql0QDxPnm93OZBon+Fz3CmE+z3MwAe2h4KdtRAnCqwM+/V7iBdb
-# w+JOxolpx+7RVjGyProTENIG3pe/hKvPb501lf8uBAADLdjZr5ip8vIWbf857Yw1
-# Bu10nVI7HW3eE8Cl5//d1ribHlzTzQLfttW+k+DaFsKZBBL56l4YAlIVRsrOiE1k
-# dHYYx6IGrEA809R7+TZA9DzGqyFiv9qmJAbL4fDwetDeyIq+Oztz1LvEdy8Rcd0J
-# BY+J4S0eDEFIA3X0N8VcLeAwabKb9AjulKXwUeqCJLvN79CJ90UTZb2+I+tamj0d
-# n+IKMEsJ4v4Ggx72sxFr9+6XziodtTg5Luf2xd6+PhhamOxF2px9LObhBLLEMyRs
-# CHZIzVZOFKu9BpHQH7ufGB+Sa80Tli0/6LEyn9+bMYWi2ttn6lLOPThXMiQaooRU
-# q6q2u3+F4SaPlxVFLI7OJVMhar6nW6joBvELTJPmANSMjDSRFDfHRCdGbZsL/keE
-# LJNy+jZctF6VvxQEjFM8/bazu6qYhrA7AgMBAAGjggGJMIIBhTAfBgNVHSMEGDAW
-# gBQPKssghyi47G9IritUpimqF6TNDDAdBgNVHQ4EFgQU6YF0o0D5AVhKHbVocr8G
-# aSIBibAwDgYDVR0PAQH/BAQDAgeAMAwGA1UdEwEB/wQCMAAwEwYDVR0lBAwwCgYI
-# KwYBBQUHAwMwSgYDVR0gBEMwQTA1BgwrBgEEAbIxAQIBAwIwJTAjBggrBgEFBQcC
-# ARYXaHR0cHM6Ly9zZWN0aWdvLmNvbS9DUFMwCAYGZ4EMAQQBMEkGA1UdHwRCMEAw
-# PqA8oDqGOGh0dHA6Ly9jcmwuc2VjdGlnby5jb20vU2VjdGlnb1B1YmxpY0NvZGVT
-# aWduaW5nQ0FSMzYuY3JsMHkGCCsGAQUFBwEBBG0wazBEBggrBgEFBQcwAoY4aHR0
-# cDovL2NydC5zZWN0aWdvLmNvbS9TZWN0aWdvUHVibGljQ29kZVNpZ25pbmdDQVIz
-# Ni5jcnQwIwYIKwYBBQUHMAGGF2h0dHA6Ly9vY3NwLnNlY3RpZ28uY29tMA0GCSqG
-# SIb3DQEBDAUAA4IBgQAEIsm4xnOd/tZMVrKwi3doAXvCwOA/RYQnFJD7R/bSQRu3
-# wXEK4o9SIefye18B/q4fhBkhNAJuEvTQAGfqbbpxow03J5PrDTp1WPCWbXKX8Oz9
-# vGWJFyJxRGftkdzZ57JE00synEMS8XCwLO9P32MyR9Z9URrpiLPJ9rQjfHMb1BUd
-# vaNayomm7aWLAnD+X7jm6o8sNT5An1cwEAob7obWDM6sX93wphwJNBJAstH9Ozs6
-# LwISOX6sKS7CKm9N3Kp8hOUue0ZHAtZdFl6o5u12wy+zzieGEI50fKnN77FfNKFO
-# WKlS6OJwlArcbFegB5K89LcE5iNSmaM3VMB2ADV1FEcjGSHw4lTg1Wx+WMAMdl/7
-# nbvfFxJ9uu5tNiT54B0s+lZO/HztwXYQUczdsFon3pjsNrsk9ZlalBi5SHkIu+F6
-# g7tWiEv3rtVApmJRnLkUr2Xq2a4nbslUCt4jKs5UX4V1nSX8OM++AXoyVGO+iTj7
-# z+pl6XE9Gw/Td6WKKKswgga0MIIEnKADAgECAhANx6xXBf8hmS5AQyIMOkmGMA0G
-# CSqGSIb3DQEBCwUAMGIxCzAJBgNVBAYTAlVTMRUwEwYDVQQKEwxEaWdpQ2VydCBJ
-# bmMxGTAXBgNVBAsTEHd3dy5kaWdpY2VydC5jb20xITAfBgNVBAMTGERpZ2lDZXJ0
-# IFRydXN0ZWQgUm9vdCBHNDAeFw0yNTA1MDcwMDAwMDBaFw0zODAxMTQyMzU5NTla
-# MGkxCzAJBgNVBAYTAlVTMRcwFQYDVQQKEw5EaWdpQ2VydCwgSW5jLjFBMD8GA1UE
-# AxM4RGlnaUNlcnQgVHJ1c3RlZCBHNCBUaW1lU3RhbXBpbmcgUlNBNDA5NiBTSEEy
-# NTYgMjAyNSBDQTEwggIiMA0GCSqGSIb3DQEBAQUAA4ICDwAwggIKAoICAQC0eDHT
-# CphBcr48RsAcrHXbo0ZodLRRF51NrY0NlLWZloMsVO1DahGPNRcybEKq+RuwOnPh
-# of6pvF4uGjwjqNjfEvUi6wuim5bap+0lgloM2zX4kftn5B1IpYzTqpyFQ/4Bt0mA
-# xAHeHYNnQxqXmRinvuNgxVBdJkf77S2uPoCj7GH8BLuxBG5AvftBdsOECS1UkxBv
-# MgEdgkFiDNYiOTx4OtiFcMSkqTtF2hfQz3zQSku2Ws3IfDReb6e3mmdglTcaarps
-# 0wjUjsZvkgFkriK9tUKJm/s80FiocSk1VYLZlDwFt+cVFBURJg6zMUjZa/zbCclF
-# 83bRVFLeGkuAhHiGPMvSGmhgaTzVyhYn4p0+8y9oHRaQT/aofEnS5xLrfxnGpTXi
-# UOeSLsJygoLPp66bkDX1ZlAeSpQl92QOMeRxykvq6gbylsXQskBBBnGy3tW/AMOM
-# CZIVNSaz7BX8VtYGqLt9MmeOreGPRdtBx3yGOP+rx3rKWDEJlIqLXvJWnY0v5ydP
-# pOjL6s36czwzsucuoKs7Yk/ehb//Wx+5kMqIMRvUBDx6z1ev+7psNOdgJMoiwOrU
-# G2ZdSoQbU2rMkpLiQ6bGRinZbI4OLu9BMIFm1UUl9VnePs6BaaeEWvjJSjNm2qA+
-# sdFUeEY0qVjPKOWug/G6X5uAiynM7Bu2ayBjUwIDAQABo4IBXTCCAVkwEgYDVR0T
-# AQH/BAgwBgEB/wIBADAdBgNVHQ4EFgQU729TSunkBnx6yuKQVvYv1Ensy04wHwYD
-# VR0jBBgwFoAU7NfjgtJxXWRM3y5nP+e6mK4cD08wDgYDVR0PAQH/BAQDAgGGMBMG
-# A1UdJQQMMAoGCCsGAQUFBwMIMHcGCCsGAQUFBwEBBGswaTAkBggrBgEFBQcwAYYY
-# aHR0cDovL29jc3AuZGlnaWNlcnQuY29tMEEGCCsGAQUFBzAChjVodHRwOi8vY2Fj
-# ZXJ0cy5kaWdpY2VydC5jb20vRGlnaUNlcnRUcnVzdGVkUm9vdEc0LmNydDBDBgNV
-# HR8EPDA6MDigNqA0hjJodHRwOi8vY3JsMy5kaWdpY2VydC5jb20vRGlnaUNlcnRU
-# cnVzdGVkUm9vdEc0LmNybDAgBgNVHSAEGTAXMAgGBmeBDAEEAjALBglghkgBhv1s
-# BwEwDQYJKoZIhvcNAQELBQADggIBABfO+xaAHP4HPRF2cTC9vgvItTSmf83Qh8WI
-# GjB/T8ObXAZz8OjuhUxjaaFdleMM0lBryPTQM2qEJPe36zwbSI/mS83afsl3YTj+
-# IQhQE7jU/kXjjytJgnn0hvrV6hqWGd3rLAUt6vJy9lMDPjTLxLgXf9r5nWMQwr8M
-# yb9rEVKChHyfpzee5kH0F8HABBgr0UdqirZ7bowe9Vj2AIMD8liyrukZ2iA/wdG2
-# th9y1IsA0QF8dTXqvcnTmpfeQh35k5zOCPmSNq1UH410ANVko43+Cdmu4y81hjaj
-# V/gxdEkMx1NKU4uHQcKfZxAvBAKqMVuqte69M9J6A47OvgRaPs+2ykgcGV00TYr2
-# Lr3ty9qIijanrUR3anzEwlvzZiiyfTPjLbnFRsjsYg39OlV8cipDoq7+qNNjqFze
-# GxcytL5TTLL4ZaoBdqbhOhZ3ZRDUphPvSRmMThi0vw9vODRzW6AxnJll38F0cuJG
-# 7uEBYTptMSbhdhGQDpOXgpIUsWTjd6xpR6oaQf/DJbg3s6KCLPAlZ66RzIg9sC+N
-# Jpud/v4+7RWsWCiKi9EOLLHfMR2ZyJ/+xhCx9yHbxtl5TPau1j/1MIDpMPx0LckT
-# etiSuEtQvLsNz3Qbp7wGWqbIiOWCnb5WqxL3/BAPvIXKUjPSxyZsq8WhbaM2tszW
-# kPZPubdcMIIG7TCCBNWgAwIBAgIQCE/cM09+RU7bww+P+ZIYNTANBgkqhkiG9w0B
-# AQsFADBpMQswCQYDVQQGEwJVUzEXMBUGA1UEChMORGlnaUNlcnQsIEluYy4xQTA/
-# BgNVBAMTOERpZ2lDZXJ0IFRydXN0ZWQgRzQgVGltZVN0YW1waW5nIFJTQTQwOTYg
-# U0hBMjU2IDIwMjUgQ0ExMB4XDTI2MDgwNTAwMDAwMFoXDTM3MTEwNDIzNTk1OVow
-# YzELMAkGA1UEBhMCVVMxFzAVBgNVBAoTDkRpZ2lDZXJ0LCBJbmMuMTswOQYDVQQD
-# EzJEaWdpQ2VydCBTSEEyNTYgUlNBNDA5NiBUaW1lc3RhbXAgUmVzcG9uZGVyIDIw
-# MjYgMTCCAiIwDQYJKoZIhvcNAQEBBQADggIPADCCAgoCggIBALZ7pvLJ/s1K+NSb
-# TGWz/TjGMPh8CQ6RucZCLv5anHzWJjF/NWJrFIhy24fcpKXlgRiky4WAawDfU3YP
-# 0BMxt9l3Dm5oCG5Z69AqEN1kgHg2epx+l+lZBcmJCcN0ASURML5uFIS80sZsDwO3
-# BSkUxDjLJhBI+qiZP3aixAC/qEGLjsBNlLol9VZ7pfGEXiMlneJIC5/YKuizVzNF
-# KZZEeoy/0B8Zm+nzKBgSWG52lCO1w+nCg6XpCtklTJXeIg283hw7TmmsZXR+SMbj
-# brEOvZ3fP2VxIgeR28Y90ZStd3F9VuA5RVynb/whITPAo9b75Zr4Ta6Mj3URm26Q
-# ZYMn/FnbuTegcoRcFEZ9FOqM5T6MTdtr/n74lIT/ug0eeOzmZ6QTFg33otX+bFRs
-# IolvykE1jive4PuESaT8zzVeFWDAMDtozNgLctkGD1ZjkEyZtJrLl5ya0m5doH/S
-# cpaZCZVl6pNUOCybMc/kxC6EAmSJY24L0yYKD1Nkddsnb/ItVKi/2nXpQNMu1PT5
-# prW83vV8d67WowuUs0HdY4H8AMLGvdL/WHEj3ZnqMqAQQP9u3Ai9t+5eQ02GDwy0
-# ODjdzi0xlp70W+ow63/0++YDEX1M0iwgUHwbrJvfpklkZQvw3+kv3vUPItdwrocz
-# k9icflf55W1zOEKAcJVAIXpcMCU9AgMBAAGjggGVMIIBkTAMBgNVHRMBAf8EAjAA
-# MB0GA1UdDgQWBBQUyWOKMC7USvtulPPm40B+9ezN4jAfBgNVHSMEGDAWgBTvb1NK
-# 6eQGfHrK4pBW9i/USezLTjAOBgNVHQ8BAf8EBAMCB4AwFgYDVR0lAQH/BAwwCgYI
-# KwYBBQUHAwgwgZUGCCsGAQUFBwEBBIGIMIGFMCQGCCsGAQUFBzABhhhodHRwOi8v
-# b2NzcC5kaWdpY2VydC5jb20wXQYIKwYBBQUHMAKGUWh0dHA6Ly9jYWNlcnRzLmRp
-# Z2ljZXJ0LmNvbS9EaWdpQ2VydFRydXN0ZWRHNFRpbWVTdGFtcGluZ1JTQTQwOTZT
-# SEEyNTYyMDI1Q0ExLmNydDBfBgNVHR8EWDBWMFSgUqBQhk5odHRwOi8vY3JsMy5k
-# aWdpY2VydC5jb20vRGlnaUNlcnRUcnVzdGVkRzRUaW1lU3RhbXBpbmdSU0E0MDk2
-# U0hBMjU2MjAyNUNBMS5jcmwwIAYDVR0gBBkwFzAIBgZngQwBBAIwCwYJYIZIAYb9
-# bAcBMA0GCSqGSIb3DQEBCwUAA4ICAQCNxTphHp1SCt+ZrAmAfn0oQLFr0mLywSLa
-# DXQIENoyKqxrFbJblzCVP/pkXmwXOdrOpWygLzlT12os5ipDCy35RBCg2UMeApEt
-# rfGhz45F4Wt4WGdNdIbRWt3YTYJmpR+b7lr4d7Uwn+H600u4D7RnOGf8Wj4UNgAd
-# ZkfHhHv1mx9EVh71SJelcEN/oORSjXzdjfw1iZH9d8Nh/thn6hH23d+VsPAr6GAY
-# yzSA02nXD1nYLI7Ijmiv+xLCiYC41DSFYL3GhTiy0PxpawPtGRyaBVGzq+UiTfM8
-# pD7KVyF5aQyWP4KhVGUUTnmm/RlYJoW3TiXA/+t0YcT2oRVBm3JETjajHug2AL+v
-# 5jhtKVnd3D0rbHXEu27o+Q8p4sEWPMqKDB+qbceb6T/6WcwTwXmQ9lOCLLYcsQeS
-# WmvKqzpAec9etE14jOQAzLKWdE3w/TCaKtLRaRT7LCkRYVnhA2D73FLje1O5b3HR
-# 5eHs0NzU/+xX7NbEdcofy0W3Wdwd1XOqtlpg/JgwtKfZM5dqO94lbUveOiJBI+xZ
-# EbGRsMNbXmMREUTgu+Oca7Y73MPWcslIx2VhkSKSXjDbD6rgg39H5Mh7QfieAIjW
-# agkJNt68Yfim6cjEzVSiLSeZfdkr5dtFPTW6jATlWJdYeeDRGCyatf8R1hSjzSvd
-# N8yWQPT9gzGCBkQwggZAAgEBMGgwVDELMAkGA1UEBhMCR0IxGDAWBgNVBAoTD1Nl
-# Y3RpZ28gTGltaXRlZDErMCkGA1UEAxMiU2VjdGlnbyBQdWJsaWMgQ29kZSBTaWdu
-# aW5nIENBIFIzNgIQB5zg5NEUf4XNOXPPdi036zANBglghkgBZQMEAgEFAKCBhDAY
-# BgorBgEEAYI3AgEMMQowCKACgAChAoAAMBkGCSqGSIb3DQEJAzEMBgorBgEEAYI3
-# AgEEMBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEi
-# BCDOIg8dOhETAN+sZhoHMRHg85urOHVHDK6+VIDwbujBATANBgkqhkiG9w0BAQEF
-# AASCAgDxfMnMhu5SQ4GM5N51L/3iq4WSW+nOckFBNeSDkA9o8I1EwfzsjisugNAG
-# hzjxmMV2ks60GE9AavLW35VSV5wYst4/VGE+FTBHUmHPY1LQS7lM7IbVJPaXoRvn
-# 4M8DWoB+T0Lw86cC6wKAptTdVOz8NKwUTBMQ5EjgUUm/VpmieembfsfDjpaEPRTN
-# 72pdwUQ7ZeVRbnxYhTB/xnYgvbbIjHCazFRcR7zfc19lG7YNXmIV4lSc9sjOZBuH
-# 7IF8JRZmENjkuXgZy3llofZ52PtahbimgTqNfkeVAbb397INXIEkxkDtGycSAI47
-# Gynz78S3W35/VJiB4U2VQgkV0Aubh/vGmNFKc7Vu8kJaazt7N4Vq+/zAcnK++omu
-# sX8pRWF9T6usdnVrfgG3IMoZpL7Pp12bomC0huU7QZKDis63fZeA/0gTEBwqINyQ
-# cZDx8X+dF89oOi2XTKljLEVSKvtm5E2KWDALIQwXszh1y6Rylvy+DDWycD+h5BrC
-# JIRun85IEl4gMdLK9Bow6RkZQ/GiFeWpb1b7ciCOgjJV+E66vCc+uQzKxa7oUH7W
-# WRKJwmPIKI7H3jcmddCR5PEYbw4srLGc99hHG5ALjb6b1IG+105qZ1mtF8Jpwvul
-# H7tbMfW2SgioAaREHjhIhvlVo1byDgyL1GU3Iaveu5eYrsJwwqGCAyYwggMiBgkq
-# hkiG9w0BCQYxggMTMIIDDwIBATB9MGkxCzAJBgNVBAYTAlVTMRcwFQYDVQQKEw5E
-# aWdpQ2VydCwgSW5jLjFBMD8GA1UEAxM4RGlnaUNlcnQgVHJ1c3RlZCBHNCBUaW1l
-# U3RhbXBpbmcgUlNBNDA5NiBTSEEyNTYgMjAyNSBDQTECEAhP3DNPfkVO28MPj/mS
-# GDUwDQYJYIZIAWUDBAIBBQCgaTAYBgkqhkiG9w0BCQMxCwYJKoZIhvcNAQcBMBwG
-# CSqGSIb3DQEJBTEPFw0yNjA5MzAxNjE2NDNaMC8GCSqGSIb3DQEJBDEiBCCveMpO
-# 1I7e4bNl9+PPnWX38TwHSU4MjN90AbiGllILPzANBgkqhkiG9w0BAQEFAASCAgAE
-# NVVxZJaYsqTbfCi/8xCWCbwkKVAgja5mJDCW7lkQvceImkDVtsu0pnWsKGwSAS6R
-# KpND6BQZzZe0Yt85Gu3z6do9Qylu/bJ+A+/FmfndTYwtfxh/rzRKSN+CuHFz/xAd
-# H6NXgJg73UhykqAE4TVlxn113iP5O6nls8O9Kl2uFMZKE5MhAyhRkhpdMFGGLP8Z
-# NAd9u6mFtH3N9zAkZGzXiQ5iC6vqcZxmwvHd2P6zPXo66tWvBBLk/woTWMlFSQt5
-# nvGTO+K6cHoTf1tTUzAePKq3nxn7k5Wq2pkl31tmFv8jVvOBQbpkhWga+y5onimo
-# ipfoB0xAHIyqnamsis6GXieSCCymkoknU7weqjUEZNqVsqXYcBjjvD+X/aOXbSjX
-# y55bmvxTMEb4Y2d6Wdyfxh6XLHaTvKFinqgiECRq9DMlobMcsqaY/xefgLv+6amh
-# uQcVyHcroZ1JTvEYuKT7Na8JNsQCV6xNUBjKHATpU5pwXq0j7VmF2aWE1unHXREU
-# OZJHB3NDpidMI4yNEIQmCCC7xLvjzeWHFRfSlrWm/oHRda/iHF8qxx/Sw8CHB1by
-# vTc7a1mel4sjxLA/KWuN91h0eypnxoYpT+TiCjT85WhIJLqHEvA55YvPTqhxbzrH
-# MiKjXzdYdDxmk2AmvdNbccuK31VDRG+aoqjG4HQ2EA==
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCDpmx35Y/NSvNtt
+# e/DkvyQysmEK429etBmfoCRCPZw4yaCCH5owggWNMIIEdaADAgECAhAOmxiO+dAt
+# 5+/bUOIIQBhaMA0GCSqGSIb3DQEBDAUAMGUxCzAJBgNVBAYTAlVTMRUwEwYDVQQK
+# EwxEaWdpQ2VydCBJbmMxGTAXBgNVBAsTEHd3dy5kaWdpY2VydC5jb20xJDAiBgNV
+# BAMTG0RpZ2lDZXJ0IEFzc3VyZWQgSUQgUm9vdCBDQTAeFw0yMjA4MDEwMDAwMDBa
+# Fw0zMTExMDkyMzU5NTlaMGIxCzAJBgNVBAYTAlVTMRUwEwYDVQQKEwxEaWdpQ2Vy
+# dCBJbmMxGTAXBgNVBAsTEHd3dy5kaWdpY2VydC5jb20xITAfBgNVBAMTGERpZ2lD
+# ZXJ0IFRydXN0ZWQgUm9vdCBHNDCCAiIwDQYJKoZIhvcNAQEBBQADggIPADCCAgoC
+# ggIBAL/mkHNo3rvkXUo8MCIwaTPswqclLskhPfKK2FnC4SmnPVirdprNrnsbhA3E
+# MB/zG6Q4FutWxpdtHauyefLKEdLkX9YFPFIPUh/GnhWlfr6fqVcWWVVyr2iTcMKy
+# unWZanMylNEQRBAu34LzB4TmdDttceItDBvuINXJIB1jKS3O7F5OyJP4IWGbNOsF
+# xl7sWxq868nPzaw0QF+xembud8hIqGZXV59UWI4MK7dPpzDZVu7Ke13jrclPXuU1
+# 5zHL2pNe3I6PgNq2kZhAkHnDeMe2scS1ahg4AxCN2NQ3pC4FfYj1gj4QkXCrVYJB
+# MtfbBHMqbpEBfCFM1LyuGwN1XXhm2ToxRJozQL8I11pJpMLmqaBn3aQnvKFPObUR
+# WBf3JFxGj2T3wWmIdph2PVldQnaHiZdpekjw4KISG2aadMreSx7nDmOu5tTvkpI6
+# nj3cAORFJYm2mkQZK37AlLTSYW3rM9nF30sEAMx9HJXDj/chsrIRt7t/8tWMcCxB
+# YKqxYxhElRp2Yn72gLD76GSmM9GJB+G9t+ZDpBi4pncB4Q+UDCEdslQpJYls5Q5S
+# UUd0viastkF13nqsX40/ybzTQRESW+UQUOsxxcpyFiIJ33xMdT9j7CFfxCBRa2+x
+# q4aLT8LWRV+dIPyhHsXAj6KxfgommfXkaS+YHS312amyHeUbAgMBAAGjggE6MIIB
+# NjAPBgNVHRMBAf8EBTADAQH/MB0GA1UdDgQWBBTs1+OC0nFdZEzfLmc/57qYrhwP
+# TzAfBgNVHSMEGDAWgBRF66Kv9JLLgjEtUYunpyGd823IDzAOBgNVHQ8BAf8EBAMC
+# AYYweQYIKwYBBQUHAQEEbTBrMCQGCCsGAQUFBzABhhhodHRwOi8vb2NzcC5kaWdp
+# Y2VydC5jb20wQwYIKwYBBQUHMAKGN2h0dHA6Ly9jYWNlcnRzLmRpZ2ljZXJ0LmNv
+# bS9EaWdpQ2VydEFzc3VyZWRJRFJvb3RDQS5jcnQwRQYDVR0fBD4wPDA6oDigNoY0
+# aHR0cDovL2NybDMuZGlnaWNlcnQuY29tL0RpZ2lDZXJ0QXNzdXJlZElEUm9vdENB
+# LmNybDARBgNVHSAECjAIMAYGBFUdIAAwDQYJKoZIhvcNAQEMBQADggEBAHCgv0Nc
+# Vec4X6CjdBs9thbX979XB72arKGHLOyFXqkauyL4hxppVCLtpIh3bb0aFPQTSnov
+# Lbc47/T/gLn4offyct4kvFIDyE7QKt76LVbP+fT3rDB6mouyXtTP0UNEm0Mh65Zy
+# oUi0mcudT6cGAxN3J0TU53/oWajwvy8LpunyNDzs9wPHh6jSTEAZNUZqaVSwuKFW
+# juyk1T3osdz9HNj0d1pcVIxv76FQPfx2CWiEn2/K2yCNNWAcAgPLILCsWKAOQGPF
+# mCLBsln1VWvPJ6tsds5vIy30fnFqI2si/xK4VC0nftg62fC2h5b9W9FcrBjDTZ9z
+# twGpn1eqXijiuZQwggYaMIIEAqADAgECAhBiHW0MUgGeO5B5FSCJIRwKMA0GCSqG
+# SIb3DQEBDAUAMFYxCzAJBgNVBAYTAkdCMRgwFgYDVQQKEw9TZWN0aWdvIExpbWl0
+# ZWQxLTArBgNVBAMTJFNlY3RpZ28gUHVibGljIENvZGUgU2lnbmluZyBSb290IFI0
+# NjAeFw0yMTAzMjIwMDAwMDBaFw0zNjAzMjEyMzU5NTlaMFQxCzAJBgNVBAYTAkdC
+# MRgwFgYDVQQKEw9TZWN0aWdvIExpbWl0ZWQxKzApBgNVBAMTIlNlY3RpZ28gUHVi
+# bGljIENvZGUgU2lnbmluZyBDQSBSMzYwggGiMA0GCSqGSIb3DQEBAQUAA4IBjwAw
+# ggGKAoIBgQCbK51T+jU/jmAGQ2rAz/V/9shTUxjIztNsfvxYB5UXeWUzCxEeAEZG
+# bEN4QMgCsJLZUKhWThj/yPqy0iSZhXkZ6Pg2A2NVDgFigOMYzB2OKhdqfWGVoYW3
+# haT29PSTahYkwmMv0b/83nbeECbiMXhSOtbam+/36F09fy1tsB8je/RV0mIk8XL/
+# tfCK6cPuYHE215wzrK0h1SWHTxPbPuYkRdkP05ZwmRmTnAO5/arnY83jeNzhP06S
+# hdnRqtZlV59+8yv+KIhE5ILMqgOZYAENHNX9SJDm+qxp4VqpB3MV/h53yl41aHU5
+# pledi9lCBbH9JeIkNFICiVHNkRmq4TpxtwfvjsUedyz8rNyfQJy/aOs5b4s+ac7I
+# H60B+Ja7TVM+EKv1WuTGwcLmoU3FpOFMbmPj8pz44MPZ1f9+YEQIQty/NQd/2yGg
+# W+ufflcZ/ZE9o1M7a5Jnqf2i2/uMSWymR8r2oQBMdlyh2n5HirY4jKnFH/9gRvd+
+# QOfdRrJZb1sCAwEAAaOCAWQwggFgMB8GA1UdIwQYMBaAFDLrkpr/NZZILyhAQnAg
+# NpFcF4XmMB0GA1UdDgQWBBQPKssghyi47G9IritUpimqF6TNDDAOBgNVHQ8BAf8E
+# BAMCAYYwEgYDVR0TAQH/BAgwBgEB/wIBADATBgNVHSUEDDAKBggrBgEFBQcDAzAb
+# BgNVHSAEFDASMAYGBFUdIAAwCAYGZ4EMAQQBMEsGA1UdHwREMEIwQKA+oDyGOmh0
+# dHA6Ly9jcmwuc2VjdGlnby5jb20vU2VjdGlnb1B1YmxpY0NvZGVTaWduaW5nUm9v
+# dFI0Ni5jcmwwewYIKwYBBQUHAQEEbzBtMEYGCCsGAQUFBzAChjpodHRwOi8vY3J0
+# LnNlY3RpZ28uY29tL1NlY3RpZ29QdWJsaWNDb2RlU2lnbmluZ1Jvb3RSNDYucDdj
+# MCMGCCsGAQUFBzABhhdodHRwOi8vb2NzcC5zZWN0aWdvLmNvbTANBgkqhkiG9w0B
+# AQwFAAOCAgEABv+C4XdjNm57oRUgmxP/BP6YdURhw1aVcdGRP4Wh60BAscjW4HL9
+# hcpkOTz5jUug2oeunbYAowbFC2AKK+cMcXIBD0ZdOaWTsyNyBBsMLHqafvIhrCym
+# laS98+QpoBCyKppP0OcxYEdU0hpsaqBBIZOtBajjcw5+w/KeFvPYfLF/ldYpmlG+
+# vd0xqlqd099iChnyIMvY5HexjO2AmtsbpVn0OhNcWbWDRF/3sBp6fWXhz7DcML4i
+# TAWS+MVXeNLj1lJziVKEoroGs9Mlizg0bUMbOalOhOfCipnx8CaLZeVme5yELg09
+# Jlo8BMe80jO37PU8ejfkP9/uPak7VLwELKxAMcJszkyeiaerlphwoKx1uHRzNyE6
+# bxuSKcutisqmKL5OTunAvtONEoteSiabkPVSZ2z76mKnzAfZxCl/3dq3dUNw4rg3
+# sTCggkHSRqTqlLMS7gjrhTqBmzu1L90Y1KWN/Y5JKdGvspbOrTfOXyXvmPL6E52z
+# 1NZJ6ctuMFBQZH3pwWvqURR8AgQdULUvrxjUYbHHj95Ejza63zdrEcxWLDX6xWls
+# /GDnVNueKjWUH3fTv1Y8Wdho698YADR7TNx8X8z2Bev6SivBBOHY+uqiirZtg0y9
+# ShQoPzmCcn63Syatatvx157YK9hlcPmVoa1oDE5/L9Uo2bC5a4CH2RwwggY+MIIE
+# pqADAgECAhAHnODk0RR/hc05c892LTfrMA0GCSqGSIb3DQEBDAUAMFQxCzAJBgNV
+# BAYTAkdCMRgwFgYDVQQKEw9TZWN0aWdvIExpbWl0ZWQxKzApBgNVBAMTIlNlY3Rp
+# Z28gUHVibGljIENvZGUgU2lnbmluZyBDQSBSMzYwHhcNMjYwMjA5MDAwMDAwWhcN
+# MjkwNDIxMjM1OTU5WjBVMQswCQYDVQQGEwJVUzEUMBIGA1UECAwLQ29ubmVjdGlj
+# dXQxFzAVBgNVBAoMDkphc29uIEFsYmVyaW5vMRcwFQYDVQQDDA5KYXNvbiBBbGJl
+# cmlubzCCAiIwDQYJKoZIhvcNAQEBBQADggIPADCCAgoCggIBAPN6aN4B1yYWkI5b
+# 5TBj3I0VV/peETrHb6EY4BHGxt8Ap+eT+WpEpJyEtRYPxEmNJL3A38Bkg7mwzPE3
+# /1NK570ZBCuBjSAn4mSDIgIuXZnvyBO9W1OQs5d67MlJLUAEufl18tOr3ST1DeO9
+# gSjQSAE5Nql0QDxPnm93OZBon+Fz3CmE+z3MwAe2h4KdtRAnCqwM+/V7iBdbw+JO
+# xolpx+7RVjGyProTENIG3pe/hKvPb501lf8uBAADLdjZr5ip8vIWbf857Yw1Bu10
+# nVI7HW3eE8Cl5//d1ribHlzTzQLfttW+k+DaFsKZBBL56l4YAlIVRsrOiE1kdHYY
+# x6IGrEA809R7+TZA9DzGqyFiv9qmJAbL4fDwetDeyIq+Oztz1LvEdy8Rcd0JBY+J
+# 4S0eDEFIA3X0N8VcLeAwabKb9AjulKXwUeqCJLvN79CJ90UTZb2+I+tamj0dn+IK
+# MEsJ4v4Ggx72sxFr9+6XziodtTg5Luf2xd6+PhhamOxF2px9LObhBLLEMyRsCHZI
+# zVZOFKu9BpHQH7ufGB+Sa80Tli0/6LEyn9+bMYWi2ttn6lLOPThXMiQaooRUq6q2
+# u3+F4SaPlxVFLI7OJVMhar6nW6joBvELTJPmANSMjDSRFDfHRCdGbZsL/keELJNy
+# +jZctF6VvxQEjFM8/bazu6qYhrA7AgMBAAGjggGJMIIBhTAfBgNVHSMEGDAWgBQP
+# Kssghyi47G9IritUpimqF6TNDDAdBgNVHQ4EFgQU6YF0o0D5AVhKHbVocr8GaSIB
+# ibAwDgYDVR0PAQH/BAQDAgeAMAwGA1UdEwEB/wQCMAAwEwYDVR0lBAwwCgYIKwYB
+# BQUHAwMwSgYDVR0gBEMwQTA1BgwrBgEEAbIxAQIBAwIwJTAjBggrBgEFBQcCARYX
+# aHR0cHM6Ly9zZWN0aWdvLmNvbS9DUFMwCAYGZ4EMAQQBMEkGA1UdHwRCMEAwPqA8
+# oDqGOGh0dHA6Ly9jcmwuc2VjdGlnby5jb20vU2VjdGlnb1B1YmxpY0NvZGVTaWdu
+# aW5nQ0FSMzYuY3JsMHkGCCsGAQUFBwEBBG0wazBEBggrBgEFBQcwAoY4aHR0cDov
+# L2NydC5zZWN0aWdvLmNvbS9TZWN0aWdvUHVibGljQ29kZVNpZ25pbmdDQVIzNi5j
+# cnQwIwYIKwYBBQUHMAGGF2h0dHA6Ly9vY3NwLnNlY3RpZ28uY29tMA0GCSqGSIb3
+# DQEBDAUAA4IBgQAEIsm4xnOd/tZMVrKwi3doAXvCwOA/RYQnFJD7R/bSQRu3wXEK
+# 4o9SIefye18B/q4fhBkhNAJuEvTQAGfqbbpxow03J5PrDTp1WPCWbXKX8Oz9vGWJ
+# FyJxRGftkdzZ57JE00synEMS8XCwLO9P32MyR9Z9URrpiLPJ9rQjfHMb1BUdvaNa
+# yomm7aWLAnD+X7jm6o8sNT5An1cwEAob7obWDM6sX93wphwJNBJAstH9Ozs6LwIS
+# OX6sKS7CKm9N3Kp8hOUue0ZHAtZdFl6o5u12wy+zzieGEI50fKnN77FfNKFOWKlS
+# 6OJwlArcbFegB5K89LcE5iNSmaM3VMB2ADV1FEcjGSHw4lTg1Wx+WMAMdl/7nbvf
+# FxJ9uu5tNiT54B0s+lZO/HztwXYQUczdsFon3pjsNrsk9ZlalBi5SHkIu+F6g7tW
+# iEv3rtVApmJRnLkUr2Xq2a4nbslUCt4jKs5UX4V1nSX8OM++AXoyVGO+iTj7z+pl
+# 6XE9Gw/Td6WKKKswgga0MIIEnKADAgECAhANx6xXBf8hmS5AQyIMOkmGMA0GCSqG
+# SIb3DQEBCwUAMGIxCzAJBgNVBAYTAlVTMRUwEwYDVQQKEwxEaWdpQ2VydCBJbmMx
+# GTAXBgNVBAsTEHd3dy5kaWdpY2VydC5jb20xITAfBgNVBAMTGERpZ2lDZXJ0IFRy
+# dXN0ZWQgUm9vdCBHNDAeFw0yNTA1MDcwMDAwMDBaFw0zODAxMTQyMzU5NTlaMGkx
+# CzAJBgNVBAYTAlVTMRcwFQYDVQQKEw5EaWdpQ2VydCwgSW5jLjFBMD8GA1UEAxM4
+# RGlnaUNlcnQgVHJ1c3RlZCBHNCBUaW1lU3RhbXBpbmcgUlNBNDA5NiBTSEEyNTYg
+# MjAyNSBDQTEwggIiMA0GCSqGSIb3DQEBAQUAA4ICDwAwggIKAoICAQC0eDHTCphB
+# cr48RsAcrHXbo0ZodLRRF51NrY0NlLWZloMsVO1DahGPNRcybEKq+RuwOnPhof6p
+# vF4uGjwjqNjfEvUi6wuim5bap+0lgloM2zX4kftn5B1IpYzTqpyFQ/4Bt0mAxAHe
+# HYNnQxqXmRinvuNgxVBdJkf77S2uPoCj7GH8BLuxBG5AvftBdsOECS1UkxBvMgEd
+# gkFiDNYiOTx4OtiFcMSkqTtF2hfQz3zQSku2Ws3IfDReb6e3mmdglTcaarps0wjU
+# jsZvkgFkriK9tUKJm/s80FiocSk1VYLZlDwFt+cVFBURJg6zMUjZa/zbCclF83bR
+# VFLeGkuAhHiGPMvSGmhgaTzVyhYn4p0+8y9oHRaQT/aofEnS5xLrfxnGpTXiUOeS
+# LsJygoLPp66bkDX1ZlAeSpQl92QOMeRxykvq6gbylsXQskBBBnGy3tW/AMOMCZIV
+# NSaz7BX8VtYGqLt9MmeOreGPRdtBx3yGOP+rx3rKWDEJlIqLXvJWnY0v5ydPpOjL
+# 6s36czwzsucuoKs7Yk/ehb//Wx+5kMqIMRvUBDx6z1ev+7psNOdgJMoiwOrUG2Zd
+# SoQbU2rMkpLiQ6bGRinZbI4OLu9BMIFm1UUl9VnePs6BaaeEWvjJSjNm2qA+sdFU
+# eEY0qVjPKOWug/G6X5uAiynM7Bu2ayBjUwIDAQABo4IBXTCCAVkwEgYDVR0TAQH/
+# BAgwBgEB/wIBADAdBgNVHQ4EFgQU729TSunkBnx6yuKQVvYv1Ensy04wHwYDVR0j
+# BBgwFoAU7NfjgtJxXWRM3y5nP+e6mK4cD08wDgYDVR0PAQH/BAQDAgGGMBMGA1Ud
+# JQQMMAoGCCsGAQUFBwMIMHcGCCsGAQUFBwEBBGswaTAkBggrBgEFBQcwAYYYaHR0
+# cDovL29jc3AuZGlnaWNlcnQuY29tMEEGCCsGAQUFBzAChjVodHRwOi8vY2FjZXJ0
+# cy5kaWdpY2VydC5jb20vRGlnaUNlcnRUcnVzdGVkUm9vdEc0LmNydDBDBgNVHR8E
+# PDA6MDigNqA0hjJodHRwOi8vY3JsMy5kaWdpY2VydC5jb20vRGlnaUNlcnRUcnVz
+# dGVkUm9vdEc0LmNybDAgBgNVHSAEGTAXMAgGBmeBDAEEAjALBglghkgBhv1sBwEw
+# DQYJKoZIhvcNAQELBQADggIBABfO+xaAHP4HPRF2cTC9vgvItTSmf83Qh8WIGjB/
+# T8ObXAZz8OjuhUxjaaFdleMM0lBryPTQM2qEJPe36zwbSI/mS83afsl3YTj+IQhQ
+# E7jU/kXjjytJgnn0hvrV6hqWGd3rLAUt6vJy9lMDPjTLxLgXf9r5nWMQwr8Myb9r
+# EVKChHyfpzee5kH0F8HABBgr0UdqirZ7bowe9Vj2AIMD8liyrukZ2iA/wdG2th9y
+# 1IsA0QF8dTXqvcnTmpfeQh35k5zOCPmSNq1UH410ANVko43+Cdmu4y81hjajV/gx
+# dEkMx1NKU4uHQcKfZxAvBAKqMVuqte69M9J6A47OvgRaPs+2ykgcGV00TYr2Lr3t
+# y9qIijanrUR3anzEwlvzZiiyfTPjLbnFRsjsYg39OlV8cipDoq7+qNNjqFzeGxcy
+# tL5TTLL4ZaoBdqbhOhZ3ZRDUphPvSRmMThi0vw9vODRzW6AxnJll38F0cuJG7uEB
+# YTptMSbhdhGQDpOXgpIUsWTjd6xpR6oaQf/DJbg3s6KCLPAlZ66RzIg9sC+NJpud
+# /v4+7RWsWCiKi9EOLLHfMR2ZyJ/+xhCx9yHbxtl5TPau1j/1MIDpMPx0LckTetiS
+# uEtQvLsNz3Qbp7wGWqbIiOWCnb5WqxL3/BAPvIXKUjPSxyZsq8WhbaM2tszWkPZP
+# ubdcMIIG7TCCBNWgAwIBAgIQCE/cM09+RU7bww+P+ZIYNTANBgkqhkiG9w0BAQsF
+# ADBpMQswCQYDVQQGEwJVUzEXMBUGA1UEChMORGlnaUNlcnQsIEluYy4xQTA/BgNV
+# BAMTOERpZ2lDZXJ0IFRydXN0ZWQgRzQgVGltZVN0YW1waW5nIFJTQTQwOTYgU0hB
+# MjU2IDIwMjUgQ0ExMB4XDTI2MDgwNTAwMDAwMFoXDTM3MTEwNDIzNTk1OVowYzEL
+# MAkGA1UEBhMCVVMxFzAVBgNVBAoTDkRpZ2lDZXJ0LCBJbmMuMTswOQYDVQQDEzJE
+# aWdpQ2VydCBTSEEyNTYgUlNBNDA5NiBUaW1lc3RhbXAgUmVzcG9uZGVyIDIwMjYg
+# MTCCAiIwDQYJKoZIhvcNAQEBBQADggIPADCCAgoCggIBALZ7pvLJ/s1K+NSbTGWz
+# /TjGMPh8CQ6RucZCLv5anHzWJjF/NWJrFIhy24fcpKXlgRiky4WAawDfU3YP0BMx
+# t9l3Dm5oCG5Z69AqEN1kgHg2epx+l+lZBcmJCcN0ASURML5uFIS80sZsDwO3BSkU
+# xDjLJhBI+qiZP3aixAC/qEGLjsBNlLol9VZ7pfGEXiMlneJIC5/YKuizVzNFKZZE
+# eoy/0B8Zm+nzKBgSWG52lCO1w+nCg6XpCtklTJXeIg283hw7TmmsZXR+SMbjbrEO
+# vZ3fP2VxIgeR28Y90ZStd3F9VuA5RVynb/whITPAo9b75Zr4Ta6Mj3URm26QZYMn
+# /FnbuTegcoRcFEZ9FOqM5T6MTdtr/n74lIT/ug0eeOzmZ6QTFg33otX+bFRsIolv
+# ykE1jive4PuESaT8zzVeFWDAMDtozNgLctkGD1ZjkEyZtJrLl5ya0m5doH/ScpaZ
+# CZVl6pNUOCybMc/kxC6EAmSJY24L0yYKD1Nkddsnb/ItVKi/2nXpQNMu1PT5prW8
+# 3vV8d67WowuUs0HdY4H8AMLGvdL/WHEj3ZnqMqAQQP9u3Ai9t+5eQ02GDwy0ODjd
+# zi0xlp70W+ow63/0++YDEX1M0iwgUHwbrJvfpklkZQvw3+kv3vUPItdwroczk9ic
+# flf55W1zOEKAcJVAIXpcMCU9AgMBAAGjggGVMIIBkTAMBgNVHRMBAf8EAjAAMB0G
+# A1UdDgQWBBQUyWOKMC7USvtulPPm40B+9ezN4jAfBgNVHSMEGDAWgBTvb1NK6eQG
+# fHrK4pBW9i/USezLTjAOBgNVHQ8BAf8EBAMCB4AwFgYDVR0lAQH/BAwwCgYIKwYB
+# BQUHAwgwgZUGCCsGAQUFBwEBBIGIMIGFMCQGCCsGAQUFBzABhhhodHRwOi8vb2Nz
+# cC5kaWdpY2VydC5jb20wXQYIKwYBBQUHMAKGUWh0dHA6Ly9jYWNlcnRzLmRpZ2lj
+# ZXJ0LmNvbS9EaWdpQ2VydFRydXN0ZWRHNFRpbWVTdGFtcGluZ1JTQTQwOTZTSEEy
+# NTYyMDI1Q0ExLmNydDBfBgNVHR8EWDBWMFSgUqBQhk5odHRwOi8vY3JsMy5kaWdp
+# Y2VydC5jb20vRGlnaUNlcnRUcnVzdGVkRzRUaW1lU3RhbXBpbmdSU0E0MDk2U0hB
+# MjU2MjAyNUNBMS5jcmwwIAYDVR0gBBkwFzAIBgZngQwBBAIwCwYJYIZIAYb9bAcB
+# MA0GCSqGSIb3DQEBCwUAA4ICAQCNxTphHp1SCt+ZrAmAfn0oQLFr0mLywSLaDXQI
+# ENoyKqxrFbJblzCVP/pkXmwXOdrOpWygLzlT12os5ipDCy35RBCg2UMeApEtrfGh
+# z45F4Wt4WGdNdIbRWt3YTYJmpR+b7lr4d7Uwn+H600u4D7RnOGf8Wj4UNgAdZkfH
+# hHv1mx9EVh71SJelcEN/oORSjXzdjfw1iZH9d8Nh/thn6hH23d+VsPAr6GAYyzSA
+# 02nXD1nYLI7Ijmiv+xLCiYC41DSFYL3GhTiy0PxpawPtGRyaBVGzq+UiTfM8pD7K
+# VyF5aQyWP4KhVGUUTnmm/RlYJoW3TiXA/+t0YcT2oRVBm3JETjajHug2AL+v5jht
+# KVnd3D0rbHXEu27o+Q8p4sEWPMqKDB+qbceb6T/6WcwTwXmQ9lOCLLYcsQeSWmvK
+# qzpAec9etE14jOQAzLKWdE3w/TCaKtLRaRT7LCkRYVnhA2D73FLje1O5b3HR5eHs
+# 0NzU/+xX7NbEdcofy0W3Wdwd1XOqtlpg/JgwtKfZM5dqO94lbUveOiJBI+xZEbGR
+# sMNbXmMREUTgu+Oca7Y73MPWcslIx2VhkSKSXjDbD6rgg39H5Mh7QfieAIjWagkJ
+# Nt68Yfim6cjEzVSiLSeZfdkr5dtFPTW6jATlWJdYeeDRGCyatf8R1hSjzSvdN8yW
+# QPT9gzGCBkQwggZAAgEBMGgwVDELMAkGA1UEBhMCR0IxGDAWBgNVBAoTD1NlY3Rp
+# Z28gTGltaXRlZDErMCkGA1UEAxMiU2VjdGlnbyBQdWJsaWMgQ29kZSBTaWduaW5n
+# IENBIFIzNgIQB5zg5NEUf4XNOXPPdi036zANBglghkgBZQMEAgEFAKCBhDAYBgor
+# BgEEAYI3AgEMMQowCKACgAChAoAAMBkGCSqGSIb3DQEJAzEMBgorBgEEAYI3AgEE
+# MBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCBh
+# +uAq6Fpwku+gjEeOKrEej3aPCGEx4I8URJyreR2K2DANBgkqhkiG9w0BAQEFAASC
+# AgCWpCTQBcWo9YHpA2bBKfIBATg5D5Gud8Nfj85YRXrZmoUchLcYdIqWgSsYgY/S
+# 1wSbjPAvfHxS5ofWQPkhjZLibhYbdB6MvX/EiZCPew1GzIewVVijKpgxKbbEevdW
+# bYYEzjm1L1wtiLGW2eAXnAlQ19SdRaP7/DzaGmPPJUzGwaiZmhxFWF8KL0ChA05L
+# jVAb0/bbg/oqcwxR+5V1mgWkHAzAubuydlnpNJ8I1bQ4pvzyN0ym3KUBOhUJMwun
+# pPIQj2Vp+H4j8H9Fi3/f5nmZNUo6kTQ9y3oT5oUBXnknkuhyucGBjlNMGf7c26P9
+# iAN3jDdXeb1CIClp556lWINXIk3arjQjHm4Y8OcHlKlSNAw3qCxU7yjpi0AJoYnH
+# g2P4NPSk1rypxe+KcJncsIKvuQPD/YelNmzLnZ0GNBWVgKBkry+8ly1J7zUJFIog
+# Avs7mNKcknHd+FjOf0nE5kMYsQq+B4i4vxw+7D1JZWjuh7Hhzdx++WDpbWK0ndmd
+# CLEPtkpkZol0NAf5C0Wzc9Q5Bql/WHyuFapCPJKgyYAZZPPpCFaTU2gC0arV1fQb
+# 1PDOQcHmY9TbIEpKsZ37naTgywKjzrt/kDeW4uiXB24+vWILoNFtuu8+/WMbQ2UM
+# yOPYJSf+Ie5+23PcPRqXabLFcfxtqZsKrVjhrUh9GhdJUqGCAyYwggMiBgkqhkiG
+# 9w0BCQYxggMTMIIDDwIBATB9MGkxCzAJBgNVBAYTAlVTMRcwFQYDVQQKEw5EaWdp
+# Q2VydCwgSW5jLjFBMD8GA1UEAxM4RGlnaUNlcnQgVHJ1c3RlZCBHNCBUaW1lU3Rh
+# bXBpbmcgUlNBNDA5NiBTSEEyNTYgMjAyNSBDQTECEAhP3DNPfkVO28MPj/mSGDUw
+# DQYJYIZIAWUDBAIBBQCgaTAYBgkqhkiG9w0BCQMxCwYJKoZIhvcNAQcBMBwGCSqG
+# SIb3DQEJBTEPFw0yNjEyMDEwMDQwMTlaMC8GCSqGSIb3DQEJBDEiBCCrmFeM0aj6
+# zIV44VzBSGnMKxLcnruRQ9NCc6RqL1LUkzANBgkqhkiG9w0BAQEFAASCAgCRDZnx
+# z3EhEs+bgYPdvTvWZ6cJrpXWB86uj8gvrZsRd1pfmFqus5QZ4CqfOroigetmErqW
+# 8BrvBIkPWSb9QQuhECZOqO25EG9m42xaVmoGfNm5xbFNYr76TaGdmS2VXNEGN3Jl
+# TUF56wmDaDKP9LuTYTGFv87C0vIwygypVelS7SoyHZKVeyn1yEvfrunGNCXVhNsy
+# GkFFor/FjJG9tFTzUWjIdJfsRrQQMr7SowyOsP8OZnQRlbaxqTHYFrPKB9Sm9nR7
+# eZoqSd1DHO7ZLr+69B0bwTvR7qmd9TThQz7UQaKThqnUe5UqEaj73nGWlrejNqKw
+# 0Bb7fcDlJJNa34Kvu51W0fb89uG50+h/YF6JdSbu52f7DpgBTbJWqhUoxRX/s5k/
+# Ucfv0EYNC3yx7hOBc4kvYBH4P4tu6CqNNEB1CGo6sLUl9g59KsdmsIlU2ZvwztRm
+# ytsdEE6Rd9k720NuBulpys+e6CRNhqQS/rScfedb2fX4oaMpjYx5xngWHq960VlA
+# k76kekfehgCRTQC+SUfvllVUi+wjpVuHNJk5c47b75paHd1EkY/x3wLx1urnCj+F
+# aImn6lJt0Y8vfqqON6h9KNtG6QmilvoAX1J2fOQBawCyp2ybU2cGeOju08j2hI5+
+# ZCRH4rmVHs5V41/mDkawIyxt/PC3U7uc1Si3eg==
 # SIG # End signature block

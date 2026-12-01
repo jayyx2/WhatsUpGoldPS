@@ -729,6 +729,77 @@ Invoke-Test -Name 'Vault directory ACLs are restricted' -Group 'ACL' -Test {
 # endregion
 
 # ============================================================================
+# region  Bigleaf discovery regression tests (mock API)
+# ============================================================================
+Write-Host ''
+Write-Host '--- Bigleaf discovery regression tests ---' -ForegroundColor Cyan
+
+. (Join-Path $discoveryDir 'DiscoveryProvider-Bigleaf.ps1')
+$savedBigleafRest = Get-Item Function:\Invoke-RestMethod -ErrorAction SilentlyContinue
+$savedBigleafSleep = Get-Item Function:\Start-Sleep -ErrorAction SilentlyContinue
+$bigleafFixture = @{ Case = 'normal'; Pages = [Collections.Generic.List[string]]::new() }
+function Invoke-RestMethod {
+    [CmdletBinding()]
+    param([string]$Uri, $Headers, [string]$Method)
+    if ($Uri -match '^https://api\.bigleaf\.net/v2/sites\?page=(\d+)&count=100$') {
+        $bigleafFixture.Pages.Add($Matches[1])
+        $sites = @(if ($bigleafFixture.Case -in @('pagination', 'exact-page') -and $Matches[1] -eq '1') {
+            @(1..100 | ForEach-Object { [pscustomobject]@{ site_id = $_; site_name = "Site $_"; cpe = @() } })
+        } elseif ($bigleafFixture.Case -eq 'pagination' -and $Matches[1] -eq '2') {
+            @([pscustomobject]@{ site_id = 101; site_name = 'Site 101'; cpe = @() })
+        } elseif ($bigleafFixture.Case -eq 'exact-page' -and $Matches[1] -eq '2') {
+            @()
+        } else {
+            @([pscustomobject]@{ site_id = 1; site_name = 'Site A'; cpe = @([pscustomobject]@{ config_ip = '192.0.2.42' }) })
+        })
+        Write-Output -NoEnumerate $sites
+        return
+    }
+    if ($Uri -match '^https://api\.bigleaf\.net/v2/status\?site_id=(\d+)$') {
+        $id = [int]$Matches[1]
+        if ($bigleafFixture.Case -eq 'failure') { throw 'Fixture status failure' }
+        if ($bigleafFixture.Case -eq 'wrong-id') { $id++ }
+        Write-Output -NoEnumerate @([pscustomobject]@{ site_id = $id; site_status = 'circuit-issues'; circuits = @([pscustomobject]@{ circuit_id = 2; status = 'down' }); devices = @() })
+        return
+    }
+    throw "Unexpected Bigleaf request: $Uri"
+}
+function Start-Sleep { param($Milliseconds, $Seconds) }
+try {
+    Invoke-Test -Name 'Bigleaf uses documented site identity and health status' -Group 'Bigleaf' -Test {
+        $bigleafPlan = @(Invoke-Discovery -ProviderName Bigleaf -Target 'bigleaf' -Credential @{ Username = 'fixture'; Password = 'fixture' })
+        Assert-Equal 1 $bigleafPlan.Count
+        Assert-Equal '192.0.2.42' $bigleafPlan[0].Attributes['Bigleaf.SiteIP']
+        Assert-Equal 'circuit-issues' $bigleafPlan[0].Attributes['Bigleaf.Status']
+        Assert-Equal 1 $bigleafPlan[0].Attributes['Bigleaf.CircuitCount']
+        Assert-Equal 'https://api.bigleaf.net/v2/status?site_id=1' $bigleafPlan[0].MonitorParams.RestApiUrl
+        Assert-True ($bigleafPlan[0].MonitorParams.RestApiComparisonList.Contains("[0]['site_status']")) 'Site monitor must inspect the site status field.'
+    }
+    Invoke-Test -Name 'Bigleaf reads all site pages' -Group 'Bigleaf' -Test {
+        foreach ($case in @('pagination', 'exact-page')) {
+            $bigleafFixture.Case = $case; $bigleafFixture.Pages.Clear()
+            $bigleafPlan = @(Invoke-Discovery -ProviderName Bigleaf -Target 'bigleaf' -Credential @{ Username = 'fixture'; Password = 'fixture' })
+            Assert-Equal $(if ($case -eq 'pagination') { 101 } else { 100 }) $bigleafPlan.Count
+            Assert-Equal '1,2' ($bigleafFixture.Pages -join ',')
+        }
+    }
+    Invoke-Test -Name 'Bigleaf rejects failed or mismatched status' -Group 'Bigleaf' -Test {
+        foreach ($case in @('failure', 'wrong-id')) {
+            $bigleafFixture.Case = $case
+            Assert-Equal 0 @(Invoke-Discovery -ProviderName Bigleaf -Target 'bigleaf' -Credential @{ Username = 'fixture'; Password = 'fixture' }).Count
+        }
+    }
+}
+finally {
+    if ($savedBigleafRest) { Set-Item Function:\Invoke-RestMethod -Value $savedBigleafRest.ScriptBlock }
+    else { Remove-Item Function:\Invoke-RestMethod }
+    if ($savedBigleafSleep) { Set-Item Function:\Start-Sleep -Value $savedBigleafSleep.ScriptBlock }
+    else { Remove-Item Function:\Start-Sleep }
+}
+
+# endregion
+
+# ============================================================================
 # region  Docker discovery regression tests (mock API)
 # ============================================================================
 Write-Host ''
@@ -736,19 +807,30 @@ Write-Host '--- Docker discovery regression tests ---' -ForegroundColor Cyan
 
 . (Join-Path $discoveryDir 'DiscoveryProvider-Docker.ps1')
 $savedDockerRestFunction = Get-Item Function:\Invoke-RestMethod -ErrorAction SilentlyContinue
-$dockerFixtureState = @{ Containers = @() }
+$dockerFixtureState = @{ Containers = @(); Failure = ''; Networks = [pscustomobject]@{
+    enp0s3 = [pscustomobject]@{ rx_bytes = 12; tx_bytes = 34 }
+    'veth.1' = [pscustomobject]@{ rx_bytes = 56; tx_bytes = 78 }
+} }
 function Invoke-RestMethod {
     [CmdletBinding()]
     param([string]$Uri, [string]$Method)
-    if ($Uri -eq 'http://192.0.2.10:2375/info') {
+    if ($Uri -match '^http://192\.0\.2\.(10|11):2375/info$') {
         return [PSCustomObject]@{
             Name = 'docker-fixture'; ServerVersion = '26.1.5'
             ContainersRunning = $dockerFixtureState.Containers.Count; ContainersStopped = 0
         }
     }
-    if ($Uri -eq 'http://192.0.2.10:2375/containers/json?all=false') {
+    if ($Uri -match '^http://192\.0\.2\.(10|11):2375/containers/json\?all=false$') {
+        if ($dockerFixtureState.Failure -eq 'inventory') { throw 'Fixture inventory failure' }
         Write-Output -NoEnumerate $dockerFixtureState.Containers
         return
+    }
+    if ($Uri -match '^http://192\.0\.2\.(10|11):2375/containers/[0-9a-f]{64}/stats\?stream=false$') {
+        if ($dockerFixtureState.Failure -eq 'stats') { throw 'Fixture stats failure' }
+        return [pscustomobject]@{
+            memory_stats = [pscustomobject]@{ usage = if ($dockerFixtureState.Failure -eq 'invalid-memory') { 'NaN' } else { 2048 } }
+            networks = $dockerFixtureState.Networks
+        }
     }
     throw "Unexpected Docker test request: $Method $Uri"
 }
@@ -775,14 +857,44 @@ try {
     })
     Invoke-Test -Name 'Docker container metrics carry host address and truthful memory labeling' -Group 'Docker' -Test {
         $dockerPlan = @(Invoke-Discovery -ProviderName Docker -Target '192.0.2.10' -Credential @{ Anonymous = $true })
-        Assert-Equal 5 $dockerPlan.Count
+        Assert-Equal 7 $dockerPlan.Count
         foreach ($item in $dockerPlan) {
             Assert-Equal '192.0.2.10' $item.Attributes['Docker.HostIP']
         }
         $memory = @($dockerPlan | Where-Object { $_.MonitorParams['_MetricName'] -eq 'memory_usage' })
         Assert-Equal 1 $memory.Count
-        Assert-Equal 'Memory Usage - fixture-container (docker-fixture)' $memory[0].Name
+        Assert-True ($memory[0].Name.Contains('Memory Usage - fixture-container [192.0.2.10/')) 'memory monitor must include target and full container ID'
         Assert-Equal '$.memory_stats.usage' $memory[0].MonitorParams['RestApiJsonPath']
+        $network = @($dockerPlan | Where-Object { $_.MonitorParams['_MetricName'] -eq 'network_rx_bytes' })
+        Assert-Equal 2 $network.Count
+        Assert-True (@($network | Where-Object { $_.MonitorParams.RestApiJsonPath -eq "`$['networks']['veth.1']['rx_bytes']" }).Count -eq 1) 'network monitor must use the discovered interface name'
+    }
+
+    Invoke-Test -Name 'Docker target and container IDs prevent monitor collisions' -Group 'Docker' -Test {
+        $dockerPlan = @(Invoke-Discovery -ProviderName Docker -Target @('192.0.2.10', '192.0.2.11') -Credential @{ Anonymous = $true })
+        Assert-Equal 14 $dockerPlan.Count
+        $names = @($dockerPlan | ForEach-Object { $_.Name } | Select-Object -Unique)
+        Assert-Equal 14 $names.Count
+    }
+    Invoke-Test -Name 'Docker permits a container with no network interfaces' -Group 'Docker' -Test {
+        $networks = $dockerFixtureState.Networks
+        $dockerFixtureState.Networks = $null
+        try {
+            $dockerPlan = @(Invoke-Discovery -ProviderName Docker -Target '192.0.2.10' -Credential @{ Anonymous = $true })
+            Assert-Equal 3 $dockerPlan.Count
+        }
+        finally { $dockerFixtureState.Networks = $networks }
+    }
+    Invoke-Test -Name 'Docker rejects failed or invalid inventory and statistics' -Group 'Docker' -Test {
+        foreach ($failure in @('inventory', 'stats', 'invalid-memory')) {
+            $dockerFixtureState.Failure = $failure
+            Assert-Equal 0 @(Invoke-Discovery -ProviderName Docker -Target '192.0.2.10' -Credential @{ Anonymous = $true }).Count
+        }
+        $dockerFixtureState.Failure = ''
+        $networks = $dockerFixtureState.Networks
+        $dockerFixtureState.Networks = [pscustomobject]@{ eth0 = [pscustomobject]@{ rx_bytes = 12 } }
+        try { Assert-Equal 0 @(Invoke-Discovery -ProviderName Docker -Target '192.0.2.10' -Credential @{ Anonymous = $true }).Count }
+        finally { $dockerFixtureState.Networks = $networks }
     }
 }
 finally {
@@ -792,6 +904,118 @@ finally {
         Remove-Item Function:\Invoke-RestMethod
     }
     Remove-Variable dockerFixtureState
+}
+
+# endregion
+
+# ============================================================================
+# region  UniFi Protect discovery regression tests (mock API)
+# ============================================================================
+Write-Host ''
+Write-Host '--- UniFi Protect discovery regression tests ---' -ForegroundColor Cyan
+. (Join-Path $discoveryDir 'DiscoveryProvider-UniFi.ps1')
+$savedUniFiApiFunction = (Get-Item Function:\Invoke-UniFiNetworkApi).ScriptBlock
+$script:unifiFixture = @{ Requests = New-Object 'System.Collections.Generic.List[object]'; InvalidDetail = $false; NetworkDevice = $false }
+function Invoke-UniFiNetworkApi {
+    param([string]$Uri, [string]$ApiKey, [bool]$IgnoreCertificateErrors)
+    [void]$script:unifiFixture.Requests.Add(@{ Uri = $Uri; Key = $ApiKey })
+    if ($Uri -match '/proxy/network/integration/v1/info$') { return @{ applicationVersion = '1' } }
+    if ($Uri -match '/proxy/network/integration/v1/sites\?') {
+        return @{ data = @(@{ id = 'site-1'; name = 'Site' }); totalCount = 1 }
+    }
+    if ($script:unifiFixture.NetworkDevice -and $Uri -match '/sites/site-1/devices\?') {
+        return @{ data = @([PSCustomObject]@{ id = 'device-1'; name = 'Switch'; state = 'ONLINE'; ipAddress = '192.0.2.11' }); totalCount = 1 }
+    }
+    if ($script:unifiFixture.NetworkDevice -and $Uri -match '/sites/site-1/devices/device-1/statistics/latest$') {
+        return [PSCustomObject]@{ cpuUtilizationPct = 0; memoryUtilizationPct = 0; uptimeSec = 1; uplink = @{ rxRateBps = 0; txRateBps = 0 } }
+    }
+    if ($script:unifiFixture.NetworkDevice -and $Uri -match '/sites/site-1/devices/device-1$') {
+        return [PSCustomObject]@{ id = 'device-1'; state = 'ONLINE' }
+    }
+    if ($Uri -match '/proxy/network/integration/v1/.+\?') { return @{ data = @(); totalCount = 0 } }
+    if ($Uri -match '/proxy/protect/integration/v1/meta/info$') { return @{ applicationVersion = '2' } }
+    if ($Uri -match '/proxy/protect/integration/v1/cameras$') {
+        return @([PSCustomObject]@{ id = 'camera-1'; name = 'Camera'; mac = '00:11:22:33:44:55'; state = 'CONNECTED' })
+    }
+    if ($Uri -match '/proxy/protect/integration/v1/cameras/camera-1$') {
+        if ($script:unifiFixture.InvalidDetail) { return @{ id = 'camera-1' } }
+        return @{ id = 'camera-1'; state = 'CONNECTED' }
+    }
+    if ($Uri -match '/proxy/protect/integration/v1/(sensors|lights|bridges|link-stations)$') { return @() }
+    throw "Unexpected UniFi test request: $Uri"
+}
+try {
+    Invoke-Test -Name 'Protect remains opt-in' -Group 'UniFi' -Test {
+        $script:unifiFixture.Requests.Clear()
+        $plan = @(Invoke-Discovery -ProviderName UniFi -Target '192.0.2.10' -Credential @{ ApiToken = 'network-key' })
+        Assert-True ($plan.Count -gt 0)
+        Assert-Equal 0 @($script:unifiFixture.Requests | Where-Object { $_.Uri -match '/proxy/protect/' }).Count
+    }
+    Invoke-Test -Name 'UniFi device plans retain distinct IDs and omit nonexistent radios' -Group 'UniFi' -Test {
+        $script:unifiFixture.NetworkDevice = $true
+        try {
+            $plan = @(Invoke-Discovery -ProviderName UniFi -Target '192.0.2.10' -Credential @{ ApiToken = 'network-key' })
+            Assert-Equal 0 @($plan | Group-Object UniqueKey | Where-Object Count -gt 1).Count
+            $clientMonitor = @($plan | Where-Object { $_.Tags -contains 'clients' })[0]
+            Assert-True ($clientMonitor.MonitorParams.RestApiUrl -match '/sites/site-1/clients\?offset=0&limit=1$')
+            Assert-Equal 0 @($plan | Where-Object { $_.Tags -contains 'wireless' }).Count
+            Assert-Equal 2 @($plan | Where-Object { $_.Tags -contains 'network' }).Count
+            Assert-Equal '0' $plan[0].UniFiAdoptedDevices[0].Attributes['UniFi.RadioCount']
+        }
+        finally { $script:unifiFixture.NetworkDevice = $false }
+    }
+    Invoke-Test -Name 'Protect inventory and health monitors use the selected key' -Group 'UniFi' -Test {
+        $script:unifiFixture.Requests.Clear()
+        $plan = @(Invoke-Discovery -ProviderName UniFi -Target '192.0.2.10' `
+            -Credential @{ ApiToken = 'network-key'; ProtectApiToken = 'protect-key' } -Options @{ IncludeProtect = $true })
+        $protect = @($plan | Where-Object { $_.Attributes['UniFi.ProtectDeviceId'] -eq 'camera-1' })
+        Assert-Equal 1 $protect.Count
+        Assert-Equal 'X-API-KEY: protect-key' $protect[0].MonitorParams.RestApiCustomHeader
+        Assert-Equal 'CONNECTED' (($protect[0].MonitorParams.RestApiComparisonList | ConvertFrom-Json)[0].CompareValue)
+        Assert-Equal 1 @($plan[0].UniFiInventoryRows | Where-Object Type -eq 'Protect Camera').Count
+        Assert-Equal 0 @($script:unifiFixture.Requests | Where-Object { $_.Uri -match '/proxy/protect/' -and $_.Key -ne 'protect-key' }).Count
+        $export = $protect | Export-DiscoveryPlan -Format JSON -IncludeParams
+        Assert-True (-not ($export -match 'protect-key')) 'Protect key must be redacted from exports.'
+    }
+    Invoke-Test -Name 'Protect uses Network key and rejects incomplete device details' -Group 'UniFi' -Test {
+        $script:unifiFixture.Requests.Clear()
+        $script:unifiFixture.InvalidDetail = $true
+        try {
+            $plan = @(Invoke-Discovery -ProviderName UniFi -Target '192.0.2.10' `
+                -Credential @{ ApiToken = 'network-key' } -Options @{ IncludeProtect = $true } -WarningAction SilentlyContinue)
+            Assert-Equal 0 $plan.Count
+            Assert-Equal 0 @($script:unifiFixture.Requests | Where-Object { $_.Uri -match '/proxy/protect/' -and $_.Key -ne 'network-key' }).Count
+        }
+        finally { $script:unifiFixture.InvalidDetail = $false }
+    }
+    $savedUniFiMatch = (Get-Item Function:\Find-WUGDiscoveryDeviceMatch).ScriptBlock
+    $savedUniFiDevice = Get-Item Function:\Get-WUGDevice -ErrorAction SilentlyContinue
+    function Find-WUGDiscoveryDeviceMatch { param($Name, $Address, $AlternateName) [PSCustomObject]@{ Found = $false; LookupFailed = $false; Device = $null; Error = $null } }
+    function Get-WUGDevice { param($SearchValue) $script:unifiFixture.NameMatches }
+    try {
+        Invoke-Test -Name 'UniFi reuses a uniquely named WUG gateway at another address' -Group 'UniFi' -Test {
+            $script:unifiFixture.NameMatches = @([PSCustomObject]@{ id = 42; name = 'gateway'; networkAddress = '192.0.2.1' })
+            $match = Find-UniFiWUGDeviceMatch -Device ([PSCustomObject]@{ Name = 'gateway'; DisplayName = 'UniFi gateway'; Address = '198.51.100.1' })
+            Assert-True $match.Found
+            Assert-Equal 42 $match.Device.id
+        }
+        Invoke-Test -Name 'UniFi refuses ambiguous WUG device names' -Group 'UniFi' -Test {
+            $script:unifiFixture.NameMatches = @([PSCustomObject]@{ name = 'gateway' }, [PSCustomObject]@{ name = 'gateway' })
+            $threw = $false
+            try { Find-UniFiWUGDeviceMatch -Device ([PSCustomObject]@{ Name = 'gateway'; DisplayName = 'UniFi gateway'; Address = '198.51.100.1' }) | Out-Null }
+            catch { $threw = $true }
+            Assert-True $threw 'Ambiguous device names must stop the push.'
+        }
+    }
+    finally {
+        Set-Item Function:\Find-WUGDiscoveryDeviceMatch -Value $savedUniFiMatch
+        if ($savedUniFiDevice) { Set-Item Function:\Get-WUGDevice -Value $savedUniFiDevice.ScriptBlock }
+        else { Remove-Item Function:\Get-WUGDevice }
+    }
+}
+finally {
+    Set-Item Function:\Invoke-UniFiNetworkApi -Value $savedUniFiApiFunction
+    Remove-Variable unifiFixture -Scope Script
 }
 
 # endregion
@@ -807,10 +1031,11 @@ $savedHypervFunctions = @{}
 foreach ($mockName in $hypervMockNames) {
     $savedHypervFunctions[$mockName] = Get-Item "Function:\$mockName" -ErrorAction SilentlyContinue
 }
-$hypervFixture = @{ MemoryKnown = $true; Samples = @(); VMState = 2; LastCredential = $null; Owner = 'hv1'; LastComputer = $null; MissingResource = $false; JobsRemoved = 0 }
+$hypervFixture = @{ MemoryKnown = $true; Samples = @(); VMState = 2; LastCredential = $null; Owner = 'hv1'; LastComputer = $null; MissingResource = $false; JobsRemoved = 0; FailVMNode = ''; FailConnect = '' }
 function New-CimSessionOption { param($Protocol) $Protocol }
 function New-CimSession {
     [CmdletBinding()]param($ComputerName, $Credential, $SessionOption)
+    if ($ComputerName -eq $hypervFixture.FailConnect) { throw 'Fixture connection failure.' }
     if ($SessionOption -eq 'Wsman') { throw 'Fixture requires WMI fallback.' }
     $ComputerName
 }
@@ -819,6 +1044,7 @@ function Get-WmiObject {
     [CmdletBinding()]param($Class, $ComputerName, $Credential, $Namespace, $Filter, [switch]$AsJob)
     $hypervFixture.LastCredential = $Credential
     $hypervFixture.LastComputer = $ComputerName
+    if ($ComputerName -eq $hypervFixture.FailConnect) { throw 'Fixture connection failure.' }
     if ($AsJob) {
         return [PSCustomObject]@{ ChildJobs = @(
             [PSCustomObject]@{ Id = 1; State = 'Failed' }
@@ -842,6 +1068,7 @@ function Get-WmiObject {
         Win32_LogicalDisk { [PSCustomObject]@{ DeviceID = 'C:'; Size = 40GB; FreeSpace = 20GB } }
         Msvm_VirtualEthernetSwitch { }
         Msvm_ComputerSystem {
+            if ($hypervFixture.FailVMNode -eq $node) { throw 'Fixture VM enumeration failure' }
             if ($node -eq $hypervFixture.Owner) {
                 $vm = [PSCustomObject]@{ Caption = 'Virtual Machine'; Name = '11111111-2222-3333-4444-555555555555'; ElementName = 'fixture-vm'; EnabledState = $hypervFixture.VMState }
                 $vm | Add-Member ScriptMethod GetRelated {
@@ -882,6 +1109,26 @@ try {
             ForEach-Object { $_.Attributes['HyperV.HostIP'] } | Select-Object -Unique)
         Assert-True ($hostIPs -contains '192.0.2.11' -and $hostIPs -contains '192.0.2.12') 'explicit management addresses must win over the first NIC'
         Assert-Equal 0 @($hp | Where-Object { $_.ItemType -eq 'PerformanceMonitor' -and $_.MonitorType -eq 'PowerShell' -and -not $_.MonitorParams.ScriptText }).Count
+    }
+    Invoke-Test -Name 'Hyper-V strict discovery rejects partial VM inventory' -Group HyperV -Test {
+        $complete = @(Invoke-Discovery -ProviderName HyperV -Target '192.0.2.11' -Credential @{ PSCredential = $fixtureCredential } -Options @{ RequireComplete = $true })
+        Assert-Equal 13 $complete.Count
+        $hypervFixture.FailVMNode = 'hv2'
+        try {
+            $partial = @(Invoke-Discovery -ProviderName HyperV -Target '192.0.2.11' -Credential @{ PSCredential = $fixtureCredential } -WarningAction SilentlyContinue)
+            Assert-True ($partial.Count -gt 0) 'Reporting discovery should retain its existing partial-plan behavior.'
+            $strict = @(Invoke-Discovery -ProviderName HyperV -Target '192.0.2.11' -Credential @{ PSCredential = $fixtureCredential } -Options @{ RequireComplete = $true } -WarningAction SilentlyContinue)
+            Assert-Equal 0 $strict.Count
+        }
+        finally { $hypervFixture.FailVMNode = '' }
+    }
+    Invoke-Test -Name 'Hyper-V strict discovery rejects unreachable cluster nodes' -Group HyperV -Test {
+        $hypervFixture.FailConnect = '192.0.2.12'
+        try {
+            $strict = @(Invoke-Discovery -ProviderName HyperV -Target '192.0.2.11' -Credential @{ PSCredential = $fixtureCredential } -Options @{ RequireComplete = $true } -WarningAction SilentlyContinue)
+            Assert-Equal 0 $strict.Count
+        }
+        finally { $hypervFixture.FailConnect = '' }
     }
     Invoke-Test -Name 'Cluster VM rediscovery preserves monitor names and anchor after ownership changes' -Group HyperV -Test {
         $before = @(Invoke-Discovery -ProviderName HyperV -Target '192.0.2.11' -Credential @{ PSCredential = $fixtureCredential } |
@@ -1262,8 +1509,8 @@ else {
 # SIG # Begin signature block
 # MIImiAYJKoZIhvcNAQcCoIImeTCCJnUCAQExDzANBglghkgBZQMEAgEFADB5Bgor
 # BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCB8gY6TYTCGvsWt
-# nyR8Pc2zv6lpiKjIEOrcbyo6udmTDqCCH5owggWNMIIEdaADAgECAhAOmxiO+dAt
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCAXV2MHrGT9oTOG
+# V7A9Cqzr4q+2tCdxMXlwa+MTFXsZPqCCH5owggWNMIIEdaADAgECAhAOmxiO+dAt
 # 5+/bUOIIQBhaMA0GCSqGSIb3DQEBDAUAMGUxCzAJBgNVBAYTAlVTMRUwEwYDVQQK
 # EwxEaWdpQ2VydCBJbmMxGTAXBgNVBAsTEHd3dy5kaWdpY2VydC5jb20xJDAiBgNV
 # BAMTG0RpZ2lDZXJ0IEFzc3VyZWQgSUQgUm9vdCBDQTAeFw0yMjA4MDEwMDAwMDBa
@@ -1436,34 +1683,34 @@ else {
 # Z28gTGltaXRlZDErMCkGA1UEAxMiU2VjdGlnbyBQdWJsaWMgQ29kZSBTaWduaW5n
 # IENBIFIzNgIQB5zg5NEUf4XNOXPPdi036zANBglghkgBZQMEAgEFAKCBhDAYBgor
 # BgEEAYI3AgEMMQowCKACgAChAoAAMBkGCSqGSIb3DQEJAzEMBgorBgEEAYI3AgEE
-# MBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCAy
-# YUwGUXstE13MiZ35npkkqcrFpsipZszWvXuMgaOlSDANBgkqhkiG9w0BAQEFAASC
-# AgDiv9ntabWbuIb7vFNA16n5SGjPNupQz1XPAJsLCsBKFwHiaX46BfKXztggGRWx
-# 6dqtgwSdo/ZJhexT12lxQWZ55rsROt70mhfj1r8PmmP7LjiQhVmv+pdY6YQxh+d+
-# KGGKxKEgJlsS8gX1j/dzyXltzslroAlFycB1FmnBf/80CNQVBiUS4peyVnY5MixZ
-# 8t/fSx4KQZ33yXFnedUXnckf24WfAKQp+Whhny7mGGyDfJXceSOlAhrjeVg1L4pA
-# 5eW0dfjS56jdOqASiMP6k9IcvGD5zhT+OIYpwVvG9LWY9IuwAwWqEthfJI24CSTH
-# 6cHzUBYK4+ReFHP2mfeM2nW1UaiP4mhDXlU+1541FUeq4yk3nUNXazNTAUfGG5pP
-# voshLQTC3LpwlYB2VggkCZ5psB6kv8USl5MjmqrtbnRCEFMpFF0Hck2fIq8AKqif
-# 7droVWHcM/zzhDQMY8yghHqslXPhBZW8vdGo9q3QSwxU3WmlUepAqpHglI6l+wyP
-# Zr3KNRRUwqaWRsn0Gwtt4JLtxQqIfJ3CV4MnfT/5R6GqiTRtdyIgx3ykAdHtDIms
-# 7/w5fIB3c3DBXRjU2rxmFmdT0lNy4z8MnQz6a8W9rw8/+b7m28XGiacqkHlfAzw3
-# /xEJBXIU4mpJUBcEvAFs8GZprdYycVsqph2LnkVZQ09mDKGCAyYwggMiBgkqhkiG
+# MBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCBQ
+# l2kzTzvzfTrqm+riwGodx3XnT6+arvP6JbzN6zYIAjANBgkqhkiG9w0BAQEFAASC
+# AgAphG7OyTc2IFVpUTs/wbqfXZti6E7neScI5VFuclmrNrT8Ia234zgcOgihIUyV
+# YYP+XVucZuIEM+UJcUOoqaTW+KRDGOtgQk6HlU7cQgV3i+nW1u6zvOazk4KYckK5
+# MT/qcCAa2XwbKhp6yP5BI70ngub76Pst6BQJnaC9BX7xBsVHcJQJ1OFV5xg091oz
+# 1Bje+YIZ8iuI4gbLYeIwoUJ3x6JDapchPvkx2VXg6xVS1OhJgE3HZtqmQfQfqfpb
+# 5hlFtAx+13rRpDGDLF/b/9+MTJNTboSlhVfZijH2yo7eydvDTTh+HMh/VuB1WVDZ
+# QeoEwvBrPwKX9wwsyoAax+rxntGCYfip+6T2O3NiemIt5S6tjNxqwi7Fo4kgLNkI
+# BPyVPqhlv4yCY99Ab9xmuoOKPfLxP8m8f8mjhfr0P78AfntchVE90fHTHhaRQTT/
+# GOIzPptZsCthTBnvFpD6cq+TK76wCy7y9hpOZG4yrIAvP6yCQzCpfGhhSZEEWxNp
+# fsbZPx/LfzteJ9YW6k02bYLiD69wvSeIEjOR/2MfsJdeBl+VGwAm07KBCLjZXD5N
+# bEYvgiNjXnR2x29YnvbO1wVovCyt7JJdoMEmjQtPzmQfh/E3oiB+45Oi3gRPOPqT
+# G+yqzlmbIBsxyBfVv+nJgSw5y0B0NqqfP/zR63GEpaA276GCAyYwggMiBgkqhkiG
 # 9w0BCQYxggMTMIIDDwIBATB9MGkxCzAJBgNVBAYTAlVTMRcwFQYDVQQKEw5EaWdp
 # Q2VydCwgSW5jLjFBMD8GA1UEAxM4RGlnaUNlcnQgVHJ1c3RlZCBHNCBUaW1lU3Rh
 # bXBpbmcgUlNBNDA5NiBTSEEyNTYgMjAyNSBDQTECEAhP3DNPfkVO28MPj/mSGDUw
 # DQYJYIZIAWUDBAIBBQCgaTAYBgkqhkiG9w0BCQMxCwYJKoZIhvcNAQcBMBwGCSqG
-# SIb3DQEJBTEPFw0yNjExMTkwMTIyMzVaMC8GCSqGSIb3DQEJBDEiBCCjdq/51oxM
-# +xFZi1oEUi9VTjZUP9Al1/C57iSs5QUQoTANBgkqhkiG9w0BAQEFAASCAgCQa1/6
-# /eeLWx3Mck3dvx1ohLtxExCk+cYMlhxjOGAhhGXHo4Zo1jRyw7MZWZ73gbzqOY5n
-# 6MtM6z24mDc6d2TDLitkSYqjBiOG6yKjnsMMKdefouU+pc38TQgtjl5s5Gpz/Ls6
-# edJ4yB/XMyi1OBLVVGVVYy5mNvOIxDW91EZLII6OrzWnpM4KU6eOAsBnNI6pigB4
-# JBxii2B19bzF5Ru4JgAZjvIpwgluey9Go7ix3rS3qGPMuB2FSirFusZxYL83JBRl
-# uTeBEqaU19LkyKvNW2z9WpjIB9UAeHE3RdMdncl6I4E5wNpiUhCKS2qc7HWg/tzo
-# jNrFlk5FukgS6/on0erlb04NHeaYvupOeRt6mvc/WpKhmSs9d58QdnmMsu0BDgkU
-# mWRN1XFme0OMwGCQmuaonYYlXiLcfQ/mjrlOdtf2OT6xUayrXpaoTZ086FNihMSx
-# za8a0QRJ6osQBJOc0VpZ+RezZELi1axbLFR43Uc1c0xkqTDWee58ZGZghDBHY1pm
-# X3e9huvSyrZstB/wXf4z3soHnMTipdOJO4poUpSCwWx1s9cmj8/7RE5ZXybUMF10
-# 2LlyNHko2PNRMor391kWxgW+xJsQ28RpY0kiqaDatRfqetR86QsmQ5S63qzmY6pQ
-# 7u4nH7pYazobPQpdfLXh39O9J9rVeIFZuzUSzA==
+# SIb3DQEJBTEPFw0yNjExMjIyMzU0NThaMC8GCSqGSIb3DQEJBDEiBCBnVDKKsD8K
+# jVHUaJ9ju/Tuipd9gPnoA+Y9YmQt+2XOXTANBgkqhkiG9w0BAQEFAASCAgB42q3F
+# hnT1zIjPVws0NczKc2UdT93oqSabqFT7qQV3lZXC0fikBdNIRc9uERITYFwiQBe5
+# M3/I5SNdgsKf/X6qJ3epwyq4vTcSon1ixEIDcS2S/amVPubrLQCVwDsMBEe15JaG
+# kfI0MKqd7rOxi1V6kZ475kjjc5gDr4Uusglx9xOSuYAMTLz+6QycQwdRdRWSFfeX
+# BkKGuzYr6It7lcnq1wSlizIQeWkvYFuTt3ouyok+H5J4NIbMpqG7U+3VBst8Nltp
+# 9VJUgC7fAeux95U9aC/oqQvcRH/5pwDXLgA4wIp3WwQ5xfKtIQeutdoSuWQvdSBt
+# RNtA+7U67hr4PHh9TCvqeiSJ/DM40vqVP9KAJY40yjBRI8lFo47ZYmMPu9QeZh9Z
+# Bl2N1wnQNEnkvHNfn30ZOdIAxZ9Y0xvPu1eMJ3rnRndv4mLkjXH6XFRQK4OblG4b
+# FHJ7q2D4ywIg0Z83KP/cE1bvzJj9lDR7x5zJ6msE1601dnPox8UBYflMmT5/ZKHR
+# Csa8pE/LuPcLp3bPWgX4bNHi9bIRPfU6jbyhiz94j1XKZzk2yx0Wh4JdTDE8ycrg
+# NFajg/OFnVpzD3CJtyI6BzGBO988Cod6VE16RtVxzmU5OUrdbNaQsrjoMoUMsMsM
+# Ri5+qiFgpf6K58kPo+zkUf9djsItnmjdfixW/g==
 # SIG # End signature block

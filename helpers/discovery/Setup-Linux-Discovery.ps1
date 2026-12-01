@@ -50,6 +50,12 @@
 .PARAMETER OutputPath
     Directory for dashboards and exports.
 
+.PARAMETER PlanOutputPath
+    Optional secret-redacted CLIXML monitor plan for the discovery runner.
+
+.PARAMETER RequireCompletePush
+    Fail a WUG push if any target or monitor command could not be validated.
+
 .PARAMETER NonInteractive
     Suppress prompts; targets and the vault credential must already exist.
 
@@ -95,6 +101,10 @@ param(
     [PSCredential]$WUGCredential,
 
     [string]$OutputPath,
+
+    [string]$PlanOutputPath,
+
+    [switch]$RequireCompletePush,
 
     [switch]$NonInteractive
 )
@@ -151,6 +161,7 @@ if ($KeyFile) { $options['KeyFile'] = $KeyFile; if ($sshCredential) { $options['
 if ($AllowedPort) { $options['AllowedPort'] = $AllowedPort }
 
 $plan = @(Invoke-Discovery -ProviderName 'Linux' -Target $targets -ApiPort $SshPort -Options $options)
+if ($PlanOutputPath) { Export-DiscoveryRunnerPlan -Plan $plan -Path $PlanOutputPath }
 $checks = @($plan | Where-Object { $_.PSObject.Properties['LinuxChecks'] } | ForEach-Object { @($_.LinuxChecks) })
 $collected = @($plan | Where-Object { $_.PSObject.Properties['LinuxChecks'] } | Select-Object -ExpandProperty DeviceIP -Unique)
 foreach ($missing in @($targets | Where-Object { $collected -notcontains $_ })) {
@@ -196,12 +207,25 @@ $actionsToRun = if ($choice -eq '7') { @('5', '1') } else { @($choice) }
 $validatedPlan = New-Object 'System.Collections.Generic.List[object]'
 if (@($actionsToRun | Where-Object { $_ -in @('1', '8') }).Count -gt 0) {
     if ($choice -ne '8' -and -not $sshCredential) { throw 'WUG pushes require a password credential for SSH validation.' }
+    if ($RequireCompletePush -and $choice -ne '8') {
+        $missingTargets = @($targets | Where-Object { $collected -notcontains $_ })
+        if ($missingTargets.Count) { throw "Linux discovery failed for $($missingTargets -join ', '); no WUG push was started." }
+    }
     foreach ($targetAddress in $collected) {
         $hostPlan = @($plan | Where-Object DeviceIP -eq $targetAddress)
         try {
             $validation = @(Test-LinuxMonitorCommands -Target $targetAddress -Plan $hostPlan -Credential $sshCredential `
                 -KeyFile $KeyFile -Port $SshPort -TimeoutSeconds $TimeoutSeconds)
             $validation | Select-Object Target, Monitor, Status, Output, Detail | Format-Table -AutoSize -Wrap
+            if ($RequireCompletePush -and $choice -ne '8') {
+                $expectedItems = @($hostPlan | Where-Object { $_.ItemType -in @('ActiveMonitor', 'PerformanceMonitor') })
+                $invalid = @($validation | Where-Object { $_.Status -notin @('OK', 'Up', 'Down') })
+                $validatedItems = @($validation | ForEach-Object { $_.Item })
+                if ($invalid.Count -or $validation.Count -ne $expectedItems.Count -or
+                    @($expectedItems | Where-Object { $validatedItems -notcontains $_ }).Count) {
+                    throw "Not all monitor commands validated on ${targetAddress}."
+                }
+            }
             foreach ($v in @($validation | Where-Object { $_.Status -in @('OK', 'Up', 'Down') })) { [void]$validatedPlan.Add($v.Item) }
             foreach ($item in $hostPlan) {
                 if ($item.ItemType -eq 'Inventory') { [void]$validatedPlan.Add($item) }
@@ -213,7 +237,10 @@ if (@($actionsToRun | Where-Object { $_ -in @('1', '8') }).Count -gt 0) {
                 }
             }
         }
-        catch { Write-Warning "SSH validation failed for ${targetAddress}; this host will not be pushed: $_" }
+        catch {
+            if ($RequireCompletePush -and $choice -ne '8') { throw "SSH validation failed for ${targetAddress}; no WUG push was started: $_" }
+            Write-Warning "SSH validation failed for ${targetAddress}; this host will not be pushed: $_"
+        }
     }
 }
 
@@ -243,8 +270,8 @@ foreach ($currentChoice in $actionsToRun) {
         '6' { Write-Host 'No action taken.' -ForegroundColor Gray }
         '8' { Write-Host 'Validation complete; no WUG changes made.' -ForegroundColor Gray }
         '1' {
-            if (-not $sshCredential) { Write-Warning 'WUG SSH monitors need a password credential; add one to the vault and rerun.'; continue }
-            if ($validatedPlan.Count -eq 0) { Write-Warning 'No validated hosts to push.'; continue }
+            if (-not $sshCredential) { throw 'WUG SSH monitors need a password credential; add one to the vault and rerun.' }
+            if ($validatedPlan.Count -eq 0) { throw 'No validated hosts to push.' }
             if (-not $PSCmdlet.ShouldProcess(($collected -join ', '), 'Push validated Linux monitors and inventory to WUG')) { continue }
             Write-Host ''
             Write-Host 'WUG push: loading module and connecting ...' -ForegroundColor Cyan
@@ -252,8 +279,10 @@ foreach ($currentChoice in $actionsToRun) {
             if (-not (Connect-WUGDiscoveryServer -WUGServer $WUGServer -WUGCredential $WUGCredential)) { throw 'Could not connect to WhatsUp Gold.' }
 
             $credentialName = "WhatsUpGoldPS Linux SSH ($($sshCredential.UserName))"
-            $wugSshCredential = @(Get-WUGCredential -SearchValue $credentialName -Type ssh -View basic) |
-                Where-Object { $_.name -eq $credentialName } | Select-Object -First 1
+            $credentialMatches = @(Get-WUGCredential -SearchValue $credentialName -Type ssh -View basic -ErrorAction Stop |
+                Where-Object { $_.name -eq $credentialName })
+            if ($credentialMatches.Count -gt 1) { throw "More than one WUG SSH credential is named '$credentialName'." }
+            $wugSshCredential = $credentialMatches | Select-Object -First 1
             if (-not $wugSshCredential) {
                 Write-Host "  Creating WUG SSH credential '$credentialName' ..." -ForegroundColor Yellow
                 $wugSshCredential = Add-WUGCredential -Name $credentialName -Type ssh -SshUsername $sshCredential.UserName `
@@ -267,9 +296,14 @@ foreach ($currentChoice in $actionsToRun) {
             $wugDeviceIds = New-Object 'System.Collections.Generic.List[int]'
             $pushPlan = New-Object 'System.Collections.Generic.List[object]'
             foreach ($targetAddress in @($validatedPlan | Select-Object -ExpandProperty DeviceIP -Unique)) {
-                $wugDeviceId = Resolve-WUGDiscoveryTargetDevice -Target $targetAddress -PrimaryRole 'Server' -CredentialId $wugCredentialId `
+                $wugDeviceId = Resolve-WUGDiscoveryTargetDevice -Target $targetAddress -PrimaryRole 'Server' `
                     -Note 'Added by WhatsUpGoldPS Linux discovery.'
-                if (-not $wugDeviceId) { continue }
+                if (-not $wugDeviceId) { throw "Could not resolve a WUG device for '$targetAddress'." }
+                $assigned = @(Get-WUGDeviceCredential -DeviceId $wugDeviceId -Type ssh -ErrorAction Stop)
+                if (-not @($assigned | Where-Object { $_.id -eq $wugCredentialId }).Count) {
+                    $confirmation = Set-WUGDeviceCredential -DeviceId $wugDeviceId -CredentialId $wugCredentialId -Assign -Confirm:$false -ErrorAction Stop
+                    if (-not $confirmation -or -not $confirmation.success) { throw "WUG did not confirm SSH credential assignment on device $wugDeviceId." }
+                }
                 if (-not $wugDeviceIds.Contains($wugDeviceId)) { [void]$wugDeviceIds.Add($wugDeviceId) }
                 foreach ($item in @($validatedPlan | Where-Object { $_.DeviceIP -eq $targetAddress })) { $item.DeviceId = $wugDeviceId; [void]$pushPlan.Add($item) }
                 $inventoryItem = $plan | Where-Object { $_.DeviceIP -eq $targetAddress -and $_.PSObject.Properties['LinuxFacts'] } | Select-Object -First 1
@@ -278,13 +312,18 @@ foreach ($currentChoice in $actionsToRun) {
                     catch { Write-Warning "Could not set Linux OS role on device ${wugDeviceId}: $_" }
                 }
             }
-            if ($pushPlan.Count -eq 0) { Write-Warning 'Nothing to push.'; continue }
+            if ($pushPlan.Count -eq 0) { throw 'No Linux items to push.' }
 
             Write-Host "WUG push: syncing $($pushPlan.Count) plan item(s) ..." -ForegroundColor Cyan
             Sync-LinuxActiveMonitorCommands -Plan $pushPlan.ToArray()
             $sync = Invoke-WUGDiscoverySync -Plan $pushPlan.ToArray() -PerfPollingIntervalMinutes 15
+            if (-not $sync -or $sync.Failed) { throw "Linux discovery sync failed: $($sync.Failed) item(s)." }
             $group = Sync-WUGDiscoveryDeviceGroup -Name 'Linux-WhatsUpGoldPS' -DeviceId $wugDeviceIds.ToArray() `
                 -Description 'Linux hosts managed by WhatsUpGoldPS Linux discovery.' -Confirm:$false
+            if (-not $group -or $group.Error -or -not $group.GroupId) { throw "Could not synchronize the Linux device group: $($group.Error)" }
+            $groupIds = @(Get-WUGDeviceGroup -ConfigGroupId $group.GroupId -GroupDevices -GroupDevicesView id -ErrorAction Stop | ForEach-Object { [int]$_.id })
+            $missingGroupIds = @($wugDeviceIds | Where-Object { $groupIds -notcontains $_ })
+            if ($missingGroupIds.Count) { throw "Linux device group is missing device IDs: $($missingGroupIds -join ', ')." }
             Write-Host ''
             Write-Host 'Push complete.' -ForegroundColor Green
             Write-Host "  Devices:             $($wugDeviceIds.Count)"
@@ -304,8 +343,8 @@ foreach ($currentChoice in $actionsToRun) {
 # SIG # Begin signature block
 # MIImiAYJKoZIhvcNAQcCoIImeTCCJnUCAQExDzANBglghkgBZQMEAgEFADB5Bgor
 # BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCAob2CfBDS+gPJr
-# yIYEUr1zYeSume2TXq8hNMtUUtT9tKCCH5owggWNMIIEdaADAgECAhAOmxiO+dAt
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCAgiAOaCq0j9yQN
+# anw3TMyvCkHOq6C7YhWky7fjsw+llaCCH5owggWNMIIEdaADAgECAhAOmxiO+dAt
 # 5+/bUOIIQBhaMA0GCSqGSIb3DQEBDAUAMGUxCzAJBgNVBAYTAlVTMRUwEwYDVQQK
 # EwxEaWdpQ2VydCBJbmMxGTAXBgNVBAsTEHd3dy5kaWdpY2VydC5jb20xJDAiBgNV
 # BAMTG0RpZ2lDZXJ0IEFzc3VyZWQgSUQgUm9vdCBDQTAeFw0yMjA4MDEwMDAwMDBa
@@ -478,34 +517,34 @@ foreach ($currentChoice in $actionsToRun) {
 # Z28gTGltaXRlZDErMCkGA1UEAxMiU2VjdGlnbyBQdWJsaWMgQ29kZSBTaWduaW5n
 # IENBIFIzNgIQB5zg5NEUf4XNOXPPdi036zANBglghkgBZQMEAgEFAKCBhDAYBgor
 # BgEEAYI3AgEMMQowCKACgAChAoAAMBkGCSqGSIb3DQEJAzEMBgorBgEEAYI3AgEE
-# MBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCDV
-# Pxn2ObV4/LS6q2pQVpojD6hte39ks+TQbZrs/BJ2MDANBgkqhkiG9w0BAQEFAASC
-# AgDgFuqjMKQBv6XSiS++hsz4+dO3bXWUYfZFJW3B1rk4WU5Xf58kTyUG0GXPTNjp
-# BesDmXogwrdrCzPoukCQKOsaV/KkI6TIxNkEhG6UGAnJOemLdMe25DUG/YQfHS+l
-# 8wBHuPFAu8K9cOfRa3bEGu/dTG2vnbkp5AbwwloUOJ8HFWYapd3zvoBU/TDvKtOo
-# 13yR+JNdxiRMz7oq2AiywboAic4B499vF4qoYWxs4qTriLteADdfg4OJ9DBe56eS
-# mqO/PAiw1cMOd3M9lawYxEEZhGzLminpYDLN2r8qt8wis+DNr6byXzhklPpOnGqY
-# IDn0PAjYRdr/NQFRw7/a4y8BVAvXe9Jtx5NAsowhp9ralW52EoiOvvSY/En/6P1f
-# y8z+aD6QvLmhwxxE9V4qeOF6mxwPT10Tzp2/5yU85Bmby05nB+lzJZ28eJaNYm6i
-# /xZ/JuPT4p5bgL9dDv8tg1mcpibRFT2pmyiFnobpOijxisbu1LKlflnoa+N5a0f5
-# LdlllN3xEhF7ES9yHzaRv2sP3VNK8rG4rTDYSHr1+nYA09GSPJFm2O8UzoWiAFDq
-# Xu6FUOU0ZkM80+espMrM1Pc9tJBCAOUT43/BO7KMsxNvGYASesLjTa4rgVgAiks6
-# AT9C7uC0plDfhvpeglipmcm29eF1TzBvFdxpuzFSCDmPyqGCAyYwggMiBgkqhkiG
+# MBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCCz
+# azfZML6MDiCQkcoIolrRhElB4/y4aHwp5d4auOwwVjANBgkqhkiG9w0BAQEFAASC
+# AgABKY5nrqJAJAoGzT1Bxvy/vsIqF5839OVZTv/9IPyA6eJuuOgeGJ8D4kgg+epu
+# 0yMbrI+Yd31E0QUQd4r5eFeNBEXtCn84KDxRYsgFtaOJ0CWSiW2ydmOc/9xDNTOV
+# DMjHwFOeiItRyRKR2tCobtI4HtwD9jS/gxvGV1T1KT8qakjdzA+7HDoR5+OyhI7V
+# MujxDwSFNpjbZFeWNO3ENN7zqFPNNZc4z6+4NvBxMBN6HyRm/KrWZaXmSqYmESEo
+# QQYY12qLFnybJ9ZNacwsAT4aEmd36gMGJ4AAVUcPg4GDyirmdEPuTzuT7jhXu5dA
+# xCF+Oc047XqkBU9khxbl3TIB93PDGTgbjVS0NSRk2Z7VWrbf8Aup5j8jybpJ2gl+
+# fPm0iRftA9SwO/H95yjs2BI+4U1bNFIBsCFavESjgMRkX2Iqr/n/bLP9F7HVyDdF
+# Kz55NTQhj41sIjC34b83hHWVqdlHKGiJR8h+lHaD7OCTp/8X5nkjP+L4TWtspNtT
+# MZ+tl4jBRE0JRbFzMAlooqCtwMsMXRIAOHgKP9cKxXmZ9pLLF8CwLLm6KHrVYKRR
+# lDAwkJmLAC6c1wrAVr2XrDe0f2cqVoWW070J59KngN9e3BfHt+3Gxcno+vDtKosc
+# fBTRqTrTakyQD3SCnvKxem+dv4+RzxQy7/Pdsvyj1jaD4KGCAyYwggMiBgkqhkiG
 # 9w0BCQYxggMTMIIDDwIBATB9MGkxCzAJBgNVBAYTAlVTMRcwFQYDVQQKEw5EaWdp
 # Q2VydCwgSW5jLjFBMD8GA1UEAxM4RGlnaUNlcnQgVHJ1c3RlZCBHNCBUaW1lU3Rh
 # bXBpbmcgUlNBNDA5NiBTSEEyNTYgMjAyNSBDQTECEAhP3DNPfkVO28MPj/mSGDUw
 # DQYJYIZIAWUDBAIBBQCgaTAYBgkqhkiG9w0BCQMxCwYJKoZIhvcNAQcBMBwGCSqG
-# SIb3DQEJBTEPFw0yNjExMTMxODMzMjBaMC8GCSqGSIb3DQEJBDEiBCDSYNwSk9aU
-# LN3+fMB4JNFeovUiiDuqKsT6T4R9B8csmjANBgkqhkiG9w0BAQEFAASCAgAOHehA
-# atvsLmjFhMwORBz6Qvcnw0FycUnGWlqLAshkydPeUkheYfoHj/xLazgelynCK6jS
-# BoGT+H/KrVWGzqgFN1ZXIpKzBGn5yoGvGkf7KSwEA+LbbIP8UwqERKEj/OpQLtTT
-# MAKpzZ5YTGG9RfoZ7qfMcwLyrYjt6MwMRHZWSriwbw6P/J+G6kn91KExMydr53+/
-# baE+C2XqFsPiHyl5W+a5zivgT+CZTG65xFNkPHBKdOcGChlSKNcS8o0khH9pUA9y
-# IAMGU7v5jU0JIAMZV7KkbtnNOpgK75ZCPPB8wsPB4QeGHNExwvLqok9NQmMHy0zM
-# qgUZZqXsrGxOjGBbUEgxI0nGfzo7WbYDEODPMjPIe0DQaISnMMEhwgDAqOfrpY9z
-# 84pqGuMVOO6T9cmBrEw/l7QQeui1dMC2YoOBMPA71AoGWhygV2NmfV1l2RM/ItYy
-# M58iVOM9oViRMAHGtBe8Oz5iS33ekA6wjNH8Bk8M7QWW1uxW6lf/FMLwKRYGFE8A
-# tmQe0Wn2fqYvLZo1k/EZLqy8BA+XAoCnMLoMgGJlbFsUoOMUu3GrFtHSQDDZLwZR
-# xut86yHqVwpThxXuY4DD5Dow3uT0pM/jYA/gE1y0+e8MMOKCWBGv6lbfi43VTZZ4
-# usIZMdPHE685hecexbm1nOYQC8fhwLagBLSnyg==
+# SIb3DQEJBTEPFw0yNjExMjIxODIwMDhaMC8GCSqGSIb3DQEJBDEiBCAnAAJzv+P0
+# JIJWWjFBJOTVuBm1yQ+jZchS5RUv2p6dADANBgkqhkiG9w0BAQEFAASCAgCTJbsF
+# 6VxKpSblluBQRYGWOWFslK76JX1XV6UlUizWFFAwrim+Oq42XrKtijmQxVmAcLeH
+# dkPEAfy7o9//nTy5mt8L0W2hFfdYGd4nefKIswOwxK7V/RQTRrW+/uiJgSDrTq6l
+# EipquPr/FEJ9+4EgYzkXQYUwQVkBh7GSKlecqwA4OZ6W7F4sNIVNykk7S+IT8ejK
+# ELOBJUh8t4yb/qbDhZGTQtBnQ7h2WQaBoFYhjUPy2SUUU8hptcqsFCSDizu+EM5/
+# PAkS9q+i+rRb6gif0GXDwIbeWhTtNixrFGNCuq91kmDzq3/NwwpP7UXRpNAiZPDS
+# Q/DiHxyk6NtcAVDXB95FM+aKycyaD8zG/JatEaW21z02uhzEQHc6DGe3j14gtNWY
+# 8nG6+0vEDCQhCkdLFd6fDllNfIRbyY9nlnF5zRdGmkfab7NotaRkbEpchzybEjdk
+# jEPUOCE5YhEMz8FClbgTVqfVilzSTL8jKC3nW20baTI7biSZc9T9DLJcre5VCT4Z
+# 3Ha/Zy9/B3GvHsdL0wW72YHDYhxX3MLJB5KDsAFS3T1eI0xxWTy8DNUCTtaIfgJ2
+# 7obj8m7H/4dlQTQS4y/iW1PV5TgzmI0GlMBRv2wwdDvIXFicNkE+ZouwmfwItnmj
+# 56oV25PnAcGipYPYu4zlZzK47bSFuJxQsUenSA==
 # SIG # End signature block

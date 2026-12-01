@@ -35,7 +35,7 @@
     Valid values: PushToWUG, ExportJSON, ExportCSV, ShowTable, Dashboard, None.
 
 .PARAMETER WUGServer
-    WhatsUp Gold server address. Default: 192.168.74.74.
+    Optional WhatsUp Gold server address. If omitted, use the saved connection.
 
 .PARAMETER WUGCredential
     PSCredential for WhatsUp Gold admin login (non-interactive WUG push).
@@ -43,6 +43,12 @@
 .PARAMETER HyperVCredential
     Optional Hyper-V Windows credential supplied by another vault or caller.
     When omitted, the existing discovery-vault lookup is used.
+
+.PARAMETER SkipDashboardDeployment
+    Do not copy the generated dashboard to a local WUG installation.
+
+.PARAMETER PlanOutputPath
+    Optional secret-redacted CLIXML monitor plan for the discovery runner.
 
 .PARAMETER NonInteractive
     Suppress all prompts. Uses cached vault credentials and parameter defaults.
@@ -66,13 +72,17 @@ param(
     [ValidateSet('PushToWUG', 'ExportJSON', 'ExportCSV', 'ShowTable', 'Dashboard', 'DashboardAndPush', 'None')]
     [string]$Action,
 
-    [string]$WUGServer = '192.168.74.74',
+    [string]$WUGServer,
 
     [PSCredential]$WUGCredential,
 
     [PSCredential]$HyperVCredential,
 
     [string]$OutputPath,
+
+    [string]$PlanOutputPath,
+
+    [switch]$SkipDashboardDeployment,
 
     [switch]$NonInteractive
 )
@@ -107,7 +117,7 @@ if ($Target) {
     $HypervHosts = @($Target)
 }
 elseif ($NonInteractive) {
-    $HypervHosts = @($DefaultHost)
+    throw 'Hyper-V targets must be specified in non-interactive mode.'
 }
 else {
     Write-Host "Enter Hyper-V host(s) — IP address, hostname, or FQDN." -ForegroundColor Cyan
@@ -146,12 +156,16 @@ Write-Host "Connecting to Hyper-V hosts: $($HypervHosts -join ', ')..." -Foregro
 
 $plan = @()
 $coveredHosts = @{}
+$coveredTargets = @{}
+$requireComplete = -not $Action -or $Action -in @('PushToWUG', 'DashboardAndPush')
 foreach ($hypervTarget in $HypervHosts) {
-    if ($coveredHosts.ContainsKey($hypervTarget)) { continue }
+    if ($coveredHosts.ContainsKey($hypervTarget)) { $coveredTargets[$hypervTarget] = $true; continue }
     $targetPlan = @(Invoke-Discovery -ProviderName 'HyperV' -Target $hypervTarget `
-        -Credential @{ PSCredential = $HypervCred })
+        -Credential @{ PSCredential = $HypervCred } -Options @{ RequireComplete = $requireComplete })
     $plan += $targetPlan
-    foreach ($hostItem in @($targetPlan | Where-Object { $_.Attributes['HyperV.DeviceType'] -eq 'Host' })) {
+    $hostItems = @($targetPlan | Where-Object { $_.Attributes['HyperV.DeviceType'] -eq 'Host' })
+    if ($hostItems.Count) { $coveredTargets[$hypervTarget] = $true }
+    foreach ($hostItem in $hostItems) {
         foreach ($identity in @($hostItem.Attributes['HyperV.HostName'], $hostItem.Attributes['HyperV.HostIP'])) {
             if ($identity) { $coveredHosts[$identity] = $true }
         }
@@ -159,9 +173,11 @@ foreach ($hypervTarget in $HypervHosts) {
 }
 
 if (-not $plan -or $plan.Count -eq 0) {
+    if ($requireComplete) { throw 'Hyper-V discovery produced no complete plan; WUG was not changed.' }
     Write-Warning "No items discovered. Check host connectivity and credentials."
     return
 }
+if ($PlanOutputPath) { Export-DiscoveryRunnerPlan -Plan $plan -Path $PlanOutputPath }
 
 # ==============================================================================
 # STEP 4: Show the plan
@@ -288,6 +304,14 @@ if ($choice -eq '7') {
     $actionsToRun = @($choice)
 }
 
+if ($choice -in @('1', '7')) {
+    foreach ($hypervTarget in $HypervHosts) {
+        if (-not $coveredTargets.ContainsKey($hypervTarget)) {
+            throw "Hyper-V discovery did not cover '$hypervTarget'; WUG was not changed."
+        }
+    }
+}
+
 foreach ($currentChoice in $actionsToRun) {
 switch ($currentChoice) {
     '1' {
@@ -299,145 +323,158 @@ switch ($currentChoice) {
             else { Import-Module WhatsUpGoldPS -ErrorAction Stop }
         }
         catch {
-            Write-Error "Could not load WhatsUpGoldPS module. Is it installed? $_"
-            return
+            throw "Could not load WhatsUpGoldPS module. Is it installed? $_"
         }
         # Dot-source internal helper so scripts can call Get-WUGAPIResponse directly
         $apiResponsePath = Join-Path $PSScriptRoot '..\..\functions\Get-WUGAPIResponse.ps1'
         if (Test-Path $apiResponsePath) { . $apiResponsePath }
 
-        if ($WUGCredential) {
-            Connect-WUGServer -serverUri $WUGServer -Credential $WUGCredential -IgnoreSSLErrors
-        }
-        else {
-            Connect-WUGServer -AutoConnect -IgnoreSSLErrors
+        if (-not (Connect-WUGDiscoveryServer -WUGServer $WUGServer -WUGCredential $WUGCredential -NonInteractive:$NonInteractive -ErrorAction Stop)) {
+            throw 'Could not connect to WhatsUp Gold.'
         }
 
         $credentialName = "HyperV Windows - $($HypervCred.UserName)"
-        $windowsCredential = @(Get-WUGCredential -Type windows -SearchValue $credentialName -View basic -ErrorAction Stop) |
-            Where-Object { $_.name -eq $credentialName } | Select-Object -First 1
-        if (-not $windowsCredential) {
-            $windowsCredential = Add-WUGCredential -Name $credentialName -Type windows `
-                -WindowsUser $HypervCred.UserName -WindowsPassword $HypervCred.GetNetworkCredential().Password -ErrorAction Stop
+        $credentials = @(Get-WUGCredential -Type windows -SearchValue $credentialName -View basic -ErrorAction Stop |
+            Where-Object { $_.name -eq $credentialName })
+        if ($credentials.Count -gt 1) { throw "Multiple Windows credentials are named '$credentialName'." }
+        if ($credentials.Count) {
+            $windowsCredentialId = $credentials[0].id
+        } else {
+            $createdCredential = Add-WUGCredential -Name $credentialName -Type windows `
+                -WindowsUser $HypervCred.UserName -WindowsPassword $HypervCred.GetNetworkCredential().Password -Confirm:$false -ErrorAction Stop
+            if (-not $createdCredential -or $createdCredential.errors -or $createdCredential.messages) {
+                throw "Hyper-V Windows credential creation did not succeed for '$credentialName'."
+            }
+            $windowsCredentialId = if ($createdCredential.idMap) { ($createdCredential.idMap | Select-Object -First 1).resultId } else { $createdCredential.id }
         }
-        $windowsCredentialId = $windowsCredential.id
-        if (-not $windowsCredentialId) { throw 'Hyper-V Windows credential returned no WUG credential ID.' }
+        if (-not $windowsCredentialId -or [int]$windowsCredentialId -le 0) { throw 'Hyper-V Windows credential returned no WUG credential ID.' }
 
-        Write-Host ""
-        Write-Host "Creating devices in WUG..." -ForegroundColor Cyan
+        $libraryResult = Invoke-WUGDiscoverySync -Plan $plan -LibraryOnly -StrictLibrary -Confirm:$false -ErrorAction Stop
+        if (-not $libraryResult -or $libraryResult.Failed) { throw 'Hyper-V monitor library synchronization failed; no devices were changed.' }
+        $activeMap = Get-WUGMonitorLibraryMap -Type active -AsObject -RejectDuplicateNames
+        $perfMap = Get-WUGMonitorLibraryMap -Type performance -AsObject -RejectDuplicateNames
+        foreach ($item in $plan) {
+            $params = $item.MonitorParams
+            $map = if ($item.ItemType -eq 'ActiveMonitor') { $activeMap } elseif ($item.ItemType -eq 'PerformanceMonitor') { $perfMap } else { throw "Unsupported Hyper-V item type '$($item.ItemType)'." }
+            if (-not $map.ContainsKey($item.Name)) { throw "Hyper-V monitor '$($item.Name)' is missing from the library." }
+            $expected = @{}
+            if ($item.ItemType -eq 'ActiveMonitor' -and $item.MonitorType -eq 'Service') {
+                $fields = @{ ServiceInternalName = 'NTSERVICE:ServiceInternalName'; ServiceDisplayName = 'NTSERVICE:ServiceDisplayName'; ServiceRestartOnFailure = 'NTSERVICE:RestartOnFailure' }
+            } elseif ($item.ItemType -eq 'ActiveMonitor' -and $item.MonitorType -eq 'PowerShell') {
+                $fields = @{ PowerShellScriptText = 'PowerShell:ScriptText'; PowerShellScriptTimeout = 'PowerShell:ScriptTimeout'; PowerShellScriptImpersonateFlag = 'PowerShell:ScriptImpersonateFlag' }
+                $expected['PowerShell:ScriptType'] = '2'
+            } elseif ($item.ItemType -eq 'PerformanceMonitor' -and $item.MonitorType -eq 'PowerShell') {
+                $fields = @{ ScriptText = 'Script:ScriptText'; ScriptTimeout = 'Script:ScriptTimeout'; ScriptImpersonateFlag = 'Script:ScriptImpersonateFlag' }
+                $expected['Script:ScriptType'] = '2'
+            } elseif ($item.ItemType -eq 'PerformanceMonitor' -and $item.MonitorType -eq 'WmiFormatted') {
+                $fields = @{ WmiFormattedRelativePath = 'WMI:Counter-RelativePath'; WmiFormattedPropertyName = 'WMI:Counter-PropertyName'; WmiFormattedDisplayname = 'WMI:Counter-Displayname'; WmiFormattedInstanceName = 'WMI:Counter-InstanceName'; WmiFormattedTimeout = 'WMI:Counter-Timeout'; WmiFormattedDeviceAddress = 'Device:Address' }
+            } else { throw "Unsupported Hyper-V monitor type '$($item.MonitorType)' for '$($item.Name)'." }
+            foreach ($field in $fields.Keys) {
+                if ($params.ContainsKey($field)) { $expected[$fields[$field]] = [string]$params[$field] }
+                elseif ($field -eq 'WmiFormattedDeviceAddress') { $expected[$fields[$field]] = '' }
+                else { throw "Hyper-V monitor '$($item.Name)' is missing '$field'." }
+            }
+            $monitor = $map[$item.Name]
+            $monitorId = if ($monitor.monitorId) { $monitor.monitorId } else { $monitor.id }
+            if (-not $monitorId -or [int]$monitorId -le 0) { throw "Hyper-V monitor '$($item.Name)' has no valid library ID." }
+            foreach ($name in $expected.Keys) {
+                $bag = @($monitor.propertyBags | Where-Object { $_.name -eq $name })
+                if ($bag.Count -ne 1 -or [string]$bag[0].value -cne [string]$expected[$name]) {
+                    throw "Hyper-V monitor '$($item.Name)' has a missing or different $name property; no devices were changed."
+                }
+            }
+        }
 
         $wugDeviceMap = @{}
-        $devicesCreated = 0
-        $devicesFound   = 0
-
+        $matchedIds = @{}
+        $newKeys = [System.Collections.Generic.List[string]]::new()
         foreach ($key in $devicePlan.Keys) {
             $dev = $devicePlan[$key]
-            $addIP = $null
-            if ($dev.Type -eq 'Host') { $addIP = $dev.IP }
-            elseif ($dev.Type -eq 'VM' -and $dev.IP) { $addIP = $dev.IP }
-            else { continue }
-            if (-not $addIP) { continue }
-
-            $existingDevice = $null
-            $searchResults = @(Get-WUGDevice -SearchValue $addIP -View basic -ErrorAction Stop)
-            $deviceMatches = @($searchResults | Where-Object {
-                $_.networkAddress -eq $addIP -or $_.hostName -eq $addIP
-            })
-            if ($deviceMatches.Count -eq 0) {
-                $deviceMatches = @(Get-WUGDevice -SearchValue $dev.Name -View basic -ErrorAction Stop |
-                    Where-Object { $_.hostName -eq $dev.Name -or $_.name -eq $dev.Name })
-            }
-            if ($deviceMatches.Count -gt 1) { throw "Multiple WUG devices match '$($dev.Name)'; resolve the duplicate identities before pushing." }
-            if ($deviceMatches.Count -eq 1) { $existingDevice = $deviceMatches[0] }
-
-            if ($existingDevice) {
-                $wugDeviceMap[$key] = $existingDevice.id
-                $devicesFound++
-                Write-Host "  Found: $($existingDevice.name) (ID: $($existingDevice.id)) [$($dev.Type)]" -ForegroundColor Green
-            }
-            else {
-                Write-Host "  Adding $addIP ($($dev.Name)) [$($dev.Type)]..." -ForegroundColor Yellow
-                try {
-                    Add-WUGDevice -IpOrName $addIP -GroupId 0 | Out-Null
-                    Start-Sleep -Seconds 2
-                    $newDevice = @(Get-WUGDevice -SearchValue $addIP) | Select-Object -First 1
-                    if ($newDevice) {
-                        $wugDeviceMap[$key] = $newDevice.id
-                        $devicesCreated++
-                        Write-Host "  Added: $($newDevice.displayName) (ID: $($newDevice.id))" -ForegroundColor Green
+            if ($dev.Type -eq 'VM' -and -not $dev.IP) { continue }
+            if (-not $dev.IP -or -not $dev.Name) { throw "Hyper-V device '$key' has no usable identity." }
+            $matches = @{}
+            foreach ($term in @($dev.IP, $dev.Name) | Select-Object -Unique) {
+                foreach ($candidate in @(Get-WUGDevice -SearchValue $term -View basic -ErrorAction Stop)) {
+                    if ($candidate.address -eq $dev.IP -or $candidate.networkAddress -eq $dev.IP -or
+                        $candidate.hostName -eq $dev.IP -or $candidate.hostName -eq $dev.Name -or $candidate.displayName -eq $dev.Name) {
+                        if (-not $candidate.id -or [int]$candidate.id -le 0) { throw "WUG returned an invalid device ID for '$($dev.Name)'." }
+                        $matches[[string]$candidate.id] = $candidate
                     }
-                    else { throw "Added '$addIP' but could not find it in WUG." }
                 }
-                catch { throw "Failed to resolve new device '$addIP': $_" }
+            }
+            if ($matches.Count -gt 1) { throw "Multiple WUG devices match '$($dev.Name)'." }
+            if ($matches.Count) {
+                $id = [int]@($matches.Keys)[0]
+                if ($matchedIds.ContainsKey([string]$id)) { throw "Hyper-V devices '$key' and '$($matchedIds[[string]$id])' resolve to the same WUG device." }
+                $matchedIds[[string]$id] = $key
+                $wugDeviceMap[$key] = $id
+            } else {
+                $ip = $null
+                if (-not [Net.IPAddress]::TryParse([string]$dev.IP, [ref]$ip) -or $ip.AddressFamily -ne [Net.Sockets.AddressFamily]::InterNetwork) {
+                    throw "Hyper-V target '$($dev.IP)' is not in WUG; add hostname targets before discovery."
+                }
+                $newKeys.Add($key)
             }
         }
-
-        # Clustered no-IP VMs keep the same assignment host when ownership changes.
         foreach ($key in $devicePlan.Keys) {
             $dev = $devicePlan[$key]
-            if ($dev.Type -eq 'VM' -and -not $dev.IP -and -not $wugDeviceMap.ContainsKey($key)) {
-                $monitorHost = if ($dev.MonitorHost) { $dev.MonitorHost } else { $dev.ParentHost }
-                $parentKey = "host:$monitorHost"
-                if (-not $wugDeviceMap.ContainsKey($parentKey) -and $dev.MonitorHost) {
-                    $anchor = @(Get-WUGDevice -SearchValue $monitorHost -View basic -ErrorAction Stop |
-                        Where-Object { $_.hostName -eq $monitorHost -or $_.name -eq $monitorHost })
-                    if ($anchor.Count -ne 1) { throw "Cannot uniquely resolve the WUG monitor anchor '$monitorHost' for clustered VM '$($dev.Name)'." }
-                    $wugDeviceMap[$parentKey] = $anchor[0].id
-                }
-                if ($wugDeviceMap.ContainsKey($parentKey)) {
-                    $wugDeviceMap[$key] = $wugDeviceMap[$parentKey]
-                    Write-Host "  $($dev.Name) (VM, no IP) -> monitor host $monitorHost" -ForegroundColor DarkGray
-                }
-                else {
-                    Write-Warning "No WUG device for VM '$($dev.Name)' — parent host '$($dev.ParentHost)' not found."
-                }
-            }
+            if ($dev.Type -ne 'VM' -or $dev.IP) { continue }
+            $monitorHost = if ($dev.MonitorHost) { $dev.MonitorHost } else { $dev.ParentHost }
+            $parentKey = "host:$monitorHost"
+            if (-not $devicePlan.Contains($parentKey)) { throw "Hyper-V monitor anchor '$monitorHost' for '$($dev.Name)' was not discovered." }
         }
-
-        Write-Host ""
-        Write-Host "Devices: $devicesCreated created, $devicesFound existing" -ForegroundColor Cyan
-
-        foreach ($wugId in @($wugDeviceMap.Values | Select-Object -Unique)) {
-            $assignedCredentials = @(Get-WUGDeviceCredential -DeviceId $wugId -Type windows -View basic -ErrorAction Stop)
-            if (-not @($assignedCredentials | Where-Object { $_.id -eq $windowsCredentialId }).Count) {
-                $confirmation = Set-WUGDeviceCredential -DeviceId $wugId -CredentialId $windowsCredentialId -Assign -ErrorAction Stop
-                if (-not $confirmation.success -and -not $confirmation.data.success) {
-                    throw "Windows credential assignment was not confirmed for device $wugId."
-                }
-            }
+        foreach ($key in $newKeys) {
+            $dev = $devicePlan[$key]
+            $activeNames = @($dev.Items | Where-Object { $_.ItemType -eq 'ActiveMonitor' } | ForEach-Object { $_.Name } | Select-Object -Unique)
+            $perfNames = @($dev.Items | Where-Object { $_.ItemType -eq 'PerformanceMonitor' } | ForEach-Object { $_.Name } | Select-Object -Unique)
+            $splat = @{ displayName = $dev.Name; DeviceAddress = $dev.IP; Hostname = $dev.Name; Brand = 'Hyper-V'; CredentialWindows = $credentialName; NoDefaultActiveMonitor = $true }
+            if ($activeNames.Count) { $splat.ActiveMonitors = $activeNames }
+            if ($perfNames.Count) { $splat.PerformanceMonitors = $perfNames }
+            $created = Add-WUGDeviceTemplate @splat -Confirm:$false -ErrorAction Stop
+            if (-not $created -or $created.errors -or $created.messages) { throw "Device template failed for '$($dev.Name)'." }
+            $id = if ($created.idMap) { ($created.idMap | Select-Object -First 1).resultId } else { $created.resultId }
+            if (-not $id -or [int]$id -le 0 -or $matchedIds.ContainsKey([string]$id)) { throw "Device template returned an invalid or duplicate ID for '$($dev.Name)'." }
+            $matchedIds[[string]$id] = $key
+            $wugDeviceMap[$key] = [int]$id
         }
-
         foreach ($key in $devicePlan.Keys) {
-            if (-not $wugDeviceMap.ContainsKey($key)) { continue }
-            $wugId = $wugDeviceMap[$key]
-            foreach ($item in $devicePlan[$key].Items) {
-                $item.DeviceId = $wugId
-                $dev = $devicePlan[$key]
-                if ($dev.Type -eq 'VM' -and -not $dev.IP) {
-                    # The VM's monitors run on its host, but its inventory must not overwrite the host's.
-                    $item.Attributes = @{}
-                }
+            $dev = $devicePlan[$key]
+            if ($dev.Type -eq 'VM' -and -not $dev.IP) {
+                $monitorHost = if ($dev.MonitorHost) { $dev.MonitorHost } else { $dev.ParentHost }
+                $wugDeviceMap[$key] = $wugDeviceMap["host:$monitorHost"]
+            }
+            if (-not $wugDeviceMap[$key]) { throw "Hyper-V device '$key' has no WUG assignment target." }
+        }
+        foreach ($wugId in @($wugDeviceMap.Values | Select-Object -Unique)) {
+            $assigned = @(Get-WUGDeviceCredential -DeviceId $wugId -Type windows -View basic -ErrorAction Stop)
+            if (-not @($assigned | Where-Object { $_.id -eq $windowsCredentialId }).Count) {
+                $null = Set-WUGDeviceCredential -DeviceId $wugId -CredentialId $windowsCredentialId -Assign -Confirm:$false -ErrorAction Stop
+                $assigned = @(Get-WUGDeviceCredential -DeviceId $wugId -Type windows -View basic -ErrorAction Stop)
+                if (-not @($assigned | Where-Object { $_.id -eq $windowsCredentialId }).Count) { throw "Windows credential assignment was not verified for device $wugId." }
             }
         }
-
-        Write-Host ""
-        Write-Host "Syncing monitors..." -ForegroundColor Cyan
-
-        $result = Invoke-WUGDiscoverySync -Plan $plan `
-            -PollingIntervalSeconds 300 `
-            -PerfPollingIntervalMinutes 5
-
-        Write-Host ""
-        Write-Host "Sync results:" -ForegroundColor Cyan
-        Write-Host "  Devices in WUG:              $(@($wugDeviceMap.Values | Select-Object -Unique).Count)" -ForegroundColor White
-        Write-Host "  Active monitors created:      $($result.ActiveCreated)" -ForegroundColor White
-        Write-Host "  Performance monitors created: $($result.PerfCreated)" -ForegroundColor White
-        Write-Host "  Assigned to devices:          $($result.Assigned)" -ForegroundColor White
-        Write-Host "  Skipped (already exist):      $($result.Skipped)" -ForegroundColor White
-        Write-Host "  Attributes set:               $($result.AttrsUpdated)" -ForegroundColor White
-        Write-Host "  Attributes unchanged/failed:  $($result.AttrsUnchanged) / $($result.AttrsFailed)" -ForegroundColor White
-        if ($result.Failed -gt 0) {
-            throw "Hyper-V synchronization failed for $($result.Failed) operation(s). Review the warnings above."
+        foreach ($key in $devicePlan.Keys) {
+            foreach ($item in $devicePlan[$key].Items) {
+                $item.DeviceId = $wugDeviceMap[$key]
+                if ($devicePlan[$key].Type -eq 'VM' -and -not $devicePlan[$key].IP) { $item.Attributes = @{} }
+            }
+        }
+        $result = Invoke-WUGDiscoverySync -Plan $plan -AssignmentsOnly -StrictLibrary `
+            -PollingIntervalSeconds 300 -PerfPollingIntervalMinutes 5 -Confirm:$false -ErrorAction Stop
+        if (-not $result -or $result.Failed) { throw 'Hyper-V monitor synchronization failed; WUG may have been partially updated.' }
+        foreach ($wugId in @($wugDeviceMap.Values | Select-Object -Unique)) {
+            foreach ($type in @('active', 'performance')) {
+                $itemType = if ($type -eq 'active') { 'ActiveMonitor' } else { 'PerformanceMonitor' }
+                $map = if ($type -eq 'active') { $activeMap } else { $perfMap }
+                $ids = @(@(foreach ($item in @($plan | Where-Object { $_.DeviceId -eq $wugId -and $_.ItemType -eq $itemType })) {
+                    $monitor = $map[$item.Name]
+                    if ($monitor.monitorId) { [int]$monitor.monitorId } else { [int]$monitor.id }
+                }) | Select-Object -Unique)
+                if ($ids.Count) {
+                    $verified = Sync-WUGDiscoveryMonitorAssignments -DeviceId $wugId -Type $type -MonitorId $ids -VerifyOnly
+                    if (-not $verified -or $verified.Failed -or $verified.Skipped -ne $ids.Count) { throw "Hyper-V $type assignments were not verified for device $wugId." }
+                }
+            }
         }
         Write-Host ""
         Write-Host "Done! Monitors pushed to WhatsUp Gold." -ForegroundColor Green
@@ -808,7 +845,7 @@ switch ($currentChoice) {
                 "${env:ProgramFiles(x86)}\Ipswitch\WhatsUp\Html\NmConsole"
                 "${env:ProgramFiles}\Ipswitch\WhatsUp\Html\NmConsole"
             )
-            $nmConsolePath = $nmConsolePaths | Where-Object { Test-Path $_ } | Select-Object -First 1
+            $nmConsolePath = if (-not $SkipDashboardDeployment) { $nmConsolePaths | Where-Object { Test-Path $_ } | Select-Object -First 1 }
             if ($nmConsolePath) {
                 $wugDashDir = Join-Path $nmConsolePath 'dashboards'
                 if (-not (Test-Path $wugDashDir)) { New-Item -ItemType Directory -Path $wugDashDir -Force | Out-Null }
@@ -824,7 +861,7 @@ switch ($currentChoice) {
                 }
                 Deploy-DashboardWebConfig -Path $wugDashDir
             }
-            else {
+            elseif (-not $SkipDashboardDeployment) {
                 Write-Host ""
                 Write-Host "WUG NmConsole directory not found locally." -ForegroundColor Yellow
                 Write-Host "Copy the file to your WUG server:" -ForegroundColor Yellow
@@ -844,8 +881,8 @@ Write-Host "Re-run anytime to discover new Hyper-V hosts/VMs." -ForegroundColor 
 # SIG # Begin signature block
 # MIImiAYJKoZIhvcNAQcCoIImeTCCJnUCAQExDzANBglghkgBZQMEAgEFADB5Bgor
 # BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCA4oGeMW3Lkxetr
-# VzEdI7qJ/JnU/kMGSfPP3YZRSMbn/KCCH5owggWNMIIEdaADAgECAhAOmxiO+dAt
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCAQE03mIF9EyWUr
+# QLEOaYBY7j5o4Y0IoLHCqfBL32P46KCCH5owggWNMIIEdaADAgECAhAOmxiO+dAt
 # 5+/bUOIIQBhaMA0GCSqGSIb3DQEBDAUAMGUxCzAJBgNVBAYTAlVTMRUwEwYDVQQK
 # EwxEaWdpQ2VydCBJbmMxGTAXBgNVBAsTEHd3dy5kaWdpY2VydC5jb20xJDAiBgNV
 # BAMTG0RpZ2lDZXJ0IEFzc3VyZWQgSUQgUm9vdCBDQTAeFw0yMjA4MDEwMDAwMDBa
@@ -1018,34 +1055,34 @@ Write-Host "Re-run anytime to discover new Hyper-V hosts/VMs." -ForegroundColor 
 # Z28gTGltaXRlZDErMCkGA1UEAxMiU2VjdGlnbyBQdWJsaWMgQ29kZSBTaWduaW5n
 # IENBIFIzNgIQB5zg5NEUf4XNOXPPdi036zANBglghkgBZQMEAgEFAKCBhDAYBgor
 # BgEEAYI3AgEMMQowCKACgAChAoAAMBkGCSqGSIb3DQEJAzEMBgorBgEEAYI3AgEE
-# MBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCAB
-# dgCazl+ixyN0IrydNICn8LVLLC6Gtuc/2+2lBPSzKTANBgkqhkiG9w0BAQEFAASC
-# AgBtTifdC5wEMmjOUCG99EqiuT9Zk+W7enbCtORfLRR5P66cKDk+iWvzCTUzZQh5
-# qs6fk3kDYkMDi2ZXJ+RHg3iBVJ8EH88fFhtzK3frszDOgvlRATY99cxOLOaShYOb
-# /lp0GosCIjWhlSqISNqQIjVhReDm8Ohh0OBepbp90H/WHLf8r9/C6UWqm6PgvQm+
-# DkkSPcfmVgNqW13ygIssfig+CrVhs33zpfXODNXyIqFwfl0YiSvKEJTTDYYmSI8j
-# 7HO8W9Nd/OxpNV0w8HKvpHYDhvt12vhKhz5WdYIaLvWzRg52fBu9a2oUiF9SgjEu
-# NxW7Gw6RsITLcpZ8+1y63pEA3jLdHqPh03UrnVcWNr62ZqM3So7GmPvD8f7IbB8O
-# yXU117owW0Wa9SFo2hho1/7z+Ne4CoUCVIjDysaeIJZXtwCYSEOz4aqW3HDBOlRj
-# Y69ICgSKYz6Y/UQDuzWN8QjWGhRIRO1m82fTDss1dh4nqCyPx+rDvT3+H+l88YdP
-# FZMv6luyxapwbEkLq/233RVma46kynKnQ0GuNbRrq1R4NBywOZ/stqho1De7QlaB
-# DAkU+UBQt5O5GbTSjJrYcIWQFA0F1WsfTBOlPAQ17dyfJxuYHXWGnyRkPelSTrq2
-# ZxnTnXIJhoGK/0kHMJaDz4GUs+Fj3YWsEdm9tQk0KMe3PqGCAyYwggMiBgkqhkiG
+# MBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCAE
+# mkVv9ZDQ337SQb4VNvdf/t9rBSJCJ6QOQ23+UbCqCDANBgkqhkiG9w0BAQEFAASC
+# AgA5C2Lbcpizr3dq5wkd7iYLuTjZ1Qm2vBB2Qq5LnXBBgEmnKMtdiuPS+Leqn+YI
+# 9nv7GLuzcBPxmzi1GtaVydsKVXS/aboABed5qNGOwPjbHwsDRUc4Tu9fx7ntiTfz
+# ZB2Zd/Z720uhAAByD3B53Z2hk8Ym4Vl47hr0asUS/KS0szZT2v+O/jxC3e/KBpRE
+# cgrb0DBHWAzOZ8o5jeGAHRHLdKPSwW88WbTN2UKueuFey4X8qKu+QOXZi2nqyvIX
+# 59wnO63cfXN/Y2ohzX+G4aU93BEuwpHhOHodSQwvKlj4teB3Gwx113chUWwTJO8r
+# kf24uXZ+zLLeDHaM2hm+b3nQUBfla6uk9WbYmku+wZpK6Q/368vJTJ3A8m4k6g7M
+# PxlvTbH/NrY2WoD2eZzCeoQ+ODfB9GByidu4HeNFS5zvtZ/4fPN9RvrVfOAV+QZN
+# zKQzPrpI0hsXsI9vuwPfQaZ5kZOw/8KDAoh+KHreeKKaZGXMtsl14Tzk+wbMBmMC
+# urtAMrS/dOjaEJPjbDelml8EtGzNzH797Ati0yDAfU/J4BDRU5RLO8mV6H0mIgwA
+# b2DwtPZnBhcXsKMSRpixxiaB/7bKREVrhq0mIB69IkABwFu9h7AntXAOjttyDJsd
+# HJcTy6pSi53oEgvoqLS11D9mA+I3kL9HJcy8zsMEA23Lr6GCAyYwggMiBgkqhkiG
 # 9w0BCQYxggMTMIIDDwIBATB9MGkxCzAJBgNVBAYTAlVTMRcwFQYDVQQKEw5EaWdp
 # Q2VydCwgSW5jLjFBMD8GA1UEAxM4RGlnaUNlcnQgVHJ1c3RlZCBHNCBUaW1lU3Rh
 # bXBpbmcgUlNBNDA5NiBTSEEyNTYgMjAyNSBDQTECEAhP3DNPfkVO28MPj/mSGDUw
 # DQYJYIZIAWUDBAIBBQCgaTAYBgkqhkiG9w0BCQMxCwYJKoZIhvcNAQcBMBwGCSqG
-# SIb3DQEJBTEPFw0yNjExMTQwMjQxMDJaMC8GCSqGSIb3DQEJBDEiBCD+cRBVkxFu
-# 056zmYLkdE3PhvNbjpHQu54tIuLpzqm0ZTANBgkqhkiG9w0BAQEFAASCAgB7TAM4
-# /YGyaCtrcLdzO6+WRKUXDa9PY5Q4/rZDyN/O44TPflJccE2kJcmxBby2KW/JtNPd
-# WmbX1DjsQEvvdNffPEhCbIyHxKWeQn+fO7oAfnFfZnP/1wdOdOMEVnY3Jjg0Amfx
-# 9a2lTLBRYlEDk+Lig9ItXwZ4dAXfpuqs254xjFajn1E5vUQTEaXxOC/G1LY49sWG
-# BygO8mM+sYBvOEZ7GGYngGBkS997o8Mnx0NIZFpnLrpzl/7Lm1o5xZcjG7avnHND
-# 3X5ROa9MiHzReLOlTCrXyAJ+9NxILeLf7i/ai8WGw6TWVxffSGqEhHLmrRQHosDv
-# 5t0T8sF2N5NkCGFLIiUrIitX1tqL1Rsbqzb/8D017UoVG9a1W88TOZhQaowBI/wp
-# idPmBdksxMBx/fso2PLjQifRykyZgJW0HJy7zfEtetAENTPPu3BN4UZbg3evAYj9
-# s68iZNlFhnIzyZuw5Dj5tUKpap8BSJrhoCBrOIKQAUAFW4RreTbuMa94BJ1+U+2v
-# F61gtYIaloiujI/BVbJgJgsqVXJm7wK03iv52Va+ClY5XSc1XPAcEm1hLUmWgAy7
-# jrKy0aJ6jpAiZdno8leo0qc3VgyTG5c7Leude+dAAn9zs6o5OJ5QYRoPjfZrzyzT
-# mM+1CW5eQ2b1BsPR96E0scIi1LgUo1XV2ouH/A==
+# SIb3DQEJBTEPFw0yNjEyMDEwMDQwMTVaMC8GCSqGSIb3DQEJBDEiBCCfnywpwOoY
+# qQkR4vUugPe4r1DwMAdgNwfU0Lc6DwvMEDANBgkqhkiG9w0BAQEFAASCAgCQytl8
+# dT7YsvzV4jOztR3G7DMEePFsSUI8ncw14dZzQmJwQOtBdAM8vITQSPuVjNjNduo2
+# I4wDEKL9qAv5dhiXVZNOiydqrLK9JzyNcd1Nv8jXFdeLUppAybKAFGK4P1cG475K
+# 4GXm64ivVehFdj/0Ag4Gh/ufhTDvpJR4CUHBYM0hUnfUSgZpnWa6/LNfTsN2Dhcr
+# 5MGkSLC4xSpsTO30Bcunl/U99TBVyknfnmznLSHPfk9qenF7t+63eaTU+LsSOUi8
+# CC/tL0+B9vceRRUaSKFm1rZIz7l4CUX2ARsI1nPlw168a3/DuEHF23RICu3fgvdh
+# ihaWnha/OWmtUeWdRrz38SLvbomOB1U9Cgz12MgobNjYhEadRBEBF2iOQFA0GfUb
+# IQ/IaRjtPi2OKWtoM09OvKCxgnRhMqa80u3GXK5An4I48KFSjyLHMjrpdrfcf6fA
+# evYn9IWIQt6XkhyBp5hjs/Ur1MUTMhIp8VKma5570xxrLr8L6/HXSn1cGP1UaFGn
+# JuRe+bOIaynQgQSfiQ8OuQIldD7fgPaS0nkMTDJWU/2JTqPcJRYuWcuBavLpwW9i
+# 9afwyx0t7AL/pY/xW8TFR4GPb8cdaId1/w9a7AxKnjbkxdfW12sAouOvcjVaBm89
+# eUpgKjfjSof/pJDe0A3snPXvLEV1T6rtLR69Ng==
 # SIG # End signature block

@@ -94,6 +94,15 @@
 .PARAMETER OutputPath
     Output directory for exports and dashboards.
 
+.PARAMETER SkipDashboardDeployment
+    Do not copy the generated dashboard to a local WUG installation.
+
+.PARAMETER PlanOutputPath
+    Optionally validate monitor commands and export a CLIXML plan for the discovery runner.
+
+.PARAMETER RequireCompletePush
+    Require complete target and monitor validation, and fail on WUG synchronization errors.
+
 .PARAMETER NonInteractive
     Suppress prompts. Requires direct parameters or saved vault credentials.
 
@@ -152,6 +161,12 @@ param(
     [int]$PollingIntervalMinutes = 5,
 
     [string]$OutputPath,
+
+    [string]$PlanOutputPath,
+
+    [switch]$SkipDashboardDeployment,
+
+    [switch]$RequireCompletePush,
 
     [switch]$NonInteractive
 )
@@ -295,6 +310,14 @@ foreach ($metric in $script:GpuHostMetricDefs) {
     })
 }
 $script:GpuMonitorDefs = @($gpuMonitorList)
+
+function Get-NvidiaSmiMonitorParams {
+    param([hashtable]$Definition)
+    if ($Definition.Kind -eq 'Active') {
+        return @{ Description = $Definition.Description; SshCommand = $Definition.Command; SshExpectedOutput = $Definition.ExpectedOutput; SshContains = '1'; SshUseRegex = 'False'; SshEOLChars = 'None'; SshCredentialID = -1 }
+    }
+    return @{ Description = $Definition.Description; SshCommand = $Definition.Command; SshCommandType = 'SingleCommand'; SshUseCustomRegex = '0'; SshEOLChars = 'None'; SshCredentialID = '-1' }
+}
 
 function ConvertTo-NvidiaSmiDisplayValue {
     <#
@@ -826,6 +849,129 @@ function Write-NvidiaSmiValidationReport {
 # ============================================================================
 # WUG Push: SSH credential, devices, shared library monitors, assignments
 # ============================================================================
+function Push-NvidiaSmiCompletePlan {
+    [CmdletBinding(SupportsShouldProcess = $true)]
+    param(
+        [Parameter(Mandatory = $true)][System.Collections.IDictionary]$DevicePlan,
+        [Parameter(Mandatory = $true)][object[]]$Validation,
+        [Parameter(Mandatory = $true)][object[]]$Plan,
+        [Parameter(Mandatory = $true)][System.Collections.IDictionary]$SshSettings
+    )
+    Set-StrictMode -Off
+    if (-not $SshSettings.Password) { throw 'A password is required to validate the SSH credential that WUG will use; no WUG push was started.' }
+    foreach ($targetAddress in $Target) {
+        if (-not $DevicePlan.Contains($targetAddress)) { throw "NVIDIA discovery produced no plan for '$targetAddress'; no WUG push was started." }
+        $device = $DevicePlan[$targetAddress]
+        $definitions = @($script:GpuHealthDef)
+        if (-not $device.Contains('ScanError')) {
+            $definitions += @($script:GpuMonitorDefs | Where-Object { $null -eq $_.GpuIndex -or $_.GpuIndex -lt [int]$device.GpuCount })
+        }
+        foreach ($definition in $definitions) {
+            $results = @($Validation | Where-Object { $_.Host -eq $targetAddress -and $_.Monitor -eq $definition.MonitorName })
+            if ($results.Count -ne 1) { throw "NVIDIA validation is missing or ambiguous for '$($definition.MonitorName)' on '$targetAddress'; no WUG push was started." }
+            $status = $results[0].Status
+            if ($definition.Kind -eq 'Active') {
+                if ($status -notin @('Up', 'Down')) { throw "NVIDIA health validation failed on '${targetAddress}': $status; no WUG push was started." }
+            }
+            elseif ($status -eq 'NotReported') { continue }
+            elseif ($status -notin @('OK', 'Partial')) {
+                throw "NVIDIA validation failed for '$($definition.MonitorName)' on '${targetAddress}': $status; no WUG push was started."
+            }
+            if (-not @($Plan | Where-Object { $_.DeviceIP -eq $targetAddress -and $_.Name -eq $definition.MonitorName }).Count) {
+                throw "NVIDIA monitor '$($definition.MonitorName)' is missing from '$targetAddress'; no WUG push was started."
+            }
+        }
+    }
+    if (-not $PSCmdlet.ShouldProcess(($Target -join ', '), 'Sync NVIDIA devices, credentials, and monitors to WhatsUp Gold')) { return }
+    $repoRoot = Split-Path (Split-Path $scriptDir -Parent) -Parent
+    if (-not (Get-Command -Name 'Get-WUGDevice' -ErrorAction SilentlyContinue)) {
+        Import-Module (Join-Path $repoRoot 'WhatsUpGoldPS.psd1') -Force -ErrorAction Stop
+    }
+    if (-not (Connect-WUGDiscoveryServer -WUGServer $WUGServer -WUGCredential $WUGCredential -ErrorAction Stop)) { throw 'Could not connect to WhatsUp Gold.' }
+
+    $devices = @{}
+    foreach ($targetAddress in $Target) {
+        $match = Find-WUGDiscoveryDeviceMatch -Name $targetAddress -Address $targetAddress
+        if ($match.LookupFailed) { throw "WUG lookup failed for '$targetAddress': $($match.Error)" }
+        if ($match.Found -and -not $match.Device.id) { throw "WUG returned no device ID for '$targetAddress'." }
+        if (-not $match.Found -and $targetAddress -notmatch '^\d{1,3}(\.\d{1,3}){3}$') {
+            throw "'$targetAddress' is not in WUG and is not an IPv4 address; add it to WUG first."
+        }
+        $devices[$targetAddress] = $match.Device
+    }
+    $credentialName = "WhatsUpGoldPS NvidiaSmi SSH ($($SshSettings.Username))"
+    $matches = @(Get-WUGCredential -SearchValue $credentialName -Type ssh -View basic -ErrorAction Stop | Where-Object { $_.name -eq $credentialName })
+    if ($matches.Count -gt 1) { throw "More than one WUG credential is named '$credentialName'." }
+    $credential = if ($matches.Count) { $matches[0] } else {
+        Add-WUGCredential -Name $credentialName -Type ssh -SshUsername $SshSettings.Username -SshPassword $SshSettings.Password `
+            -SshPort ([string]$SshSettings.Port) -Confirm:$false -ErrorAction Stop
+    }
+    $credentialId = if ($credential.PSObject.Properties['resourceId']) { $credential.resourceId } else { $credential.id }
+    if (-not $credentialId) { throw "WUG returned no SSH credential ID for '$credentialName'." }
+
+    $library = Invoke-WUGDiscoverySync -Plan $Plan -LibraryOnly -Confirm:$false -ErrorAction Stop
+    if (-not $library -or $library.Failed) { throw 'NVIDIA monitor library synchronization failed; no devices were created or updated.' }
+    $activeMap = Get-WUGMonitorLibraryMap -Type active -AsObject
+    $perfMap = Get-WUGMonitorLibraryMap -Type performance -AsObject
+    foreach ($item in $Plan) {
+        $map = if ($item.ItemType -eq 'ActiveMonitor') { $activeMap } else { $perfMap }
+        $bagName = if ($item.ItemType -eq 'ActiveMonitor') { 'MonSSH:Command' } else { 'RdcSSH:Command' }
+        if (-not $map.ContainsKey($item.Name)) { throw "NVIDIA monitor '$($item.Name)' is missing from the WUG library." }
+        $bag = @($map[$item.Name].propertyBags | Where-Object { $_.name -eq $bagName }) | Select-Object -First 1
+        if (-not $bag -or [string]$bag.value -cne [string]$item.MonitorParams.SshCommand) {
+            throw "NVIDIA monitor '$($item.Name)' has a missing or different WUG command; update it before retrying."
+        }
+    }
+
+    $boundPlan = @()
+    $attributesSet = 0; $attributesUnchanged = 0
+    foreach ($targetAddress in $Target) {
+        $device = $devices[$targetAddress]
+        $items = @($Plan | Where-Object { $_.DeviceIP -eq $targetAddress })
+        if (-not $device) {
+            $splat = @{
+                displayName = $targetAddress; DeviceAddress = $targetAddress; Hostname = $targetAddress
+                PrimaryRole = 'Server'; NoDefaultActiveMonitor = $true; CredentialSsh = $credentialName
+                ActiveMonitors = @($items | Where-Object { $_.ItemType -eq 'ActiveMonitor' } | ForEach-Object { $_.Name } | Select-Object -Unique)
+            }
+            $perfNames = @($items | Where-Object { $_.ItemType -eq 'PerformanceMonitor' } | ForEach-Object { $_.Name } | Select-Object -Unique)
+            if ($perfNames.Count) { $splat.PerformanceMonitors = $perfNames; $splat.PerformanceMonitorPollingIntervalMinutes = $PollingIntervalMinutes }
+            $created = Add-WUGDeviceTemplate @splat -Confirm:$false -ErrorAction Stop
+            $id = if ($created.idMap) { ($created.idMap | Select-Object -First 1).resultId } else { $created.resultId }
+            if (-not $id) { throw "WUG did not return a device ID for '$targetAddress'." }
+            $device = [pscustomobject]@{ id = [int]$id }
+        }
+        $assigned = @(Get-WUGDeviceCredential -DeviceId $device.id -Type ssh -ErrorAction Stop)
+        if (-not @($assigned | Where-Object { $_.id -eq $credentialId -or $_.credentialId -eq $credentialId }).Count) {
+            $confirmation = Set-WUGDeviceCredential -DeviceId $device.id -CredentialId $credentialId -Assign -Confirm:$false -ErrorAction Stop
+            if (-not $confirmation -or -not $confirmation.success) { throw "WUG did not confirm SSH credential assignment on '$targetAddress'." }
+        }
+        foreach ($item in $items) {
+            $copy = $item.PSObject.Copy()
+            $copy.DeviceId = [int]$device.id
+            $boundPlan += $copy
+        }
+        if (-not $SkipDeviceAttributes) {
+            $deviceInfo = $DevicePlan[$targetAddress]
+            $facts = if ($deviceInfo.Contains('HostFacts')) { $deviceInfo.HostFacts } else { $null }
+            $osRole = Get-NvidiaSmiOSRoleName -HostFacts $facts
+            if ($osRole) { Set-WUGDiscoveryOSRoleIfUnset -DeviceId ([int]$device.id) -OSName $osRole -Confirm:$false -ErrorAction Stop }
+            $attributes = Get-NvidiaSmiDeviceAttributeMap -Device $deviceInfo -Prefix $AttributePrefix
+            $attributeResult = Sync-WUGDiscoveryDeviceAttributes -DeviceId ([int]$device.id) -Attributes $attributes -Confirm:$false -ErrorAction Stop
+            if (-not $attributeResult -or $attributeResult.Failed) { throw "NVIDIA attribute synchronization failed on '$targetAddress'." }
+            $attributesSet += $attributeResult.Updated; $attributesUnchanged += $attributeResult.Unchanged
+        }
+    }
+    $result = Invoke-WUGDiscoverySync -Plan $boundPlan -AssignmentsOnly -PerfPollingIntervalMinutes $PollingIntervalMinutes -Confirm:$false -ErrorAction Stop
+    if (-not $result -or $result.Failed) { throw "NVIDIA monitor synchronization failed: $($result.Failed) item(s)." }
+    return [pscustomobject]@{
+        Devices = $Target.Count; Created = $library.ActiveCreated + $library.PerfCreated; Updated = 0
+        Assigned = $result.Assigned; Skipped = $result.Skipped
+        NotValidated = @($Validation | Where-Object { $_.Status -eq 'NotReported' }).Count
+        AttributesSet = $attributesSet; AttributesUnchanged = $attributesUnchanged; OSRoleSet = 0; Failed = 0
+    }
+}
+
 function Push-NvidiaSmiToWUG {
     [CmdletBinding(SupportsShouldProcess = $true)]
     param(
@@ -1022,9 +1168,8 @@ function Push-NvidiaSmiToWUG {
         }
         elseif ($PSCmdlet.ShouldProcess($healthName, 'Create SSH active monitor in library')) {
             try {
-                $healthId = Add-WUGActiveMonitor -Type Ssh -Name $healthName -Description $script:GpuHealthDef.Description `
-                    -SshCommand $script:GpuHealthDef.Command -SshExpectedOutput $script:GpuHealthDef.ExpectedOutput `
-                    -SshContains '1' -SshUseRegex 'False' -SshEOLChars 'None' -SshCredentialID -1 -Confirm:$false -ErrorAction Stop
+                $monitorParams = Get-NvidiaSmiMonitorParams -Definition $script:GpuHealthDef
+                $healthId = Add-WUGActiveMonitor -Type Ssh -Name $healthName @monitorParams -Confirm:$false -ErrorAction Stop
                 if (-not $healthId) {
                     $refreshed = Get-WUGMonitorLibraryMap -Type active
                     if ($refreshed.ContainsKey($healthName)) { $healthId = $refreshed[$healthName] }
@@ -1102,9 +1247,8 @@ function Push-NvidiaSmiToWUG {
         }
         elseif ($PSCmdlet.ShouldProcess($monName, 'Create SSH performance monitor in library')) {
             try {
-                $created = Add-WUGPerformanceMonitor -Type Ssh -Name $monName -Description $def.Description `
-                    -SshCommand $def.Command -SshCommandType 'SingleCommand' -SshUseCustomRegex '0' `
-                    -SshEOLChars 'None' -SshCredentialID '-1' -Confirm:$false -ErrorAction Stop
+                $monitorParams = Get-NvidiaSmiMonitorParams -Definition $def
+                $created = Add-WUGPerformanceMonitor -Type Ssh -Name $monName @monitorParams -Confirm:$false -ErrorAction Stop
                 if ($created -and $created.Success) { $monitorId = $created.MonitorId }
                 if (-not $monitorId) {
                     $refreshed = Get-WUGMonitorLibraryMap -Type performance
@@ -1217,6 +1361,9 @@ foreach ($targetAddress in $Target) {
 
 if ($devicePlan.Count -eq 0) {
     Write-Warning 'No GPUs discovered on any target.'
+    if ($RequireCompletePush -and $Action -in @('PushToWUG', 'DashboardAndPush')) {
+        throw 'No NVIDIA inventory was discovered; no WUG push was started.'
+    }
     return
 }
 
@@ -1292,24 +1439,65 @@ else {
 }
 
 $validation = $null
+if ($PlanOutputPath -or ($RequireCompletePush -and $choice -in @('1', '7'))) {
+    $validationList = [System.Collections.Generic.List[object]]::new()
+    foreach ($targetAddress in @($devicePlan.Keys)) {
+        foreach ($v in @(Test-NvidiaSmiMonitorCommands -HostName $targetAddress -SshSettings $sshSettings -GpuCount ([int]$devicePlan[$targetAddress].GpuCount))) { $validationList.Add($v) }
+    }
+    $validation = @($validationList)
+    Write-NvidiaSmiValidationReport -Validation $validation
+    foreach ($targetAddress in @($devicePlan.Keys)) {
+        if (-not @($validation | Where-Object { $_.Host -eq $targetAddress -and $_.Status -in @('OK', 'Partial', 'Up', 'Down') }).Count) {
+            Write-Warning "No NVIDIA monitor commands passed validation on $targetAddress."
+        }
+    }
+    $runnerPlan = @(
+        foreach ($targetAddress in @($devicePlan.Keys)) {
+            $device = $devicePlan[$targetAddress]
+            foreach ($def in @($script:GpuHealthDef) + @($script:GpuMonitorDefs)) {
+                $statuses = if ($def.Kind -eq 'Active') { @('Up', 'Down') } else { @('OK', 'Partial') }
+                if (-not @($validation | Where-Object { $_.Host -eq $targetAddress -and $_.Monitor -eq $def.MonitorName -and $_.Status -in $statuses }).Count) { continue }
+                $monitorParams = Get-NvidiaSmiMonitorParams -Definition $def
+                $itemType = if ($def.Kind -eq 'Active') { 'ActiveMonitor' } else { 'PerformanceMonitor' }
+                $item = New-DiscoveredItem -Name $def.MonitorName -ItemType $itemType -MonitorType Ssh -MonitorParams $monitorParams `
+                    -UniqueKey "NvidiaSmi:${targetAddress}:$($def.MonitorName)" -Tags @('nvidia', 'ssh')
+                $item | Add-Member -NotePropertyName DeviceName -NotePropertyValue $device.Name
+                $item | Add-Member -NotePropertyName DeviceIP -NotePropertyValue $device.IP
+                $item | Add-Member -NotePropertyName ProviderName -NotePropertyValue 'NvidiaSmi'
+                if ($itemType -eq 'PerformanceMonitor') { $item | Add-Member -NotePropertyName PollingIntervalMinutes -NotePropertyValue $PollingIntervalMinutes }
+                $item
+            }
+        }
+    )
+    if ($PlanOutputPath) { Export-Clixml -InputObject $runnerPlan -LiteralPath $PlanOutputPath -Depth 10 -Encoding UTF8 }
+}
 foreach ($currentChoice in $actionsToRun) {
     switch ($currentChoice) {
         { $_ -in @('1', '8') } {
             Write-Host ''
             Write-Host 'Validating monitor commands over SSH...' -ForegroundColor Cyan
-            $validationList = [System.Collections.Generic.List[object]]::new()
-            foreach ($targetAddress in @($devicePlan.Keys)) {
-                foreach ($v in @(Test-NvidiaSmiMonitorCommands -HostName $targetAddress -SshSettings $sshSettings -GpuCount ([int]$devicePlan[$targetAddress].GpuCount))) { $validationList.Add($v) }
+            if ($null -eq $validation) {
+                $validationList = [System.Collections.Generic.List[object]]::new()
+                foreach ($targetAddress in @($devicePlan.Keys)) {
+                    foreach ($v in @(Test-NvidiaSmiMonitorCommands -HostName $targetAddress -SshSettings $sshSettings -GpuCount ([int]$devicePlan[$targetAddress].GpuCount))) { $validationList.Add($v) }
+                }
+                $validation = @($validationList)
+                Write-NvidiaSmiValidationReport -Validation $validation
             }
-            $validation = @($validationList)
-            Write-NvidiaSmiValidationReport -Validation $validation
             $usable = @($validation | Where-Object { $_.Status -in @('OK', 'Partial', 'Up', 'Down') }).Count
             Write-Host "  $usable of $($validation.Count) host/monitor combination(s) passed; only those will be created." -ForegroundColor Gray
         }
         '1' {
             Write-Host ''
             Write-Host 'Creating WUG SSH active/performance monitors...' -ForegroundColor Cyan
-            $result = Push-NvidiaSmiToWUG -DevicePlan $devicePlan -Validation $validation -SshSettings $sshSettings
+            $result = if ($RequireCompletePush) {
+                Push-NvidiaSmiCompletePlan -DevicePlan $devicePlan -Validation $validation -Plan $runnerPlan -SshSettings $sshSettings
+            }
+            else {
+                Push-NvidiaSmiToWUG -DevicePlan $devicePlan -Validation $validation -SshSettings $sshSettings
+            }
+            if (-not $result -and $WhatIfPreference) { continue }
+            if (-not $result) { throw 'NVIDIA push returned no result.' }
             Write-Host ''
             Write-Host 'WUG monitor sync complete!' -ForegroundColor Green
             Write-Host "  Devices processed       : $($result.Devices)" -ForegroundColor White
@@ -1317,10 +1505,15 @@ foreach ($currentChoice in $actionsToRun) {
             Write-Host "  Library monitors updated: $($result.Updated)" -ForegroundColor White
             Write-Host "  Assigned to devices     : $($result.Assigned)" -ForegroundColor White
             Write-Host "  Already assigned        : $($result.Skipped)" -ForegroundColor DarkGray
-            Write-Host "  Skipped (failed SSH validation): $($result.NotValidated)" -ForegroundColor DarkGray
+            if ($RequireCompletePush) {
+                Write-Host "  Skipped (not reported by GPU): $($result.NotValidated)" -ForegroundColor DarkGray
+            }
+            else {
+                Write-Host "  Skipped (failed SSH validation): $($result.NotValidated)" -ForegroundColor DarkGray
+            }
             if (-not $SkipDeviceAttributes) {
                 Write-Host "  Device attributes written: $($result.AttributesSet) (unchanged: $($result.AttributesUnchanged))" -ForegroundColor White
-                Write-Host "  OS roles set            : $($result.OSRoleSet)" -ForegroundColor White
+                if (-not $RequireCompletePush) { Write-Host "  OS roles set            : $($result.OSRoleSet)" -ForegroundColor White }
             }
             if ($result.Failed -gt 0) {
                 Write-Host "  Failed                  : $($result.Failed)" -ForegroundColor Red
@@ -1375,7 +1568,7 @@ foreach ($currentChoice in $actionsToRun) {
                 "${env:ProgramFiles(x86)}\Ipswitch\WhatsUp\Html\NmConsole"
                 "${env:ProgramFiles}\Ipswitch\WhatsUp\Html\NmConsole"
             )
-            $nmConsolePath = $nmConsolePaths | Where-Object { Test-Path $_ } | Select-Object -First 1
+            $nmConsolePath = if (-not $SkipDashboardDeployment) { $nmConsolePaths | Where-Object { Test-Path $_ } | Select-Object -First 1 }
             if ($nmConsolePath) {
                 $wugDashDir = Join-Path $nmConsolePath 'dashboards'
                 if (-not (Test-Path $wugDashDir)) {
@@ -1400,8 +1593,8 @@ foreach ($currentChoice in $actionsToRun) {
 # SIG # Begin signature block
 # MIImiAYJKoZIhvcNAQcCoIImeTCCJnUCAQExDzANBglghkgBZQMEAgEFADB5Bgor
 # BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCCw9sngfp5x9tqi
-# BGpM5wfAOl1vxkfXvYSe3n4uk62fBqCCH5owggWNMIIEdaADAgECAhAOmxiO+dAt
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCD5OzGrJdcdesW9
+# Z0ETktjV9XfxxsH2QRtFiqRuXlv9H6CCH5owggWNMIIEdaADAgECAhAOmxiO+dAt
 # 5+/bUOIIQBhaMA0GCSqGSIb3DQEBDAUAMGUxCzAJBgNVBAYTAlVTMRUwEwYDVQQK
 # EwxEaWdpQ2VydCBJbmMxGTAXBgNVBAsTEHd3dy5kaWdpY2VydC5jb20xJDAiBgNV
 # BAMTG0RpZ2lDZXJ0IEFzc3VyZWQgSUQgUm9vdCBDQTAeFw0yMjA4MDEwMDAwMDBa
@@ -1574,34 +1767,34 @@ foreach ($currentChoice in $actionsToRun) {
 # Z28gTGltaXRlZDErMCkGA1UEAxMiU2VjdGlnbyBQdWJsaWMgQ29kZSBTaWduaW5n
 # IENBIFIzNgIQB5zg5NEUf4XNOXPPdi036zANBglghkgBZQMEAgEFAKCBhDAYBgor
 # BgEEAYI3AgEMMQowCKACgAChAoAAMBkGCSqGSIb3DQEJAzEMBgorBgEEAYI3AgEE
-# MBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCCx
-# M8Vqc4OmIRq7TszhpquM5EApyopyFVALHmOeNbnIazANBgkqhkiG9w0BAQEFAASC
-# AgDAJidUjBKJaBMtx64Roo8G1WquT6v4PPPnFwyCGI3va9cmAQl0gTNnxxK7DUQl
-# 4MW4UUNXmEQ8xpNK7L2O4TV6yWnsMxkpr7sauJH6YvdTX99112SBMISNsr9gHbiE
-# Gdf/XiTuJR06/fWykxA6oMCuEEYtIK8l0vbzPCFV2nbp+rMx0y7TPyIQEjki4sQd
-# MlD2pYfiSYzLnS6U4poL7T0YHC93PP3xE4iAtIHv+hJaR1FbzAHd10XctJqgVEEp
-# W4DLi7AN/o+h2HcHlBe1RCzH0i3mefBdevpUu0SxqrkmxZfzz5sVgn5sb8jU7Z+A
-# Fxsoj2i1ofIDY2/Pzv9o3+hZlG3IxGlTU4Sz94XPo54qAev+W9h/qEYQlugw8j+n
-# 69Awm9JI63RFRRtIIrlLHr9iCxchBvOltTCXSj7fkv9X0QT+G+4a6SgUK3Q4S57I
-# FYxO9r+k+0BS7j+IC88y+hjd+oeWEOOZDa3bMWRMBSWPT5Sgs2+tcDVItaZco7Ev
-# 2ItivtM9H0/O8mpxJe64wuf++EpyJUPXvE7GLyyRj/bIz/nB5NAFkoQyo4eGcE2E
-# OTIfGEsNJ0bHdO4GnDMsCyL1o81bS/w6SYzKcpn9etBU2OpnsOcIutMLHfvr/qXb
-# pDl071vovcwHnLATujHLh/Lu+2U6taaq2SA5D9umpjuaH6GCAyYwggMiBgkqhkiG
+# MBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCD3
+# yDTs3EEd8iPSy8tPAO0iYZZLs6ZKx8nHfTMbhciV2zANBgkqhkiG9w0BAQEFAASC
+# AgAmemXdgFu7Kg2I97CjU79ouf/vMHXEPL/3v9cfVhcoIgCG2kjPmYYytGKSY3Ce
+# rjKwtbQAXR6c0Yqp5BiKw/KCIKVIHUNvvfQUsQCrhXJHyELxHWgA3NcJS3j2ekq/
+# Rm9+nWBtTSRb74z7hFvfJL44CyaRzXaUEKk/iJ4vNQJRxMDb0GQSR3pJ6ik6269d
+# r1392H2e5NcA8XtIgHLjeZt8C4KmK6eBn9I8buwHNBcgFAoG3fZ+Txu+Of2u39Eg
+# y+J5m+OCrcoOOlQk3MPClWbFWmOsU0TXzC15cWTrRx672GLWlG26spgfFRyclcJj
+# HM3CJ6Vpdr1DYeg1FecOgBe72mirkJqo/06STQEtMUycYYMVhLgnXSwJ7DK6c0aE
+# YCM4FLY5+nD/0YVp8OyfO80SUSYVHsyvhuBDndEhFcarXEoov5qr0SnwG8Ftm3JI
+# Ly0vl+l2ufq7/5+TuYyk+f/r0VcxkkUOrBK6m9RV56E9Oa2yrKFTLUcPctr8F1Rm
+# WbNVts1n0VZLdEiFe68r6OWSr0EWJ78qwcVg/k7sSu7nrvTk//T+TjKXAn7ddxlq
+# AkjlNdCE9SjF9f1oaUay8OSW1r9fOHqSQGo7zkst3nveLdyXQVPhEIoT0T0tMvLm
+# 4c+eyP3yjuybzNkhsXRIQinjB3A7DqiQmTYHLfIe6datEaGCAyYwggMiBgkqhkiG
 # 9w0BCQYxggMTMIIDDwIBATB9MGkxCzAJBgNVBAYTAlVTMRcwFQYDVQQKEw5EaWdp
 # Q2VydCwgSW5jLjFBMD8GA1UEAxM4RGlnaUNlcnQgVHJ1c3RlZCBHNCBUaW1lU3Rh
 # bXBpbmcgUlNBNDA5NiBTSEEyNTYgMjAyNSBDQTECEAhP3DNPfkVO28MPj/mSGDUw
 # DQYJYIZIAWUDBAIBBQCgaTAYBgkqhkiG9w0BCQMxCwYJKoZIhvcNAQcBMBwGCSqG
-# SIb3DQEJBTEPFw0yNjExMTMxMzA2NTJaMC8GCSqGSIb3DQEJBDEiBCBy/GVNYUZX
-# 0dwJBP7c7JXL9r9KEJJyfTOFU+O6ITTZZDANBgkqhkiG9w0BAQEFAASCAgB8jDkM
-# p0Vb/I9CYcevOFPUisk+i+Q/Slt4LOHaX2fBEvx+a06q05b6k7OENJboDl9RmSYX
-# tLt3Q9/ZGQX27tfxJe0jBcRgFiavTHbAb9TSqs91wENh6hMvQ/56fnUtzpHe38jV
-# +AoE3dAMH3uo/bAhTucj0Rc9BJRAKFiWx8n2OR2bogdq+PuebKxTN/i13gz/Cyzl
-# BniNRdDmLZRFLpIUshW2Dn5ATK0lZ935Be9e8wX/QZaNtQRquo8BZzPMoczxbiXf
-# AQpl16JqlV617oV+e3k2hdzmuN57wjJpS+t2Ls7TJEYtSmSvjpj6nk1oqvwG7N2G
-# /ANP5Y7AN3Tw3VGncdMBlILFkPUKMOkiV/99L3Tn8NIO/Y0jdr1fQPWgNZv5L0jL
-# 2OTnSNkgDzh7LPerYF1tyeFt9XikBISAehPnXlKfyPmj/zhPIkpcCvSkLhJgTtpd
-# a+EtGW/sMuB2IZhQtZ+EvwJ2AcsCoHS10Ba+M1Jl3CCnJ5xD3upN/t7YGSDGao1t
-# D3LFXfknJL4wCKYQ8uOC/I+67zR795Jx0WEKI9WbtQ1XDkocJg6e6hflaM2YDjiw
-# U/0vAIlLjVQr5/F/p8bQOJkkARGdlzQ3t/IRYuFN6Vs2FO/3EI9nV+/RApWjXcni
-# EI8Go8wPo12SVH2o2GTbdLDTGEVOW6Wn04iNMw==
+# SIb3DQEJBTEPFw0yNjEyMDEwMDQwMjhaMC8GCSqGSIb3DQEJBDEiBCCa7vIo7aCe
+# jaf3R3pl4RO1oLYj3cJhlwOXD/59utibUjANBgkqhkiG9w0BAQEFAASCAgAzreAC
+# KffGxFa2kTA4KolgvD51yx5kll2M7mtAUaeQC41qQi3ha7Q6WJvDg46FEGYQ56Y2
+# IxOiKSaXoA52jQJwB0fskgRbLe2O0XLMNz/UT4Y9YZaR6QTwnzTIb6FfdeEjJgSB
+# 4aHWpnIcKFAXVZtcVifaL4thVta3Oo2z8MpCo1E4Uq5tv9F37tZQdDvq/2CKOQCl
+# YvkraavUc5LHujoJ8FF9dUllcWGebwKZY0T35Ff5u5qyG6yvUbk2RV8WhR86mms2
+# 7EJk8+Oz3bI3L50YO6jjuMI1q86kGEZ4fdZ0qMyLrMvpLqf5cDlIa/G7Lba40dOD
+# V2d74h2BrTZQEfESSabxx/vgK/adkElDyoShSQ3CKye8YnzOfU76llUF/fFzrRL6
+# 7iAGdFekg+MpP9/SgFTx2l6qaGUk9Y1xFKAZ3/z0BLbwA9EGY96ugr8akOz7oeWm
+# ew+XUMMwVKCgilEDB5PyyPZZEYBgmZmaCQVVGqMt6eO7/Wxgn/2/yy2HeORMOXNs
+# joP7zabRXS+ANtNV2LCc6ba01p2g1EtQjdEadooIZRYKw4d0wxKNnX6k/D3nznq9
+# /ckRwwyWhHXhxkoRay2Je/BAxPTNKwFWPEpqE6svFpX5eslKdCMUPk0ki12mhuxS
+# DKPGC/anQZX3hBJ6PUQZmhy10IwUiFL7kXDdUg==
 # SIG # End signature block

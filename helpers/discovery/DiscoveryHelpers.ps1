@@ -70,6 +70,44 @@
 
 $script:DiscoveryProviders = @{}
 
+function Invoke-DiscoveryRestApi {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)][string]$Uri,
+        [PSCredential]$Credential,
+        [string]$BearerToken,
+        [bool]$IgnoreCertificateErrors = $false
+    )
+
+    $headers = @{}
+    if ($Credential) {
+        $pair = '{0}:{1}' -f $Credential.UserName, $Credential.GetNetworkCredential().Password
+        $headers.Authorization = 'Basic ' + [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($pair))
+        $pair = $null
+    }
+    elseif ($BearerToken) {
+        $headers.Authorization = "Bearer $BearerToken"
+    }
+    else {
+        throw 'A credential or bearer token is required for discovery.'
+    }
+
+    $parameters = @{ Uri = $Uri; Method = 'GET'; Headers = $headers; ErrorAction = 'Stop' }
+    $oldCallback = [Net.ServicePointManager]::ServerCertificateValidationCallback
+    try {
+        if ($IgnoreCertificateErrors) {
+            if ($PSVersionTable.PSVersion.Major -ge 6) { $parameters.SkipCertificateCheck = $true }
+            else { [Net.ServicePointManager]::ServerCertificateValidationCallback = { $true } }
+        }
+        Invoke-RestMethod @parameters
+    }
+    finally {
+        if ($IgnoreCertificateErrors -and $PSVersionTable.PSVersion.Major -lt 6) {
+            [Net.ServicePointManager]::ServerCertificateValidationCallback = $oldCallback
+        }
+    }
+}
+
 function Register-DiscoveryProvider {
     <#
     .SYNOPSIS
@@ -254,7 +292,7 @@ function Find-WUGDiscoveryDevices {
                 $matched += [PSCustomObject]@{
                     DeviceId       = $devId
                     DeviceName     = $dev.displayName
-                    DeviceIP       = if ($dev.networkAddress) { $dev.networkAddress } else { $dev.hostName }
+                    DeviceIP       = if ($dev.address) { $dev.address } elseif ($dev.networkAddress) { $dev.networkAddress } else { $dev.hostName }
                     AttributeValue = $helperAttr.value
                     ProviderName   = $ProviderName
                 }
@@ -506,6 +544,11 @@ function Export-DiscoveryPlan {
     .PARAMETER IncludeParams
         Include the full MonitorParams hashtable in output. Default: $false.
         Useful for debugging but makes the output verbose.
+        Sensitive parameter values and LoadMaster API keys in monitor URLs are
+        redacted; exported plans are not suitable for restoring those secrets.
+        Assignment arguments, desired enabled state, observed health state,
+        inventory diagnostics, interface addresses, and polling intervals are
+        included as separate columns when present in any plan item.
     .EXAMPLE
         $plan | Export-DiscoveryPlan -Format JSON -Path '.\plan.json'
     .EXAMPLE
@@ -545,6 +588,12 @@ function Export-DiscoveryPlan {
         $secretKeys = @('RestApiCustomHeader', 'RestApiPassword', 'Password',
                         'ApiToken', 'Secret', 'Bearer', 'Authorization')
 
+        $extraFields = @('AssignmentArgument', 'AssignmentComment', 'AssignmentEnabled', 'ObservedHealthStatus', 'HealthInventoryIssueCount', 'HealthInventoryIssues', 'HealthInventoryObservedAtUtc', 'HealthInventoryServiceKeys', 'InterfaceAddress', 'PollingIntervalSeconds', 'PollingIntervalMinutes')
+        $presentFields = @($extraFields | Where-Object {
+            $field = $_
+            @($items | Where-Object { $_.PSObject.Properties[$field] }).Count -gt 0
+        })
+
         # Build flat output objects
         $output = foreach ($item in $items) {
             $obj = [ordered]@{
@@ -557,23 +606,31 @@ function Export-DiscoveryPlan {
                 UniqueKey   = $item.UniqueKey
                 Tags        = ($item.Tags -join ', ')
             }
-            if ($IncludeParams -and $item.MonitorParams) {
+            if ($IncludeParams) {
                 # Scrub secrets before exporting
                 $safeParams = @{}
-                foreach ($key in $item.MonitorParams.Keys) {
-                    $val = $item.MonitorParams[$key]
-                    $isSensitive = $false
-                    foreach ($sk in $secretKeys) {
-                        if ($key -like "*$sk*") { $isSensitive = $true; break }
-                    }
-                    if ($isSensitive -and $val) {
-                        $safeParams[$key] = '*** REDACTED ***'
-                    }
-                    else {
-                        $safeParams[$key] = $val
+                if ($item.MonitorParams) {
+                    foreach ($key in $item.MonitorParams.Keys) {
+                        $val = $item.MonitorParams[$key]
+                        $isSensitive = $false
+                        foreach ($sk in $secretKeys) {
+                            if ($key -like "*$sk*") { $isSensitive = $true; break }
+                        }
+                        if ($isSensitive -and $val) {
+                            $safeParams[$key] = '*** REDACTED ***'
+                        }
+                        elseif ($key -eq 'RestApiUrl' -and $val -is [string]) {
+                            $safeParams[$key] = $val -replace '(?i)([?&]apikey=)[^&#]*', '$1*** REDACTED ***'
+                        }
+                        else {
+                            $safeParams[$key] = $val
+                        }
                     }
                 }
-                $obj['MonitorParams'] = ($safeParams | ConvertTo-Json -Compress)
+                $obj['MonitorParams'] = if ($safeParams.Count) { $safeParams | ConvertTo-Json -Compress } else { $null }
+            }
+            foreach ($field in $presentFields) {
+                $obj[$field] = if ($item.PSObject.Properties[$field]) { $item.$field } else { $null }
             }
             [PSCustomObject]$obj
         }
@@ -607,6 +664,34 @@ function Export-DiscoveryPlan {
             }
         }
     }
+}
+
+function Export-DiscoveryRunnerPlan {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)][AllowEmptyCollection()][object[]]$Plan,
+        [Parameter(Mandatory = $true)][string]$Path
+    )
+
+    $safeRows = if ($Plan.Count) { @($Plan | Export-DiscoveryPlan -Format Object -IncludeParams) } else { @() }
+    $rows = @(foreach ($row in $safeRows) {
+        $parameters = @{}
+        if ($row.MonitorParams) {
+            $decoded = $row.MonitorParams | ConvertFrom-Json -ErrorAction Stop
+            foreach ($property in $decoded.PSObject.Properties) { $parameters[$property.Name] = $property.Value }
+        }
+        $item = [ordered]@{
+            DeviceName = $row.DeviceName; DeviceIP = $row.DeviceIP; ProviderName = $row.Provider
+            Name = $row.Name; ItemType = $row.ItemType; MonitorType = $row.MonitorType
+            UniqueKey = $row.UniqueKey; Tags = @($row.Tags -split ', ' | Where-Object { $_ })
+            DeviceId = 0; Attributes = @{}; MonitorParams = $parameters
+        }
+        foreach ($field in @('AssignmentArgument', 'AssignmentComment', 'AssignmentEnabled', 'ObservedHealthStatus', 'HealthInventoryIssueCount', 'HealthInventoryIssues', 'HealthInventoryObservedAtUtc', 'HealthInventoryServiceKeys', 'InterfaceAddress', 'PollingIntervalSeconds', 'PollingIntervalMinutes')) {
+            if ($row.PSObject.Properties[$field]) { $item[$field] = $row.$field }
+        }
+        [pscustomobject]$item
+    })
+    Export-Clixml -InputObject $rows -LiteralPath $Path -Depth 10 -Encoding UTF8
 }
 
 # endregion
@@ -1851,6 +1936,22 @@ function Request-DiscoveryCredential {
     $result
 }
 
+function Get-OCITenancyFromConfig {
+    param([string]$Path, [string]$ProfileName)
+    $currentProfile = 'DEFAULT'
+    $tenancy = $null
+    foreach ($line in (Get-Content -LiteralPath $Path -ErrorAction Stop)) {
+        if ($line -match '^\s*\[([^\]]+)\]\s*(?:[#;].*)?$') {
+            $currentProfile = $Matches[1].Trim()
+        }
+        elseif ($currentProfile -eq $ProfileName -and $line -match '^\s*tenancy\s*=\s*(ocid1\.tenancy\.[^\s#;]+)') {
+            if ($tenancy -and $tenancy -ne $Matches[1]) { throw "Multiple tenancy IDs found in OCI profile '$ProfileName'." }
+            $tenancy = $Matches[1]
+        }
+    }
+    return $tenancy
+}
+
 function Resolve-DiscoveryCredential {
     <#
     .SYNOPSIS
@@ -2179,15 +2280,8 @@ function Resolve-DiscoveryCredential {
             $profInput = Read-Host -Prompt "    Profile [default: DEFAULT]"
             $ociProfile = if ([string]::IsNullOrWhiteSpace($profInput)) { 'DEFAULT' } else { $profInput.Trim() }
 
-            # Try to extract tenancy from config file
-            $defaultTenancy = $null
-            try {
-                $cfgContent = Get-Content $cfgPath -Raw
-                if ($cfgContent -match 'tenancy\s*=\s*(ocid1\.tenancy\.[^\s]+)') {
-                    $defaultTenancy = $Matches[1]
-                }
-            }
-            catch { }
+            try { $defaultTenancy = Get-OCITenancyFromConfig -Path $cfgPath -ProfileName $ociProfile }
+            catch { throw "Cannot resolve tenancy from OCI profile '${ociProfile}': $($_.Exception.Message)" }
             $tenancyPrompt = if ($defaultTenancy) { "    Tenancy OCID [default: $defaultTenancy]" } else { '    Tenancy OCID' }
             $tenancyInput = Read-Host -Prompt $tenancyPrompt
             $ociTenancy = if ([string]::IsNullOrWhiteSpace($tenancyInput) -and $defaultTenancy) { $defaultTenancy } else { $tenancyInput.Trim() }
@@ -2908,6 +3002,8 @@ function Sync-WUGDiscoveryMonitorAssignments {
     .DESCRIPTION
         A failed or incomplete lookup prevents assignment. Existing assignments,
         including their polling settings, are left untouched.
+    .PARAMETER VerifyOnly
+        Read existing assignments and report missing IDs without assigning them.
     #>
     [CmdletBinding(SupportsShouldProcess = $true)]
     param(
@@ -2915,7 +3011,8 @@ function Sync-WUGDiscoveryMonitorAssignments {
         [Parameter(Mandatory = $true)][ValidateSet('active', 'performance')][string]$Type,
         [Parameter(Mandatory = $true)][AllowEmptyCollection()][int[]]$MonitorId,
         [ValidateRange(60, 86400)][int]$PollingIntervalSeconds,
-        [ValidateRange(1, 1440)][int]$PerfPollingIntervalMinutes
+        [ValidateRange(1, 1440)][int]$PerfPollingIntervalMinutes,
+        [switch]$VerifyOnly
     )
 
     foreach ($dependency in 'Get-WUGAPIResponse', 'Add-WUGActiveMonitorToDevice', 'Add-WUGPerformanceMonitorToDevice') {
@@ -2954,6 +3051,7 @@ function Sync-WUGDiscoveryMonitorAssignments {
 
     foreach ($id in $ids) {
         if ($assigned.ContainsKey([string]$id)) { $result.Skipped++; continue }
+        if ($VerifyOnly) { $result.Failed++; continue }
         if (-not $PSCmdlet.ShouldProcess("Device $DeviceId", "Assign $Type monitor $id")) { continue }
         try {
             $splat = @{ DeviceId = $DeviceId; MonitorId = $id; Confirm = $false; ErrorAction = 'Stop'; WarningAction = 'Stop' }
@@ -2974,6 +3072,17 @@ function Sync-WUGDiscoveryMonitorAssignments {
         }
     }
     return [PSCustomObject]$result
+}
+
+function Assert-WUGDiscoveryPushAllowed {
+    param([Parameter(Mandatory = $true)][PSCustomObject]$Item)
+
+    $attributes = $Item.Attributes
+    if ($Item.ProviderName -eq 'LoadMaster' -or
+        ($attributes -is [System.Collections.IDictionary] -and $attributes.Contains('LoadMaster.ApiHost')) -or
+        ($attributes -and $attributes.PSObject.Properties['LoadMaster.ApiHost'])) {
+        throw 'LoadMaster WUG push is unavailable until monitor credentials, device identity, and health-state handling are verified. WUG was not changed.'
+    }
 }
 
 function Invoke-WUGDiscoverySync {
@@ -3005,6 +3114,12 @@ function Invoke-WUGDiscoverySync {
         Prefix added by the provider. Used in orphan detection lookups.
     .PARAMETER UpdateAttributes
         Whether to update device attributes from discovered items. Default: $true.
+    .PARAMETER LibraryOnly
+        Create missing monitor library entries without assigning them to devices.
+    .PARAMETER AssignmentsOnly
+        Assign existing library entries without creating missing monitors.
+    .PARAMETER StrictLibrary
+        Reject incomplete library responses and duplicate monitor names.
     .EXAMPLE
         $plan = Invoke-WUGDiscovery -ProviderName 'F5'
         $plan | Format-Table DeviceName, Name, ItemType, MonitorType
@@ -3034,10 +3149,17 @@ function Invoke-WUGDiscoverySync {
         [string]$MonitorNamePrefix,
 
         [Parameter()]
-        [bool]$UpdateAttributes = $true
+        [bool]$UpdateAttributes = $true,
+
+        [switch]$LibraryOnly,
+
+        [switch]$AssignmentsOnly,
+
+        [switch]$StrictLibrary
     )
 
     begin {
+        if ($LibraryOnly -and $AssignmentsOnly) { throw 'LibraryOnly and AssignmentsOnly cannot be combined.' }
         if (-not (Get-Command -Name 'Add-WUGActiveMonitor' -ErrorAction SilentlyContinue)) {
             throw "WhatsUpGoldPS module is not loaded."
         }
@@ -3048,10 +3170,6 @@ function Invoke-WUGDiscoverySync {
         if (-not (Get-Command -Name 'Get-WUGAPIResponse' -ErrorAction SilentlyContinue)) {
             throw "Get-WUGAPIResponse is not available."
         }
-
-        Write-Verbose "Fetching existing WUG active monitors for duplicate check..."
-        $existingActiveNames = Get-WUGMonitorLibraryMap -Type active
-        $existingPerfNames = Get-WUGMonitorLibraryMap -Type performance
 
         $stats = @{
             ActiveCreated  = 0
@@ -3070,15 +3188,27 @@ function Invoke-WUGDiscoverySync {
 
     process {
         foreach ($item in $Plan) {
+            Assert-WUGDiscoveryPushAllowed -Item $item
+            if ($item.MonitorParams -and $item.MonitorParams.RestApiCustomHeader -like '*%Credential.Password%*') {
+                throw "Monitor '$($item.Name)' relies on unverified credential substitution in a REST custom header; it cannot be synchronized safely."
+            }
             [void]$items.Add($item)
         }
     }
 
     end {
+        Write-Verbose "Fetching existing WUG active monitors for duplicate check..."
+        $existingActiveNames = Get-WUGMonitorLibraryMap -Type active -RejectDuplicateNames:$StrictLibrary
+        $existingPerfNames = Get-WUGMonitorLibraryMap -Type performance -RejectDuplicateNames:$StrictLibrary
+
         $total = $items.Count
         $current = 0
 
-        foreach ($item in $items) {
+        $orderedItems = if ($LibraryOnly) {
+            @($items | Where-Object { $_.ItemType -eq 'ActiveMonitor' }) +
+                @($items | Where-Object { $_.ItemType -eq 'PerformanceMonitor' })
+        } else { @($items) }
+        foreach ($item in $orderedItems) {
             $current++
             $pct = [Math]::Round(($current / $total) * 100)
             Write-Progress -Activity 'WUG Discovery Sync' `
@@ -3099,6 +3229,10 @@ function Invoke-WUGDiscoverySync {
                     if ($item.MonitorParams.Count -eq 0) {
                         Write-Verbose "Skipping creation for '$monName'   no params (built-in monitor expected in library)"
                         $stats.Skipped++
+                    }
+                    elseif ($AssignmentsOnly) {
+                        Write-Warning "Active monitor '$monName' is missing from the library; skipping assignment."
+                        $stats.Failed++
                     }
                     elseif ($PSCmdlet.ShouldProcess($monName, "Create $($item.MonitorType) Active Monitor")) {
                         try {
@@ -3137,7 +3271,7 @@ function Invoke-WUGDiscoverySync {
                     }
                 }
 
-                if ($monId -and $item.DeviceId) {
+                if (-not $LibraryOnly -and $monId -and $item.DeviceId) {
                     $devKey = [string]$item.DeviceId
                     if (-not $assignments.active.ContainsKey($devKey)) { $assignments.active[$devKey] = @() }
                     $assignments.active[$devKey] += [int]$monId
@@ -3146,7 +3280,7 @@ function Invoke-WUGDiscoverySync {
 
             # --- Create Performance Monitor ---
             if ($item.ItemType -eq 'PerformanceMonitor') {
-                if (-not $item.DeviceId -or $item.DeviceId -eq 0) {
+                if (-not $LibraryOnly -and (-not $item.DeviceId -or $item.DeviceId -eq 0)) {
                     Write-Verbose "Skipping perf monitor '$monName'   no valid DeviceId"
                     $stats.Skipped++
                     continue
@@ -3156,6 +3290,10 @@ function Invoke-WUGDiscoverySync {
                 if ($existingPerfNames.ContainsKey($perfName)) {
                     $monId = $existingPerfNames[$perfName]
                     $stats.Skipped++
+                }
+                elseif ($AssignmentsOnly) {
+                    Write-Warning "Performance monitor '$perfName' is missing from the library; skipping assignment."
+                    $stats.Failed++
                 }
                 elseif ($PSCmdlet.ShouldProcess($perfName, "Create $($item.MonitorType) Performance Monitor in library")) {
                     try {
@@ -3182,7 +3320,7 @@ function Invoke-WUGDiscoverySync {
                         $stats.Failed++
                     }
                 }
-                if ($monId) {
+                if (-not $LibraryOnly -and $monId) {
                     $devKey = [string]$item.DeviceId
                     if (-not $assignments.performance.ContainsKey($devKey)) { $assignments.performance[$devKey] = @() }
                     $assignments.performance[$devKey] += [int]$monId
@@ -3190,7 +3328,7 @@ function Invoke-WUGDiscoverySync {
             }
 
             # --- Update Device Attributes ---
-            if ($UpdateAttributes -and $item.DeviceId -and $item.DeviceId -ne 0 -and $item.Attributes -and @($item.Attributes.GetEnumerator()).Count -gt 0) {
+            if (-not $LibraryOnly -and $UpdateAttributes -and $item.DeviceId -and $item.DeviceId -ne 0 -and $item.Attributes -and @($item.Attributes.GetEnumerator()).Count -gt 0) {
                 $devKey = [string]$item.DeviceId
                 if (-not $attributesByDevice.ContainsKey($devKey)) { $attributesByDevice[$devKey] = [ordered]@{} }
                 foreach ($attribute in $item.Attributes.GetEnumerator()) {
@@ -3270,6 +3408,8 @@ function New-WUGDiscoveryCredential {
         OAuth2 token URL (for F5 BIG-IP token auth).
     .PARAMETER IgnoreCertErrors
         Whether the credential should ignore SSL cert errors. Default: $true.
+    .PARAMETER LibraryOnly
+        Create or reuse the named credential without assigning it to a device.
     .EXAMPLE
         # F5 BIG-IP   basic auth
         New-WUGDiscoveryCredential -DeviceId 42 -ProviderName 'F5' `
@@ -3282,7 +3422,6 @@ function New-WUGDiscoveryCredential {
     #>
     [CmdletBinding(SupportsShouldProcess = $true)]
     param(
-        [Parameter(Mandatory = $true)]
         [int]$DeviceId,
 
         [Parameter(Mandatory = $true)]
@@ -3306,9 +3445,13 @@ function New-WUGDiscoveryCredential {
         [string]$TokenUrl,
 
         [Parameter()]
-        [bool]$IgnoreCertErrors = $true
+        [bool]$IgnoreCertErrors = $true,
+
+        [switch]$LibraryOnly
     )
 
+    if ($LibraryOnly -and -not $CredentialName) { throw 'CredentialName is required with LibraryOnly.' }
+    if (-not $LibraryOnly -and $DeviceId -le 0) { throw 'A valid DeviceId is required.' }
     $provider = Get-DiscoveryProvider -Name $ProviderName
     if (-not $provider) {
         Write-Error "Provider '$ProviderName' is not registered. Register it first."
@@ -3329,9 +3472,8 @@ function New-WUGDiscoveryCredential {
     }
 
     if ($ApiToken) {
-        # Token-based auth   credential is a placeholder since actual auth
-        # goes via RestApiCustomHeader on each monitor. WUG requires a valid
-        # credential assigned to the device, so we set a dummy username.
+        # Store the token as the REST credential password; PowerShell monitors
+        # can retrieve it from the device context at poll time.
         $credParams['RestApiUsername']  = 'api-token'
         $credParams['RestApiPassword']  = $ApiToken
         $credParams['RestApiAuthType']  = '0'  # Basic auth
@@ -3355,41 +3497,43 @@ function New-WUGDiscoveryCredential {
         return
     }
 
-    if ($PSCmdlet.ShouldProcess($CredentialName, 'Create REST API credential')) {
-        try {
-            $credResult = Add-WUGCredential @credParams
-            $credId = $null
-            if ($credResult.PSObject.Properties['resourceId']) { $credId = $credResult.resourceId }
-            elseif ($credResult.PSObject.Properties['id']) { $credId = $credResult.id }
-            Write-Verbose "Created REST API credential '$CredentialName' (ID: $credId)"
+    $matches = @(Get-WUGCredential -Type restapi -SearchValue $CredentialName -View basic -ErrorAction Stop |
+        Where-Object { $_.name -eq $CredentialName })
+    if ($matches.Count -gt 1) { throw "More than one WUG credential is named '$CredentialName'." }
+    $credId = if ($matches.Count -eq 1) { $matches[0].id } else { $null }
+    if (-not $credId -and $PSCmdlet.ShouldProcess($CredentialName, 'Create REST API credential')) {
+        $credResult = Add-WUGCredential @credParams -Confirm:$false -ErrorAction Stop
+        if ($credResult.PSObject.Properties['resourceId']) { $credId = $credResult.resourceId }
+        elseif ($credResult.PSObject.Properties['id']) { $credId = $credResult.id }
+        elseif ($credResult.idMap) { $credId = ($credResult.idMap | Select-Object -First 1).resultId }
+        elseif ($credResult.data -and $credResult.data.idMap) { $credId = ($credResult.data.idMap | Select-Object -First 1).resultId }
+        if (-not $credId) {
+            $matches = @(Get-WUGCredential -Type restapi -SearchValue $CredentialName -View basic -ErrorAction Stop |
+                Where-Object { $_.name -eq $CredentialName })
+            if ($matches.Count -eq 1) { $credId = $matches[0].id }
         }
-        catch {
-            Write-Error "Failed to create credential: $_"
-            return
-        }
+        if (-not $credId) { throw "WUG did not return an ID for credential '$CredentialName'." }
     }
 
-    # Assign credential to device
-    if ($credId -and $PSCmdlet.ShouldProcess("Device $DeviceId", "Assign credential $credId")) {
-        try {
-            Set-WUGDeviceCredential -DeviceId $DeviceId -CredentialId $credId -Assign
-            Write-Verbose "Assigned credential to device $DeviceId"
-        }
-        catch {
-            Write-Warning "Failed to assign credential to device $DeviceId`: $_"
+    if (-not $credId) { return }
+    if ($LibraryOnly) {
+        return [PSCustomObject]@{ CredentialId = $credId; CredentialName = $CredentialName }
+    }
+    $assignedCredentials = @(Get-WUGDeviceCredential -DeviceId $DeviceId -Type restapi -ErrorAction Stop)
+    if (-not @($assignedCredentials | Where-Object { $_.id -eq $credId }).Count -and
+        $PSCmdlet.ShouldProcess("Device $DeviceId", "Assign credential $credId")) {
+        Set-WUGDeviceCredential -DeviceId $DeviceId -CredentialId $credId -Assign -Confirm:$false -ErrorAction Stop -WarningAction Stop | Out-Null
+        $assignedCredentials = @(Get-WUGDeviceCredential -DeviceId $DeviceId -Type restapi -ErrorAction Stop)
+        if (-not @($assignedCredentials | Where-Object { $_.id -eq $credId }).Count) {
+            throw "Credential $credId was not assigned to device $DeviceId."
         }
     }
 
     # Set discovery attribute on device
     $matchAttr = $provider.MatchAttribute
     if ($PSCmdlet.ShouldProcess("Device $DeviceId", "Set attribute $matchAttr=true")) {
-        try {
-            Set-WUGDeviceAttribute -DeviceId $DeviceId -Name $matchAttr -Value 'true'
-            Write-Verbose "Set attribute '$matchAttr=true' on device $DeviceId"
-        }
-        catch {
-            Write-Warning "Failed to set discovery attribute on device $DeviceId`: $_"
-        }
+        $attributeResult = Set-WUGDeviceAttribute -DeviceId $DeviceId -Name $matchAttr -Value 'true' -Confirm:$false -ErrorAction Stop -WarningAction Stop
+        if (-not $attributeResult) { throw "Attribute '$matchAttr' was not confirmed on device $DeviceId." }
     }
 
     [PSCustomObject]@{
@@ -3407,6 +3551,77 @@ function New-WUGDiscoveryCredential {
 # region  Start-WUGDiscovery   Full End-to-End Orchestrator
 # ============================================================================
 
+function Assert-WUGDiscoveryRestMonitor {
+    param(
+        [Parameter(Mandatory = $true)][PSCustomObject]$Item,
+        [Parameter(Mandatory = $true)][PSCustomObject]$Monitor
+    )
+
+    if ($Item.MonitorType -ne 'RestApi' -or $Item.MonitorParams -isnot [hashtable]) {
+        throw "Monitor '$($Item.Name)' does not have a supported REST monitor plan."
+    }
+    if ($Item.ItemType -eq 'ActiveMonitor') {
+        $baseType = 'active'
+        $classId = 'f0610672-d515-4268-bd21-ac5ebb1476ff'
+        $fields = @{
+            RestApiUrl = 'MonRestApi:RestUrl'; RestApiMethod = 'MonRestApi:HttpMethod'
+            RestApiTimeoutMs = 'MonRestApi:HttpTimeoutMs'; RestApiIgnoreCertErrors = 'MonRestApi:IgnoreCertErrors'
+            RestApiUseAnonymous = 'MonRestApi:UseAnonymousAccess'; RestApiCustomHeader = 'MonRestApi:CustomHeader'
+            RestApiDownIfResponseCodeIsIn = 'MonRestApi:DownIfResponseCodeIsIn'; RestApiComparisonList = 'MonRestApi:ComparisonList'
+        }
+        $defaults = @{
+            RestApiMethod = 'GET'; RestApiTimeoutMs = '10000'; RestApiIgnoreCertErrors = '0'
+            RestApiUseAnonymous = '0'; RestApiCustomHeader = ''; RestApiDownIfResponseCodeIsIn = '[]'; RestApiComparisonList = '[]'
+        }
+        $aliases = @{ RestApiMethod = 'RestApiHttpMethod'; RestApiTimeoutMs = 'RestApiHttpTimeoutMs'; RestApiUseAnonymous = 'RestApiUseAnonymousAccess' }
+        $required = @('RestApiUrl')
+    }
+    elseif ($Item.ItemType -eq 'PerformanceMonitor') {
+        $baseType = 'performance'
+        $classId = '987bb6a4-70f4-4f46-97c6-1c9dd1766437'
+        $fields = @{
+            RestApiUrl = 'RdcRestApi:RestUrl'; RestApiJsonPath = 'RdcRestApi:JsonPath'
+            RestApiHttpMethod = 'RdcRestApi:HttpMethod'; RestApiHttpTimeoutMs = 'RdcRestApi:HttpTimeoutMs'
+            RestApiIgnoreCertErrors = 'RdcRestApi:IgnoreCertErrors'; RestApiUseAnonymousAccess = 'RdcRestApi:UseAnonymousAccess'
+            RestApiCustomHeader = 'RdcRestApi:CustomHeader'
+        }
+        $defaults = @{
+            RestApiHttpMethod = 'GET'; RestApiHttpTimeoutMs = '10000'; RestApiIgnoreCertErrors = '0'
+            RestApiUseAnonymousAccess = '1'; RestApiCustomHeader = ''
+        }
+        $aliases = @{}
+        $required = @('RestApiUrl', 'RestApiJsonPath')
+    }
+    else { throw "Monitor '$($Item.Name)' has an unsupported monitor category." }
+
+    if ($Monitor.monitorTypeInfo.baseType -ne $baseType -or $Monitor.monitorTypeInfo.classId -ne $classId) {
+        throw "Monitor '$($Item.Name)' has a different REST monitor class or category."
+    }
+    foreach ($key in $required) {
+        if (-not $Item.MonitorParams.ContainsKey($key) -or [string]::IsNullOrWhiteSpace([string]$Item.MonitorParams[$key])) {
+            throw "Monitor '$($Item.Name)' is missing required parameter '$key'."
+        }
+    }
+    $expected = @{}
+    foreach ($key in $fields.Keys) {
+        $alias = $aliases[$key]
+        if ($alias -and $Item.MonitorParams.ContainsKey($key) -and $Item.MonitorParams.ContainsKey($alias)) {
+            throw "Monitor '$($Item.Name)' specifies both '$key' and its alias."
+        }
+        $value = if ($Item.MonitorParams.ContainsKey($key)) { $Item.MonitorParams[$key] }
+            elseif ($alias -and $Item.MonitorParams.ContainsKey($alias)) { $Item.MonitorParams[$alias] }
+            else { $defaults[$key] }
+        $expected[$fields[$key]] = [string]$value
+    }
+    if ($baseType -eq 'active') { $expected['Cred:Type'] = '8192' }
+    foreach ($name in $expected.Keys) {
+        $bags = @($Monitor.propertyBags | Where-Object { $_.name -ceq $name })
+        if ($bags.Count -ne 1 -or $null -eq $bags[0].value -or [string]$bags[0].value -cne $expected[$name]) {
+            throw "Monitor '$($Item.Name)' has a missing or different $name property."
+        }
+    }
+}
+
 function Start-WUGDiscovery {
     <#
     .SYNOPSIS
@@ -3417,16 +3632,9 @@ function Start-WUGDiscovery {
         credentials with masked input and stores them in the DPAPI vault.
         Subsequent runs are fully automatic.
 
-        Flow:
-          1. Loads provider, checks DPAPI vault for creds, prompts if missing
-          2. For each target IP/hostname:
-             a. Searches WUG for existing device   adds via Add-WUGDevice if missing
-             b. Creates REST API credential in WUG   assigns to device
-             c. Sets the provider's MatchAttribute on the device
-          3. Runs Invoke-WUGDiscovery   builds the monitor plan
-          4. Shows the plan for review (unless -Confirm:$false)
-          5. Runs Invoke-WUGDiscoverySync   creates monitors, assigns to devices
-          6. Returns summary
+        Builds a standalone plan, creates or reuses credentials and monitor
+        library entries, then finds or creates devices and synchronizes their
+        credentials, monitor assignments, and attributes.
 
         Credentials are stored in two places:
           - DPAPI vault (local, encrypted to Windows user + machine)   used by
@@ -3453,6 +3661,12 @@ function Start-WUGDiscovery {
         If the vault was set up with a password, provide it here.
     .PARAMETER SkipDeviceAdd
         Do not add devices to WUG. Only sync monitors for existing devices.
+    .PARAMETER Credential
+        Already-resolved provider credential applied to the supplied targets.
+    .PARAMETER NonInteractive
+        Do not prompt if provider credentials are unavailable.
+    .PARAMETER Plan
+        Existing standalone discovery plan. If omitted, targets are discovered.
     .EXAMPLE
         # First run   prompts for F5 credentials with masked input:
         Start-WUGDiscovery -ProviderName 'F5' -Target 'lb1.corp.local','lb2.corp.local'
@@ -3499,8 +3713,21 @@ function Start-WUGDiscovery {
         [SecureString]$VaultPassword,
 
         [Parameter()]
-        [switch]$SkipDeviceAdd
+        [switch]$SkipDeviceAdd,
+
+        [hashtable]$Credential,
+
+        [switch]$NonInteractive,
+
+        [PSCustomObject[]]$Plan
     )
+
+    if ($ProviderName -eq 'LoadMaster') {
+        throw 'LoadMaster WUG push is unavailable until monitor credentials, device identity, and health-state handling are verified. WUG was not changed.'
+    }
+    if ($PSBoundParameters.ContainsKey('Plan')) {
+        foreach ($item in $Plan) { Assert-WUGDiscoveryPushAllowed -Item $item }
+    }
 
     # --- Validate prerequisites -----------------------------------------------
     $provider = Get-DiscoveryProvider -Name $ProviderName
@@ -3525,7 +3752,13 @@ function Start-WUGDiscovery {
     foreach ($t in $Target) {
         $cred = $null
 
-        if ($provider.AuthType -eq 'BearerToken') {
+        if ($Credential) {
+            $cred = $Credential
+        }
+        elseif ($NonInteractive) {
+            throw "A resolved provider credential is required for non-interactive discovery of '$t'."
+        }
+        elseif ($provider.AuthType -eq 'BearerToken') {
             # Single API token
             $vaultKey = "$ProviderName.$t.Token"
             $token = Get-DiscoveryCredential -Name $vaultKey -ErrorAction SilentlyContinue
@@ -3588,154 +3821,248 @@ function Start-WUGDiscovery {
         Write-Error "No valid credentials for any target. Aborting."
         return
     }
-
-    # --- Find or create devices in WUG ----------------------------------------
-    Write-Host ""
-    Write-Host "=== $ProviderName Discovery ===" -ForegroundColor Cyan
-    Write-Host "Targets: $($Target -join ', ')" -ForegroundColor Cyan
-
-    $deviceMap = @{}  # target -> WUG device ID
-
-    foreach ($t in $Target) {
-        if (-not $credentialCache.ContainsKey($t)) { continue }
-
-        # Search WUG for existing device by IP/hostname
-        $existingDevice = $null
-        try {
-            $searchResults = @(Get-WUGDevice -SearchValue $t)
-            if ($searchResults.Count -gt 0) {
-                $existingDevice = $searchResults | Where-Object {
-                    $_.networkAddress -eq $t -or
-                    $_.hostName -eq $t -or
-                    $_.displayName -eq $t
-                } | Select-Object -First 1
-                if (-not $existingDevice -and $searchResults.Count -eq 1) {
-                    $existingDevice = $searchResults[0]
-                }
-            }
-        }
-        catch {
-            Write-Verbose "Search for '$t' returned error: $_"
-        }
-
-        if ($existingDevice) {
-            $deviceMap[$t] = $existingDevice.id
-            Write-Host "  Found existing device: $($existingDevice.displayName) (ID: $($existingDevice.id))" -ForegroundColor Green
-        }
-        elseif (-not $SkipDeviceAdd) {
-            Write-Host "  Adding '$t' to WUG..." -ForegroundColor Yellow
-            try {
-                Add-WUGDevice -IpOrName $t -GroupId $DeviceGroupId | Out-Null
-                # Allow WUG to process the device scan
-                Start-Sleep -Seconds 3
-                $newDevice = @(Get-WUGDevice -SearchValue $t) | Select-Object -First 1
-                if ($newDevice) {
-                    $deviceMap[$t] = $newDevice.id
-                    Write-Host "  Added device: $($newDevice.displayName) (ID: $($newDevice.id))" -ForegroundColor Green
-                }
-                else {
-                    Write-Warning "Device '$t' was added but could not be found. Check WUG manually."
-                }
-            }
-            catch {
-                Write-Warning "Failed to add device '$t': $_"
-            }
-        }
-        else {
-            Write-Warning "Device '$t' not found in WUG and -SkipDeviceAdd is set. Skipping."
-        }
-    }
-
-    if ($deviceMap.Count -eq 0) {
-        Write-Error "No devices available in WUG. Aborting."
-        return
-    }
-
-    # --- Create WUG REST API credentials + set attributes ---------------------
-    Write-Host ""
-    Write-Host "Configuring credentials and attributes..." -ForegroundColor Cyan
-
-    foreach ($t in @($deviceMap.Keys)) {
-        $devId = $deviceMap[$t]
+    foreach ($t in @($credentialCache.Keys)) {
         $cred = $credentialCache[$t]
-
-        $credParams = @{
-            DeviceId     = $devId
-            ProviderName = $ProviderName
+        if (-not $cred.PSCredential -and $cred.Username -and $cred.Password) {
+            $securePassword = if ($cred.Password -is [securestring]) { $cred.Password } else {
+                ConvertTo-SecureString $cred.Password -AsPlainText -Force
+            }
+            $cred['PSCredential'] = [PSCredential]::new([string]$cred.Username, $securePassword)
         }
+    }
 
-        if ($cred.ContainsKey('ApiToken')) {
-            $credParams['ApiToken'] = $cred.ApiToken
+    if (-not $PSBoundParameters.ContainsKey('Plan')) {
+        $Plan = @()
+        foreach ($t in $Target) {
+            if (-not $credentialCache.ContainsKey($t)) { continue }
+            $discoveryParams = @{ ProviderName = $ProviderName; Target = @($t); Credential = $credentialCache[$t] }
+            if ($ApiPort) { $discoveryParams.ApiPort = $ApiPort }
+            if ($ApiProtocol) { $discoveryParams.ApiProtocol = $ApiProtocol }
+            $Plan += @(Invoke-Discovery @discoveryParams)
         }
-        else {
-            $credParams['Username'] = $cred.Username
-            $credParams['Password'] = $cred.Password
+    }
+    if (-not $Plan -or $Plan.Count -eq 0) { throw "No $ProviderName items discovered; WUG was not changed." }
+    foreach ($item in $Plan) {
+        Assert-WUGDiscoveryPushAllowed -Item $item
+        if (-not $item.DeviceIP -or -not $credentialCache.ContainsKey([string]$item.DeviceIP)) {
+            throw 'The discovery plan contains an item without a matching target.'
         }
+        if ($item.MonitorParams -and $item.MonitorParams.RestApiCustomHeader -like '*%Credential.Password%*') {
+            throw "Monitor '$($item.Name)' relies on unverified credential substitution in a REST custom header; WUG was not changed."
+        }
+    }
+    foreach ($t in $Target) {
+        if (-not $credentialCache.ContainsKey($t) -or -not @($Plan | Where-Object { $_.DeviceIP -eq $t }).Count) {
+            throw "Discovery did not cover target '$t'; WUG was not changed."
+        }
+    }
+    if (-not $PSCmdlet.ShouldProcess(($Target -join ', '), "Create credentials, monitors, and devices for $ProviderName")) { return }
 
+    $deviceMap = @{}
+    $newTargets = [System.Collections.Generic.List[string]]::new()
+    $matchedIds = @{}
+    foreach ($t in $Target) {
+        $match = Find-WUGDiscoveryDeviceMatch -Name $t -Address $t -Strict
+        if ($match.LookupFailed) { throw "Device lookup failed for '$t'; no WUG resources were changed: $($match.Error)" }
+        if ($match.Found) {
+            $id = [int]$match.Device.id
+            if ($id -le 0 -or $matchedIds.ContainsKey([string]$id)) {
+                throw "Device lookup for '$t' returned an invalid or duplicate device ID; no WUG resources were changed."
+            }
+            $matchedIds[[string]$id] = $true
+            $deviceMap[$t] = $id
+            continue
+        }
+        if ($SkipDeviceAdd) { throw "Device '$t' was not found and -SkipDeviceAdd is set." }
+        $ipAddress = $null
+        if ($t -notmatch '^\d{1,3}(\.\d{1,3}){3}$' -or
+            -not [Net.IPAddress]::TryParse($t, [ref]$ipAddress) -or
+            $ipAddress.AddressFamily -ne [Net.Sockets.AddressFamily]::InterNetwork -or
+            $ipAddress.Equals([Net.IPAddress]::Any)) {
+            throw "Device '$t' is not in WUG; add non-IPv4 targets to WUG before discovery."
+        }
+        $newTargets.Add($t)
+    }
+
+    if ($ProviderName -in @('F5', 'Fortinet')) {
+        $preflightMaps = @{
+            active = Get-WUGMonitorLibraryMap -Type active -AsObject -RejectDuplicateNames
+            performance = Get-WUGMonitorLibraryMap -Type performance -AsObject -RejectDuplicateNames
+        }
+        $plannedNames = @{}
+        foreach ($item in $Plan) {
+            $type = if ($item.ItemType -eq 'ActiveMonitor') { 'active' }
+                elseif ($item.ItemType -eq 'PerformanceMonitor') { 'performance' }
+                else { throw "Unsupported monitor category '$($item.ItemType)'." }
+            $name = if ($type -eq 'performance' -and $item.MonitorParams.ContainsKey('Name')) { $item.MonitorParams.Name } else { $item.Name }
+            $key = "${type}:${name}"
+            if (-not $name -or $plannedNames.ContainsKey($key)) { throw "Monitor name '$name' is missing or duplicated in the plan." }
+            $plannedNames[$key] = $true
+            if ($item.MonitorType -eq 'RestApi' -and $preflightMaps[$type].ContainsKey($name)) {
+                Assert-WUGDiscoveryRestMonitor -Item $item -Monitor $preflightMaps[$type][$name]
+            }
+        }
+    }
+
+    $credentialParams = @{}
+    foreach ($t in $Target) {
+        if (-not @($Plan | Where-Object { $_.DeviceIP -eq $t }).Count) { continue }
+        $cred = $credentialCache[$t]
+        $params = @{ ProviderName = $ProviderName; CredentialName = "$ProviderName API - $t" }
+        if ($cred.ApiToken) { $params.ApiToken = $cred.ApiToken }
+        elseif ($cred.PSCredential -is [PSCredential]) {
+            $params.Username = $cred.PSCredential.UserName
+            $params.Password = $cred.PSCredential.GetNetworkCredential().Password
+        }
+        else { throw "No usable provider credential for '$t'." }
+        $createdCredential = New-WUGDiscoveryCredential @params -LibraryOnly -Confirm:$false -ErrorAction Stop
+        if (-not $createdCredential -or -not $createdCredential.CredentialId) { throw "No WUG credential ID was returned for '$t'." }
+        $credentialParams[$t] = $params
+    }
+
+    $libraryResult = Invoke-WUGDiscoverySync -Plan $Plan -LibraryOnly -StrictLibrary -Confirm:$false
+    if ($libraryResult.Failed -gt 0) { throw 'Monitor library synchronization failed; no devices were created or updated.' }
+    $activeMap = Get-WUGMonitorLibraryMap -Type active -AsObject -RejectDuplicateNames
+    $perfMap = Get-WUGMonitorLibraryMap -Type performance -AsObject -RejectDuplicateNames
+    foreach ($item in $Plan) {
+        $name = $item.Name
+        if ($item.ItemType -eq 'PerformanceMonitor' -and $item.MonitorParams.ContainsKey('Name')) {
+            $name = $item.MonitorParams.Name
+        }
+        if (($item.ItemType -eq 'ActiveMonitor' -and -not $activeMap.ContainsKey($name)) -or
+            ($item.ItemType -eq 'PerformanceMonitor' -and -not $perfMap.ContainsKey($name))) {
+            throw "Monitor '$name' is missing from the WUG library; no devices were created or updated."
+        }
+        if ($ProviderName -in @('F5', 'Fortinet')) {
+            $map = if ($item.ItemType -eq 'ActiveMonitor') { $activeMap } else { $perfMap }
+            if ($item.MonitorType -eq 'RestApi') {
+                Assert-WUGDiscoveryRestMonitor -Item $item -Monitor $map[$name]
+                continue
+            }
+            if ($item.MonitorType -eq 'PowerShell') {
+                $fields = if ($item.ItemType -eq 'ActiveMonitor') {
+                    @{ PowerShellScriptText = 'PowerShell:ScriptText'; PowerShellScriptTimeout = 'PowerShell:ScriptTimeout'; PowerShellScriptImpersonateFlag = 'PowerShell:ScriptImpersonateFlag' }
+                } else {
+                    @{ ScriptText = 'Script:ScriptText'; ScriptTimeout = 'Script:ScriptTimeout'; ScriptImpersonateFlag = 'Script:ScriptImpersonateFlag' }
+                }
+            }
+            else { throw "Unsupported monitor type '$($item.MonitorType)' for '$name'." }
+            $required = if ($item.ItemType -eq 'ActiveMonitor') { @('PowerShellScriptText') } else { @('ScriptText') }
+            foreach ($key in $required) {
+                if (-not $item.MonitorParams.ContainsKey($key) -or [string]::IsNullOrWhiteSpace([string]$item.MonitorParams[$key])) {
+                    throw "Monitor '$name' is missing required parameter '$key'."
+                }
+            }
+            foreach ($key in $fields.Keys) {
+                if (-not $item.MonitorParams.ContainsKey($key) -and $key -ne 'RestApiCustomHeader') { continue }
+                $expected = if ($item.MonitorParams.ContainsKey($key)) { [string]$item.MonitorParams[$key] } else { '' }
+                $bags = @($map[$name].propertyBags | Where-Object { $_.name -eq $fields[$key] })
+                if ($bags.Count -ne 1 -or [string]$bags[0].value -cne $expected) {
+                    throw "Monitor '$name' has a missing or different $($fields[$key]) property; no devices were created or updated."
+                }
+            }
+            if ($item.MonitorType -eq 'PowerShell') {
+                $scriptTypeBag = if ($item.ItemType -eq 'ActiveMonitor') { 'PowerShell:ScriptType' } else { 'Script:ScriptType' }
+                $bags = @($map[$name].propertyBags | Where-Object { $_.name -eq $scriptTypeBag })
+                if ($bags.Count -ne 1 -or [string]$bags[0].value -ne '2') {
+                    throw "Monitor '$name' has a missing or different $scriptTypeBag property; no devices were created or updated."
+                }
+            }
+        }
+    }
+    foreach ($t in $newTargets) {
+        $recheck = Find-WUGDiscoveryDeviceMatch -Name $t -Address $t -Strict
+        if ($recheck.LookupFailed) {
+            throw "Device lookup failed again for '$t'; no device was created. WUG credentials or monitors may already have changed: $($recheck.Error)"
+        }
+        if ($recheck.Found) {
+            throw "Device '$t' appeared after preflight; rerun discovery. WUG credentials or monitors may already have changed."
+        }
+        $targetItems = @($Plan | Where-Object { $_.DeviceIP -eq $t })
+        $activeNames = @($targetItems | Where-Object { $_.ItemType -eq 'ActiveMonitor' -and $activeMap.ContainsKey($_.Name) } | ForEach-Object { $_.Name } | Select-Object -Unique)
+        $perfNames = @($targetItems | Where-Object { $_.ItemType -eq 'PerformanceMonitor' } | ForEach-Object {
+            if ($_.MonitorParams.ContainsKey('Name')) { $_.MonitorParams.Name } else { $_.Name }
+        } | Select-Object -Unique)
         try {
-            New-WUGDiscoveryCredential @credParams | Out-Null
-            Write-Host "  [$t] REST API credential created and assigned" -ForegroundColor Green
+            $splat = @{ displayName = $t; DeviceAddress = $t; Hostname = $t; NoDefaultActiveMonitor = $true
+                CredentialRestApi = $credentialParams[$t].CredentialName }
+            if ($activeNames.Count) {
+                $splat.ActiveMonitors = $activeNames
+                $splat.ActiveMonitorPollingIntervalSeconds = $PollingIntervalSeconds
+            }
+            if ($perfNames.Count) {
+                $splat.PerformanceMonitors = $perfNames
+                $splat.PerformanceMonitorPollingIntervalMinutes = $PerfPollingIntervalMinutes
+            }
+            $created = Add-WUGDeviceTemplate @splat -Confirm:$false -ErrorAction Stop
+            $id = if ($created.idMap) { ($created.idMap | Select-Object -First 1).resultId } else { $created.resultId }
+            if (-not $id) { throw 'Device template did not return a device ID.' }
+            if ($matchedIds.ContainsKey([string]$id)) { throw "Device template returned duplicate device ID '$id'." }
+            $matchedIds[[string]$id] = $true
+            $deviceMap[$t] = [int]$id
+            if ($DeviceGroupId -gt 0) {
+                Add-WUGDeviceGroupMember -GroupId $DeviceGroupId -DeviceId @([int]$id) -Confirm:$false -ErrorAction Stop | Out-Null
+            }
         }
-        catch {
-            Write-Warning "Failed to create WUG credential for '$t': $_"
+        catch { throw "Failed to add device '$t': $_" }
+    }
+    foreach ($t in @($deviceMap.Keys)) {
+        try {
+            $params = $credentialParams[$t]
+            $createdCredential = New-WUGDiscoveryCredential @params -DeviceId $deviceMap[$t] -Confirm:$false -ErrorAction Stop
+            if (-not $createdCredential -or -not $createdCredential.CredentialId) { throw 'No WUG credential ID was returned.' }
+        }
+        catch { throw "Failed to assign WUG credential for '$t': $_" }
+    }
+    if ($deviceMap.Count -eq 0) { throw 'No devices have usable WUG credentials; discovery sync was not started.' }
+    $boundPlan = @(
+        foreach ($item in $Plan) {
+            if (-not $deviceMap.ContainsKey([string]$item.DeviceIP)) { continue }
+            $copy = $item.PSObject.Copy()
+            $copy.DeviceId = $deviceMap[[string]$item.DeviceIP]
+            $copy
+        }
+    )
+    $result = Invoke-WUGDiscoverySync -Plan $boundPlan -AssignmentsOnly `
+        -PollingIntervalSeconds $PollingIntervalSeconds `
+        -PerfPollingIntervalMinutes $PerfPollingIntervalMinutes -Confirm:$false
+    $result.ActiveCreated += $libraryResult.ActiveCreated
+    $result.PerfCreated += $libraryResult.PerfCreated
+    if ($result.Failed -gt 0) {
+        throw "Discovery synchronization failed for $($result.Failed) item(s); WUG may have been partially updated."
+    }
+    foreach ($t in $Target) {
+        $targetItems = @($Plan | Where-Object { $_.DeviceIP -eq $t })
+        foreach ($type in @('active', 'performance')) {
+            $itemType = if ($type -eq 'active') { 'ActiveMonitor' } else { 'PerformanceMonitor' }
+            $map = if ($type -eq 'active') { $activeMap } else { $perfMap }
+            $ids = @(@(foreach ($item in $targetItems | Where-Object { $_.ItemType -eq $itemType }) {
+                $name = if ($itemType -eq 'PerformanceMonitor' -and $item.MonitorParams.ContainsKey('Name')) { $item.MonitorParams.Name } else { $item.Name }
+                $monitor = $map[$name]
+                $id = if ($monitor.monitorId) { $monitor.monitorId } else { $monitor.id }
+                if (-not $id) { throw "Monitor '$name' has no WUG library ID." }
+                [int]$id
+            }) | Select-Object -Unique)
+            if ($ids.Count) {
+                $verification = Sync-WUGDiscoveryMonitorAssignments -DeviceId $deviceMap[$t] -Type $type -MonitorId $ids -VerifyOnly
+                if (-not $verification -or $verification.Failed -or $verification.Skipped -ne $ids.Count) {
+                    throw "Could not verify $type monitor assignments for '$t'; WUG may have been partially updated."
+                }
+            }
         }
     }
 
-    # --- Run discovery --------------------------------------------------------
     Write-Host ""
-    Write-Host "Running $ProviderName discovery..." -ForegroundColor Cyan
-
-    $discoveryParams = @{
-        ProviderName = $ProviderName
-        DeviceId     = @($deviceMap.Values)
-    }
-    if ($ApiPort) { $discoveryParams['ApiPort'] = $ApiPort }
-    if ($ApiProtocol) { $discoveryParams['ApiProtocol'] = $ApiProtocol }
-
-    # Pass credentials to provider context for any live API calls
-    $firstTarget = $Target | Where-Object { $credentialCache.ContainsKey($_) } | Select-Object -First 1
-    if ($firstTarget) {
-        $discoveryParams['Credential'] = $credentialCache[$firstTarget]
-    }
-
-    $plan = Invoke-WUGDiscovery @discoveryParams
-
-    if (-not $plan -or $plan.Count -eq 0) {
-        Write-Warning "No items discovered. Check connectivity and credentials."
-        return [PSCustomObject]@{
-            Provider         = $ProviderName
-            TargetsProcessed = $deviceMap.Count
-            ItemsDiscovered  = 0
-        }
-    }
-
-    # --- Review plan ----------------------------------------------------------
-    Write-Host ""
-    Write-Host "Discovery Plan: $($plan.Count) monitors" -ForegroundColor Cyan
-    $plan | Format-Table Name, ItemType, MonitorType, DeviceName -AutoSize
-
-    # --- Sync to WUG ----------------------------------------------------------
-    if ($PSCmdlet.ShouldProcess("$($plan.Count) monitors on $($deviceMap.Count) device(s)", "Create and assign $ProviderName monitors")) {
-        $result = Invoke-WUGDiscoverySync -Plan $plan `
-            -PollingIntervalSeconds $PollingIntervalSeconds `
-            -PerfPollingIntervalMinutes $PerfPollingIntervalMinutes
-
-        Write-Host ""
-        Write-Host "Sync complete!" -ForegroundColor Green
-        Write-Host "  Active monitors created:      $($result.ActiveCreated)" -ForegroundColor White
-        Write-Host "  Performance monitors created:  $($result.PerfCreated)" -ForegroundColor White
-        Write-Host "  Assigned to devices:           $($result.Assigned)" -ForegroundColor White
-        Write-Host "  Skipped (already exist):       $($result.Skipped)" -ForegroundColor White
-        Write-Host "  Device attributes updated:     $($result.AttrsUpdated)" -ForegroundColor White
-        if ($result.Failed -gt 0) {
-            Write-Host "  Failed:                        $($result.Failed)" -ForegroundColor Red
-        }
-
-        $result | Add-Member -NotePropertyName 'Provider' -NotePropertyValue $ProviderName -Force
-        $result | Add-Member -NotePropertyName 'TargetsProcessed' -NotePropertyValue $deviceMap.Count -Force
-        $result | Add-Member -NotePropertyName 'ItemsDiscovered' -NotePropertyValue $plan.Count -Force
-        return $result
-    }
+    Write-Host "Sync complete!" -ForegroundColor Green
+    Write-Host "  Active monitors created:      $($result.ActiveCreated)" -ForegroundColor White
+    Write-Host "  Performance monitors created:  $($result.PerfCreated)" -ForegroundColor White
+    Write-Host "  Assigned to devices:           $($result.Assigned)" -ForegroundColor White
+    Write-Host "  Skipped (already exist):       $($result.Skipped)" -ForegroundColor White
+    Write-Host "  Device attributes updated:     $($result.AttrsUpdated)" -ForegroundColor White
+    $result | Add-Member -NotePropertyName 'Provider' -NotePropertyValue $ProviderName -Force
+    $result | Add-Member -NotePropertyName 'TargetsProcessed' -NotePropertyValue $deviceMap.Count -Force
+    $result | Add-Member -NotePropertyName 'ItemsDiscovered' -NotePropertyValue $plan.Count -Force
+    return $result
 }
 
 # endregion
@@ -3775,7 +4102,8 @@ function Connect-WUGDiscoveryServer {
     [CmdletBinding()]
     param(
         [string]$WUGServer,
-        [System.Management.Automation.PSCredential]$WUGCredential
+        [System.Management.Automation.PSCredential]$WUGCredential,
+        [switch]$NonInteractive
     )
 
     $alreadyConnected = $global:WUGBearerHeaders -and $global:WhatsUpServerBaseURI
@@ -3787,6 +4115,12 @@ function Connect-WUGDiscoveryServer {
     try {
         if ($WUGServer -and $WUGCredential) {
             Connect-WUGServer -serverUri $WUGServer -Credential $WUGCredential -IgnoreSSLErrors -ErrorAction Stop | Out-Null
+        }
+        elseif ($WUGServer -and $NonInteractive) {
+            Connect-WUGServer -AutoConnect -IgnoreSSLErrors -ErrorAction Stop | Out-Null
+            if (-not $global:WhatsUpServerBaseURI -or ([uri]$global:WhatsUpServerBaseURI).Host -ine $WUGServer) {
+                throw "The saved WhatsUp Gold connection does not match '$WUGServer'."
+            }
         }
         elseif ($WUGServer) {
             Connect-WUGServer -serverUri $WUGServer -IgnoreSSLErrors -ErrorAction Stop | Out-Null
@@ -3818,6 +4152,8 @@ function Get-WUGMonitorLibraryMap {
     .PARAMETER AsObject
         Return the full monitor object for each name instead of just its id. Use this
         when the caller needs property bags or other monitor details.
+    .PARAMETER RejectDuplicateNames
+        Reject duplicate names, incomplete responses, and truncated pagination.
 
     .EXAMPLE
         $map = Get-WUGMonitorLibraryMap -Type active
@@ -3838,7 +4174,9 @@ function Get-WUGMonitorLibraryMap {
         [ValidateSet('active', 'performance')]
         [string]$Type,
 
-        [switch]$AsObject
+        [switch]$AsObject,
+
+        [switch]$RejectDuplicateNames
     )
 
     if (-not (Get-Command -Name 'Get-WUGAPIResponse' -ErrorAction SilentlyContinue)) {
@@ -3849,12 +4187,25 @@ function Get-WUGMonitorLibraryMap {
     $map = @{}
     $pageId = $null
     $page = 0
+    $seenPages = @{}
 
     do {
         $uri = "$($global:WhatsUpServerBaseURI)/api/v1/monitors/-?type=$Type&view=details&includeDeviceMonitors=false&includeSystemMonitors=true&includeCoreMonitors=true&limit=250"
-        if ($pageId) { $uri += "&pageId=$pageId" }
+        if ($pageId) { $uri += "&pageId=$([uri]::EscapeDataString([string]$pageId))" }
 
-        $response = Get-WUGAPIResponse -Uri $uri -Method GET
+        $response = Get-WUGAPIResponse -Uri $uri -Method GET -ErrorAction Stop
+        if ($RejectDuplicateNames -and (-not $response -or -not $response.PSObject.Properties['data'])) {
+            throw "Could not read the $Type monitor library."
+        }
+        if ($RejectDuplicateNames) {
+            $property = if ($Type -eq 'active') { 'activeMonitors' } else { 'performanceMonitors' }
+            if (-not $response.data -or -not $response.data.PSObject.Properties[$property] -or
+                $null -eq $response.data.$property -or
+                @($response.data.errors | Where-Object { $_ }).Count -or
+                @($response.errors | Where-Object { $_ }).Count -or $response.success -eq $false) {
+                throw "The $Type monitor library response was incomplete or contained errors."
+            }
+        }
 
         $monitors = @()
         if ($Type -eq 'active' -and $response.data.activeMonitors) { $monitors = @($response.data.activeMonitors) }
@@ -3864,13 +4215,33 @@ function Get-WUGMonitorLibraryMap {
         foreach ($mon in $monitors) {
             $name = if ($mon.name) { $mon.name } elseif ($mon.Description) { $mon.Description } else { $null }
             $id = if ($mon.monitorId) { $mon.monitorId } elseif ($mon.id) { $mon.id } else { $null }
-            if (-not $name -or $map.ContainsKey($name)) { continue }
+            if ($RejectDuplicateNames) {
+                $numericId = 0
+                if (-not $mon.name -or -not [int]::TryParse([string]$id, [ref]$numericId) -or $numericId -le 0) {
+                    throw "The $Type monitor library contains an entry without a valid name and ID."
+                }
+            }
+            if (-not $name) { continue }
+            if ($map.ContainsKey($name)) {
+                if ($RejectDuplicateNames) { throw "More than one $Type monitor is named '$name'." }
+                continue
+            }
             if ($AsObject) { $map[$name] = $mon }
             elseif ($id) { $map[$name] = $id }
         }
 
         $pageId = if ($response.paging) { $response.paging.nextPageId } else { $null }
         $page++
+        if ($RejectDuplicateNames -and $pageId) {
+            if ($seenPages.ContainsKey([string]$pageId)) { throw "Repeated $Type monitor library page '$pageId'." }
+            $seenPages[[string]$pageId] = $true
+        }
+        if ($RejectDuplicateNames -and $pageId -and $page -ge 100) {
+            throw "The $Type monitor library exceeded the pagination limit."
+        }
+        if ($RejectDuplicateNames -and -not $pageId -and $response.paging -and $response.paging.totalPages -gt $page) {
+            throw "The $Type monitor library response was truncated."
+        }
     } while ($pageId -and $page -lt 100)
 
     Write-Verbose "Read $($map.Count) $Type monitor(s) from the library in $page page(s)."
@@ -3896,6 +4267,10 @@ function Find-WUGDiscoveryDeviceMatch {
     .PARAMETER AlternateName
         Additional display name to accept, such as a provider-suffixed name.
 
+    .PARAMETER Strict
+        Search every page for all supplied identities and reject incomplete,
+        failed, or ambiguous results rather than choosing the first match.
+
     .EXAMPLE
         $match = Find-WUGDiscoveryDeviceMatch -Name 'sql01' -Address '10.0.0.5'
         if ($match.LookupFailed) { return }
@@ -3908,7 +4283,8 @@ function Find-WUGDiscoveryDeviceMatch {
     param(
         [string]$Name,
         [string]$Address,
-        [string]$AlternateName
+        [string]$AlternateName,
+        [switch]$Strict
     )
 
     $result = [PSCustomObject]@{
@@ -3916,6 +4292,66 @@ function Find-WUGDiscoveryDeviceMatch {
         Found        = $false
         LookupFailed = $false
         Error        = $null
+    }
+
+    if ($Strict) {
+        try {
+            if (-not $global:WhatsUpServerBaseURI) { throw 'WUG server base URI is not set.' }
+            if (-not (Get-Command -Name 'Get-WUGAPIResponse' -ErrorAction SilentlyContinue)) {
+                . (Join-Path $PSScriptRoot '..\..\functions\Get-WUGAPIResponse.ps1')
+            }
+            $terms = @(@($Address, $Name, $AlternateName) | Where-Object { $_ } | Select-Object -Unique)
+            if (-not $terms.Count) { throw 'No device identity was supplied.' }
+            $matches = @{}
+            foreach ($term in $terms) {
+                $pageId = $null
+                $seenPages = @{}
+                $page = 0
+                do {
+                    $uri = "$($global:WhatsUpServerBaseURI)/api/v1/device-groups/-1/devices/-?view=basic&limit=250&search=$([uri]::EscapeDataString($term))"
+                    if ($pageId) { $uri += "&pageId=$([uri]::EscapeDataString([string]$pageId))" }
+                    $response = Get-WUGAPIResponse -Uri $uri -Method GET -ErrorAction Stop
+                    if (-not $response -or -not $response.data -or
+                        -not $response.data.PSObject.Properties['devices'] -or $null -eq $response.data.devices -or
+                        @($response.data.errors | Where-Object { $_ }).Count -or
+                        @($response.errors | Where-Object { $_ }).Count -or $response.success -eq $false) {
+                        throw "WUG returned an incomplete device search for '$term'."
+                    }
+                    foreach ($device in @($response.data.devices)) {
+                        if (-not $device) { throw "WUG returned an invalid device in the search for '$term'." }
+                        if (($Name -and ($device.displayName -eq $Name -or $device.name -eq $Name -or $device.hostName -eq $Name)) -or
+                            ($AlternateName -and ($device.displayName -eq $AlternateName -or $device.name -eq $AlternateName -or $device.hostName -eq $AlternateName)) -or
+                            ($Address -and ($device.address -eq $Address -or $device.networkAddress -eq $Address))) {
+                            $id = 0
+                            if (-not [int]::TryParse([string]$device.id, [ref]$id) -or $id -le 0) {
+                                throw "WUG returned an invalid device ID for '$term'."
+                            }
+                            $matches[[string]$id] = $device
+                        }
+                    }
+                    $page++
+                    $pageId = if ($response.paging) { $response.paging.nextPageId } else { $null }
+                    if ($pageId) {
+                        if ($seenPages.ContainsKey([string]$pageId)) { throw "WUG repeated a device search page for '$term'." }
+                        $seenPages[[string]$pageId] = $true
+                    }
+                    elseif ($response.paging -and $response.paging.totalPages -gt $page) {
+                        throw "WUG returned a truncated device search for '$term'."
+                    }
+                } while ($pageId)
+            }
+            if ($matches.Count -gt 1) { throw 'Multiple WUG devices match the supplied identities.' }
+            if ($matches.Count -eq 1) {
+                $result.Device = @($matches.Values)[0]
+                $result.Found = $true
+            }
+        }
+        catch {
+            $result.LookupFailed = $true
+            $result.Error = $_.Exception.Message
+            Write-Warning "Device lookup failed: $($result.Error). Skipping rather than risking a duplicate."
+        }
+        return $result
     }
 
     $candidates = @()
@@ -3938,7 +4374,7 @@ function Find-WUGDiscoveryDeviceMatch {
         $match = $searchResults | Where-Object {
             ($Name -and ($_.displayName -eq $Name -or $_.hostName -eq $Name)) -or
             ($AlternateName -and $_.displayName -eq $AlternateName) -or
-            ($Address -and $_.networkAddress -eq $Address)
+            ($Address -and ($_.address -eq $Address -or $_.networkAddress -eq $Address))
         } | Select-Object -First 1
 
         if ($match) {
@@ -4112,7 +4548,7 @@ function Sync-WUGDiscoveryDeviceGroup {
         if ($DeviceId -and $DeviceId.Count -gt 0) {
             $current = @(Get-WUGDeviceGroup -ConfigGroupId $result.GroupId -GroupDevices -GroupDevicesView id -ErrorAction Stop)
             $currentIds = @($current | ForEach-Object { [int]$_.id })
-            $missing = @($DeviceId | Where-Object { $currentIds -notcontains $_ })
+            $missing = @($DeviceId | Sort-Object -Unique | Where-Object { $currentIds -notcontains $_ })
 
             if ($missing.Count -gt 0 -and $PSCmdlet.ShouldProcess($Name, "Add $($missing.Count) device(s)")) {
                 # The endpoint returns HTTP 500 somewhere between 25 and 50 ids, and applies part
@@ -4123,17 +4559,18 @@ function Sync-WUGDiscoveryDeviceGroup {
                     $batch = @($missing[$i..$end])
                     try {
                         Add-WUGDeviceGroupMember -GroupId $result.GroupId -DeviceId $batch -Confirm:$false -ErrorAction Stop | Out-Null
-                        $result.Added += $batch.Count
                     }
                     catch {
                         Write-Warning "Could not add $($batch.Count) device(s) to '$Name': $($_.Exception.Message)"
                     }
                 }
 
-                if ($result.Added -lt $missing.Count) {
-                    $verified = @(Get-WUGDeviceGroup -ConfigGroupId $result.GroupId -GroupDevices -GroupDevicesView id -ErrorAction SilentlyContinue |
-                        ForEach-Object { [int]$_.id })
-                    $result.Added = @($DeviceId | Where-Object { $verified -contains $_ }).Count
+                $verified = @(Get-WUGDeviceGroup -ConfigGroupId $result.GroupId -GroupDevices -GroupDevicesView id -ErrorAction Stop |
+                    ForEach-Object { [int]$_.id })
+                $result.Added = @($missing | Where-Object { $verified -contains $_ }).Count
+                $notAdded = @($missing | Where-Object { $verified -notcontains $_ })
+                if ($notAdded.Count -gt 0) {
+                    throw "Device group '$Name' is missing device ID(s): $($notAdded -join ', ')."
                 }
             }
         }
@@ -4182,8 +4619,8 @@ function Write-DiscoveryStats {
 # SIG # Begin signature block
 # MIImiAYJKoZIhvcNAQcCoIImeTCCJnUCAQExDzANBglghkgBZQMEAgEFADB5Bgor
 # BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCAoCcNgkbNc4EhY
-# MpBNhqQrF+8Un9/wDLV/7WRTnweTdKCCH5owggWNMIIEdaADAgECAhAOmxiO+dAt
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCAWV1ufdLSH3Xaz
+# /RrNmF4doHA+jH4Jz62sBmMDooWUUqCCH5owggWNMIIEdaADAgECAhAOmxiO+dAt
 # 5+/bUOIIQBhaMA0GCSqGSIb3DQEBDAUAMGUxCzAJBgNVBAYTAlVTMRUwEwYDVQQK
 # EwxEaWdpQ2VydCBJbmMxGTAXBgNVBAsTEHd3dy5kaWdpY2VydC5jb20xJDAiBgNV
 # BAMTG0RpZ2lDZXJ0IEFzc3VyZWQgSUQgUm9vdCBDQTAeFw0yMjA4MDEwMDAwMDBa
@@ -4356,34 +4793,34 @@ function Write-DiscoveryStats {
 # Z28gTGltaXRlZDErMCkGA1UEAxMiU2VjdGlnbyBQdWJsaWMgQ29kZSBTaWduaW5n
 # IENBIFIzNgIQB5zg5NEUf4XNOXPPdi036zANBglghkgBZQMEAgEFAKCBhDAYBgor
 # BgEEAYI3AgEMMQowCKACgAChAoAAMBkGCSqGSIb3DQEJAzEMBgorBgEEAYI3AgEE
-# MBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCBq
-# OE/+jwd0UruxyzRK7oFY1FpDCK0zo5iCToLnZhkZZzANBgkqhkiG9w0BAQEFAASC
-# AgDDjVWk9pxOORCETYfLyanhcUdWaMeZHxmpKScDOBakO44Qdyf28Wjv8qW7743f
-# S9zYlh6kUPio7WN1TUuvNvZOUmTR9xhbWgHPRV4XEtnGvJ4itvDAhDKcHstICmKO
-# H/ktJIXJAQCjmEKaxZ8JmgLEkhnzTRHZfKa++8tlft52yNPc16vwwkDKHAxoFoSf
-# ToMViChdZ1HfkEd7DhPXLoIbHgajO8Mo7KAI6lTgvPCQMn/kW/c7zkK/184s+6Zv
-# ZT4eHvd+3+ect99cNSzBL/f86gNBe4p1bwUtyZ1tTFow1IE9p7cHpgqNqiyC3bNN
-# MdcCUofE9fvzEiSTIPTkF/sYfVsgvXnKVFM1Sl03go5Q4yGigiva3lyxBhjWyP+2
-# jxHRsV9vibHfFYgjN44v0PGH64LH8sr7vKFmD8HGiSqaeUHaCM6rLVhewA11qwnP
-# YBKbo8ia9R6o3m+zxB513WqvwmYs5BQ91VZcQ9rYl6ydEEywyUt+wCe6kkF3BMI+
-# WJA0x1uDv537vZ3rouXoDXjVIXPlm3GxoZ8m2xsKl2bnOPKgbGDMCj3jHIkx/nyM
-# 13Os6o+G4qZjAiAtN1/PI1RqnhVegu84fpkLAMx7fkcZN8RlQw+bjIaAbzAyNuYK
-# FAMevxvZkl6KmW3hZqQeAwpJ+mWeomhZ8MbizHVReLbsFqGCAyYwggMiBgkqhkiG
+# MBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCDl
+# 8D9HxiEZ9zE7gJjD6dizQC3fJ9F3KlCphgH8H0xKKzANBgkqhkiG9w0BAQEFAASC
+# AgA1cdEMvhn14wVXMDY5+UJ0sEqTwRiohTM2NZvfSCDDikAZk0JNPPmopOQMFiix
+# BEjG5JxX5qPtd7jniO3ea38OfQbfPo4GCxf7LtIN5IB/KVvjAHpnTYyNOk4ZhHCC
+# 96mwlubLF2Yk+qa5bZzQOgSGiHOPn/HMCuLUzZmi466nJPJsMW3mAyxBvcjDY7Bw
+# QoPAs5wMmVu/5QHjUnbqg8DsotsgEOZGvwEN296qE7C7XLxFRZ+5WtairUZNk2ys
+# HKZUAUXT0gS8kz0Sh4x1ZMuaWyWpdvYYFrsOMPVDZPbGRff8SrzevCSvQgqUbiG8
+# /WMmeBIiLMzJfnQOns+sqFpOtlCppIPKQEH/NrL6C/VwGgjCti39Jj4i6FEqqPOM
+# wd+bZEQgGLoqGDbi3dHPp0j2cljHnKX1cxbWzboOG1YiT4yu7CPrjQibMjC9HHAP
+# 7ew2mEN7uMy/ofSFQ9dnoHUEzZw7+K5fG9sFGnqdfAl6VXdfpSGDktJUj73zwvg4
+# iFUB1Tau0lhK8aNHOdaiZ0dCPk/cINik68ll98cvORdi2lKPaTJVeRpWWFZQ7kX2
+# /4KsLLLO0tqnUM+eaLt1O9Q5rwgSu7agMdLSwz/khNXgwU8DBhE6Iq2KBRS3XaQu
+# FLUH6kqY9709T6y8CZawMp1X2w7b9vey/JDCpUEN8AuCS6GCAyYwggMiBgkqhkiG
 # 9w0BCQYxggMTMIIDDwIBATB9MGkxCzAJBgNVBAYTAlVTMRcwFQYDVQQKEw5EaWdp
 # Q2VydCwgSW5jLjFBMD8GA1UEAxM4RGlnaUNlcnQgVHJ1c3RlZCBHNCBUaW1lU3Rh
 # bXBpbmcgUlNBNDA5NiBTSEEyNTYgMjAyNSBDQTECEAhP3DNPfkVO28MPj/mSGDUw
 # DQYJYIZIAWUDBAIBBQCgaTAYBgkqhkiG9w0BCQMxCwYJKoZIhvcNAQcBMBwGCSqG
-# SIb3DQEJBTEPFw0yNjExMTMxODMzMDlaMC8GCSqGSIb3DQEJBDEiBCCJV5RRLZS5
-# 3gk7tnMOLWntZzzoeJegpJPDEBJ6278grjANBgkqhkiG9w0BAQEFAASCAgBZ3Fpd
-# ZyxoUFe2lvdQNg+BsXKhNdzKpI8ZW2Cye4ACuJ60qjt5JeN4GtOCdHtnT+dbYJef
-# BzA0TNyf49C7YNkE5u/qC5sFBpbc4EwvDAfqI1vhqb5DbF/PcmnNTIS8gIfaT1mb
-# R/X9AZNZwmNnPzoN/jm+DwEK8+kzsyP8NXLj4mGJovvWPWLk/sRXpGWLBG4BfjGK
-# aRiifBABZYO0pLkk5rEHWjPKXSg4GWw70wI08FpV7bztFrcYSyInUwX062/6MiLD
-# //SUJuCAXNlNNMp79FyljHuXFxuww0cMLzJiThKTYAufsDrJ6PPHFp1puh5IBuU7
-# +oOykNczTuLFn3AmddhR/kbh273nwCRkd+tOTJ9ql1SNEf3Nw0hIoMYuey3ETNOS
-# RuAaZBd1ccNAGDkPJw8vF+HjM4I5tE9ttnmr/dNZrhg/Q2GnRl6LIUkds5fSpVf2
-# 1VJlJ5SEsx8EpuSVsMlVSx3SDf/bEdjGGMulj5gmCj8h0u1rVmGl61R+SLqTKfn/
-# w5yJdVnGVcRqh/ibFcM0i/f51Yo0t3p+lZrpBNtXMn64H5F0cwKNkNvVd+R+jBys
-# BLrLJupGi0FDor9P4bFZuy5UBk3aYnFr8U//dYsvmUZ87talQRrG/Br4j4AtnYlj
-# IvVdGneJq9Xr5boY1tTHEXRQ3ZZRpRYJKxWsjw==
+# SIb3DQEJBTEPFw0yNjEyMDEwMDA1NThaMC8GCSqGSIb3DQEJBDEiBCD0WZOseUgb
+# nhARCT5rFjfWewEsSY9HvwZDVIuNBFczyjANBgkqhkiG9w0BAQEFAASCAgCFT1lp
+# Ytwm9b4j5ZsNOdnWo2k+kKfZlcUCZ8MkONfoeNHyGNMYuPtom4xT4DRegTH/bhXA
+# P5IvVzWlJeNuYqmOhkojfYUrNHvmOcJXGyPnVtkVEYFUfIOKNWAiSrr7rnAxUH3H
+# 5GqG51lhuCYLiCKWYw3SDcpYwykgMxYIEpJRw+tPQAXNmcno7u9R0h3QfUgHk4Pe
+# 0I0VxW5xnF8BtnypGyA+D7KyioI7K6Ii5aVj6Y5lZkIwJruh0ElfUYtrgpLWbmYE
+# suk/kTbgFkW3+a73TEG8HAyyWKSWt8jDsJFH4PH0JZHh8pY9xC9p+20gddZmbxhe
+# NXpGptIP3xNMvsbpCP7ebhyeW5nivAMIaOnXW4r67Fra0W9O/rY6LfVRS9o1Heux
+# OfH048pks7xd6VfNmPuRCVULJy2nff2FvHJVoWhamDN85f592IsLmSGPN7NFt6QN
+# PjL6uml9oefW6O3Z6unAcLre+PZGbDP+7SY4dsiOssO5BIMnJmu+fCXRCz5jf2vx
+# OSnmrCiLzsftCc9ZqyBfvsyJZBpZ/iMqphLZ6I30x84RE9/44W3p2sk5dLmj6L+y
+# khy1Ubc+ymbQSLzb+SMtQJmnL3CEhQii0958a43ZVA+L0u1ZtsR3GsqBxpHivs1H
+# T3thex5NRKaoYNFTlULY9VsqBq3RDX8sVquGag==
 # SIG # End signature block

@@ -57,7 +57,7 @@ not create devices or assign monitors.
 | **Hyper-V** | Virtual machines running on Microsoft Hyper-V hosts |
 | **Proxmox** | Virtual machines and containers on Proxmox VE servers |
 | **Nutanix** | VMs and clusters on Nutanix AHV |
-| **UniFi** | Devices and clients managed by a UniFi Network Controller |
+| **UniFi** | Network sites, devices and clients; optional Protect devices |
 | **Docker** | Containers running on Docker hosts |
 | **F5** | Virtual servers and pools on F5 BIG-IP load balancers |
 | **LoadMaster** | Virtual services on Kemp LoadMaster load balancers |
@@ -71,6 +71,14 @@ not create devices or assign monitors.
 | **TLS Certificates** | Certificate expiry and trust checks for TLS-enabled endpoints |
 | **NVIDIA GPU** | GPUs on Linux hosts via `nvidia-smi` over SSH: GPU Health, per-GPU metrics, and inventory attributes |
 | **Redfish** | Server hardware health, power, and thermals through BMCs (iLO, iDRAC, XCC, Supermicro) |
+
+F5 and Fortinet discovery query their APIs using the resolved vault credentials. F5 inventories virtual servers and pools and creates per-virtual-server monitors when usable statistics are available. Its total virtual-server connections and pool active-member performance monitors sum the numeric statistics across all entries; an empty or incomplete response fails validation rather than reporting a partial total. Fortinet inventories interfaces and VPNs and skips unavailable endpoints or invalid numeric metrics. Most provider-wide active monitors check API response codes, not the underlying resource's health.
+
+F5 and Fortinet discovery have been tested with mocks only; polling actual vendor devices remains unverified. Fortinet uses PowerShell monitors that retrieve the token from the device's WUG REST credential at poll time; the token is not stored in monitor definitions. Synthetic WUG polling confirmed password access for both active and performance scripts, while the tested REST custom header did not deliver the expected credential value. F5 aggregate performance monitors also use PowerShell and retrieve the username and password from that credential; username access has not been verified in live WUG polling. The new monitor names end in `[PowerShell]` so older REST monitors are not reused; review and remove any obsolete assignments separately. F5 and Fortinet WUG credentials are reused by name and are not updated when a vault secret changes; update them in WUG after rotation. New hostname targets must already exist in WUG; new IPv4 targets can be created by the helper.
+
+F5 push creates or reuses the credential named `F5 API - <target>` and the monitor library entries before creating devices. It uses the same discovered plan for dashboards and push, and sets polling intervals on new device templates. If an earlier run used a different WUG display name as the credential or monitor name, review the resulting library entries before removing any older ones.
+
+References: [WhatsUp Gold REST credentials](https://docs.progress.com/bundle/whatsupgold-user-help-26-0/page/REST-API.html) and [FortiGate API authentication](https://docs.fortinet.com/document/fortigate/7.4.3/administration-guide/940602/using-apis).
 
 ---
 
@@ -117,6 +125,8 @@ so WUG can alert on the fault.
 Shared WUG synchronization reuses both active and performance library entries, reads every
 assignment page, and adds only missing assignments. A failed assignment lookup prevents writes
 for that device/type rather than being mistaken for an empty list.
+Nutanix now also adds newly discovered performance monitors to existing devices; Redfish and
+Azure use the same assignment pre-check on existing devices.
 
 Inventory synchronization compares values before writing, preserves last-known values when a
 new value is null/blank, and keeps zero/false as valid values. It reports written, unchanged and
@@ -125,6 +135,47 @@ If a Proxmox cluster endpoint shares a WUG device with a physical node, their in
 once; node classification takes precedence while cluster-only facts are retained.
 VMware and Hyper-V do not copy a no-IP guest's inventory onto its host's WUG device.
 No stale attributes or legacy monitor assignments are automatically deleted.
+
+### UniFi Network and Protect
+
+The UniFi helper uses the local Network Integration API with an API key from the
+discovery vault. For read-only discovery, including Protect, run:
+
+```powershell
+.\helpers\discovery\Setup-UniFi-Discovery.ps1 -Target '<console>' -IncludeProtect -Action ShowTable
+```
+
+Protect is opt-in. The Network key is reused by default; add
+`-UseSeparateProtectKey` to resolve a separate `UniFi.<console>.Protect.Token`
+vault entry. The Protect integration API must be enabled and the chosen key must
+be authorized for it. Protect cameras, sensors, lights, bridges and link stations
+are inventoried, and each accessible device gets a planned `CONNECTED` state
+monitor. These monitors are assigned to the controller, not individual camera
+devices, on a WUG push. Video, snapshots and Protect event history are not read.
+Some API versions may not provide every collection; an explicitly requested
+Protect scan fails on an unavailable endpoint rather than reporting false zeros.
+
+Discovery only reads the UniFi APIs. A WUG push requires an existing controller
+device and explicit confirmation that API keys are stored in monitor custom
+headers. Protect active monitors have been validated by live WUG polling;
+performance sample collection has not yet been verified. Existing WUG devices
+are matched by address, then by a unique exact name, without changing their
+addresses. The helper ignores console TLS certificate errors, and retries UniFi HTTP 429 responses up
+to three times during discovery; WUG polling has its own concurrency and rate
+limits. The default per-site limit of 100 applies to Network device monitors.
+
+Run the read-only live end-to-end suite with:
+
+```powershell
+.\helpers\test\Invoke-WUGUniFiE2ETest.ps1 -Target '<console>' -IncludeProtect
+```
+
+It checks plan identities, active endpoints, numeric performance responses for
+online devices, redacted JSON, and dashboard generation. It skips performance
+samples for offline devices and deletes its temporary exports afterward.
+Optional `-MinNetworkDevices` and `-MinProtectDevices` enforce expected minimum
+inventory counts; use `-UseSeparateProtectKey` when applicable. It does not
+create WUG devices or verify WUG polling.
 
 Docker hosts with no running containers still receive host health monitoring and inventory,
 including their actual address and a zero container count. Container performance monitors

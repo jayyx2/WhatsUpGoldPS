@@ -59,6 +59,12 @@
     What to do with discovery results. When specified, skips the interactive menu.
     Valid values: PushToWUG, ExportJSON, ExportCSV, ShowTable, Dashboard, None.
 
+.PARAMETER PlanOutputPath
+    Export the discovery plan as secret-redacted CLIXML for the runner.
+.PARAMETER SkipDashboardDeployment
+    Do not copy the generated dashboard to a local WUG installation.
+.PARAMETER RequireCompletePush
+    Require a complete runner push. Currently rejected before WUG changes.
 .PARAMETER WUGServer
     WhatsUp Gold server address. Default: 192.168.74.74.
 
@@ -103,8 +109,18 @@ param(
 
     [string]$OutputPath,
 
+    [string]$PlanOutputPath,
+
+    [switch]$SkipDashboardDeployment,
+
+    [switch]$RequireCompletePush,
+
     [switch]$NonInteractive
 )
+
+if ($RequireCompletePush -and (-not $Action -or $Action -in @('PushToWUG', 'DashboardAndPush'))) {
+    throw 'Proxmox strict runner push is unavailable: inventory completeness and safe monitor credentials or device identities cannot yet be verified. WUG was not changed.'
+}
 
 # --- Output directory (persistent default for scheduled runs) -----------------
 if (-not $OutputPath) {
@@ -222,6 +238,8 @@ $plan = Invoke-Discovery -ProviderName 'Proxmox' `
     -Target $ProxmoxHosts `
     -ApiPort $ProxmoxPort `
     -Credential $ProxmoxCredential
+
+if ($PlanOutputPath) { Export-DiscoveryRunnerPlan -Plan @($plan | Where-Object { $null -ne $_ }) -Path $PlanOutputPath -ErrorAction Stop }
 
 if (-not $plan -or $plan.Count -eq 0) {
     Write-Warning "No items discovered. Check Proxmox connectivity and API token."
@@ -1297,7 +1315,8 @@ public static class SSLValidator {
 
                 # Also fetch config for socket/core counts
                 $cfgResp = $null
-                try { $cfgResp = & $dashInvokeApi "${dashBaseUri}/api2/json/nodes/${vmNode}/qemu/${vmid}/config" $dashHdrName $dashHdrVal '1' } catch {}
+                try { $cfgResp = & $dashInvokeApi "${dashBaseUri}/api2/json/nodes/${vmNode}/qemu/${vmid}/config" $dashHdrName $dashHdrVal '1' }
+                catch { Write-Warning "Could not fetch configuration for VM $($dev.Name)" }
                 $sockets = if ($cfgResp -and $cfgResp.data.sockets) { $cfgResp.data.sockets } else { '1' }
                 $cores   = if ($cfgResp -and $cfgResp.data.cores) { $cfgResp.data.cores } else { $d.cpus }
 
@@ -1329,6 +1348,7 @@ public static class SSLValidator {
                 Write-Host "  VM: $($dev.Name)" -ForegroundColor DarkGray
             }
             catch {
+                Write-Warning "Could not fetch status for VM $($dev.Name)"
                 $dashboardRows += [PSCustomObject]@{
                     Type = "VM ($vmid)"; Name = $dev.Name
                     Status = if ($dev.Attrs['Proxmox.VMStatus']) { $dev.Attrs['Proxmox.VMStatus'] } else { 'unknown' }
@@ -1379,6 +1399,7 @@ public static class SSLValidator {
                 Write-Host "  CT: $($dev.Name)" -ForegroundColor DarkGray
             }
             catch {
+                Write-Warning "Could not fetch status for container $($dev.Name)"
                 $dashboardRows += [PSCustomObject]@{
                     Type = "CT ($ctid)"; Name = $dev.Name
                     Status = if ($dev.Attrs['Proxmox.VMStatus']) { $dev.Attrs['Proxmox.VMStatus'] } else { 'unknown' }
@@ -1416,7 +1437,9 @@ public static class SSLValidator {
                 "${env:ProgramFiles(x86)}\Ipswitch\WhatsUp\Html\NmConsole"
                 "${env:ProgramFiles}\Ipswitch\WhatsUp\Html\NmConsole"
             )
-            $nmConsolePath = $nmConsolePaths | Where-Object { Test-Path $_ } | Select-Object -First 1
+            $nmConsolePath = if (-not $SkipDashboardDeployment) {
+                $nmConsolePaths | Where-Object { Test-Path $_ } | Select-Object -First 1
+            }
 
             if ($nmConsolePath) {
                 $wugDashDir = Join-Path $nmConsolePath 'dashboards'
@@ -1433,7 +1456,7 @@ public static class SSLValidator {
                 }
                 Deploy-DashboardWebConfig -Path $wugDashDir
             }
-            else {
+            elseif (-not $SkipDashboardDeployment) {
                 Write-Host ""
                 Write-Host "WUG NmConsole directory not found locally." -ForegroundColor Yellow
                 Write-Host "Copy the file to your WUG server:" -ForegroundColor Yellow
@@ -1453,8 +1476,8 @@ Write-Host "Re-run anytime to discover new Proxmox nodes/VMs." -ForegroundColor 
 # SIG # Begin signature block
 # MIImiAYJKoZIhvcNAQcCoIImeTCCJnUCAQExDzANBglghkgBZQMEAgEFADB5Bgor
 # BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCD3PeWhOQt+Wh+E
-# rqU/YhuLougPZXYfGGb1mdGgnqUu3KCCH5owggWNMIIEdaADAgECAhAOmxiO+dAt
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCDgsVlqvxauV9TI
+# yeVd9FiI/bqQ9Y8V7XF693WEIyXdh6CCH5owggWNMIIEdaADAgECAhAOmxiO+dAt
 # 5+/bUOIIQBhaMA0GCSqGSIb3DQEBDAUAMGUxCzAJBgNVBAYTAlVTMRUwEwYDVQQK
 # EwxEaWdpQ2VydCBJbmMxGTAXBgNVBAsTEHd3dy5kaWdpY2VydC5jb20xJDAiBgNV
 # BAMTG0RpZ2lDZXJ0IEFzc3VyZWQgSUQgUm9vdCBDQTAeFw0yMjA4MDEwMDAwMDBa
@@ -1627,34 +1650,34 @@ Write-Host "Re-run anytime to discover new Proxmox nodes/VMs." -ForegroundColor 
 # Z28gTGltaXRlZDErMCkGA1UEAxMiU2VjdGlnbyBQdWJsaWMgQ29kZSBTaWduaW5n
 # IENBIFIzNgIQB5zg5NEUf4XNOXPPdi036zANBglghkgBZQMEAgEFAKCBhDAYBgor
 # BgEEAYI3AgEMMQowCKACgAChAoAAMBkGCSqGSIb3DQEJAzEMBgorBgEEAYI3AgEE
-# MBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCB0
-# uyPUhkbMc71rg19lhwWuvHBOozfgFlcn4XFQHTX/9zANBgkqhkiG9w0BAQEFAASC
-# AgDjX1LIgcRDQVkU2HksQhRcLVjQo4Wh0oztWtKFNcbQ/9yCaEcII4WzMnuvmpp1
-# QpM8Qtmes9dfwUvsMJcfs7+LEzmtoAQMw4sQDLVvhqvRyoMAydQXQnYwLty6Gg/Q
-# PZtlJ8CucKb8BY1psNCcwDxH43rb2MatY/hW14OHpPHw7BYXF7rk7OZ4Sh5XE6k6
-# Hdx2xFV5Qg9XhF2RUzfLrpksF6Slh70Twsb9poTH4f17ITyYS5WH/bu3E8eKejNU
-# J7oD6UgjNi0xAHbPdZkPy8MAK/OzGiX84384wr6TYnC7PmMUUAWPKIDBLPe+cmzx
-# bTSise105/TPUSUnk6CTkewH4R0Q6RKK7u2rl6UMg8z+wPJutc+E3ymnWX8prOpT
-# BS6Pb51NA8OcEJ5CBsnroLPTsHxNcK1Hsu2/fX0oKWAmIBz72k0Gavh8FEjKlNsh
-# QLwZNXHXyMeeLau0jBHNHxAwTwJSWbGj/BtCymPxlgZgQtSgWVmeOl3Pue5xLEnt
-# Ame81k99dtL0QNJb/QXCOg+kKwnyJAdt7iuvk8QYjA0Gp7fbKD6s0ssoLbSpGhmA
-# ZEruhbTO17R5FpoeE7l4nhjB0nUY9ni1BItDREHKByZv7ToNv8E7Mv4ejAlcT8nn
-# 2RVLY6h1FZ0+eG6NwQo6ybzNWfsXqzO6AITjvLXubht5oaGCAyYwggMiBgkqhkiG
+# MBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCDU
+# 4Ggx9rlI1EtnoP4s5PI/nQCLm8PWREwCokXz6plpmzANBgkqhkiG9w0BAQEFAASC
+# AgCUFDCVBYzSq2sp0YaJ67hfyAcyOGJcMBYk9I/PFHM6s8uePCCnlE2b9BP0rgBM
+# 0oIYEpursP3ZDSPdPNuDifB22PODkicO/TA/OLDY9OTQQSlwFJAd4pIb2H5WmdQn
+# +xyL6eSPhQjt8PObATKCSBXEPLw1uzFsegtQcoskIWmTn/vNnd2qO51D0gfoNyoS
+# ivhOSj4x3QM7MyLmnesqRMBRblxMz0qjqaIbcbKFtwwbrvws1GGyy0FJMsrrS0+t
+# eU2od1DVdDNv7HBu3IIcEwtgAgyVTAYYDB1Gk/wsaYRlShEVuLMirs56vQZaSbr+
+# yeUxPMHq7LQrZdfQJ4i8DIUX3fQpDs7M3kLcedmnhXqfN1g03/n6R5cST/0huZyO
+# VJbD0smXBOv6eyy80dcfhPfTBdyrjVu8iRGPNL0Y9tsoEThSv9cCwLeEj0HP3eyu
+# uofnQ1IZeDRPt2emomT1MKQUcytIXZ6tV+tsSTQL7UcPQaPdtcsDpAaPAsFo9ZfS
+# mswL0tAXjLzdj7Bki4KUyeRFG9++H4QG0QVuIMolRrcbwJZbLWgn5hClM7Ffp8qo
+# I+0hE2LtrqiiZ1n6GAdTuep4APGTr3Eq3XaD0JZENwIlFQKSWI+TgYPQRfwZEExl
+# o3S/dM87QL/bVxu9oLQLtZhv36Ar4UWO8wb0aGi2Zq41jqGCAyYwggMiBgkqhkiG
 # 9w0BCQYxggMTMIIDDwIBATB9MGkxCzAJBgNVBAYTAlVTMRcwFQYDVQQKEw5EaWdp
 # Q2VydCwgSW5jLjFBMD8GA1UEAxM4RGlnaUNlcnQgVHJ1c3RlZCBHNCBUaW1lU3Rh
 # bXBpbmcgUlNBNDA5NiBTSEEyNTYgMjAyNSBDQTECEAhP3DNPfkVO28MPj/mSGDUw
 # DQYJYIZIAWUDBAIBBQCgaTAYBgkqhkiG9w0BCQMxCwYJKoZIhvcNAQcBMBwGCSqG
-# SIb3DQEJBTEPFw0yNjExMTMyMDIwMDRaMC8GCSqGSIb3DQEJBDEiBCD3f1hn5oy5
-# 2DUxKUfm/JG5foB6z+OxQfzECl4u8IMYCTANBgkqhkiG9w0BAQEFAASCAgAjxMrn
-# 4dvswVF2xsqzcJKUcMKeCP/86XJrIBTBjQUKMHEbzLUWWlFZW9l+NqPir0cQs6a9
-# iMTO3gU/ApmHi3Jk1FGvJ8Di9ENlips5NswXXDETG0eJg1fMpnjCnDM5t/GLHByI
-# uz+nwhjYyPfWqDquwO5Qflxl9HLrTTMKOAz6HxWNV8wB+psWmj/b6XaY4FRSeaQb
-# FhoeeOAH3/6X4SOvMo/zPUinEjfqnS9a4KJJyBUvM8ck/B3DEYRBy0EuNRr+SFey
-# yoJvBX3xVEMQonSES+tup1Ji4wk2kG3oPFesbUrlN2PQSTvp9yQ7DwQdXgIZan9b
-# GfwlBYEXxCM5Jip71qtc0YEdC6Q6F0U7CNS7OJ/k5UzBBC1hkex5/aPHmPoxD0bi
-# znM0kU+DYEHdb06ACUgId1k+P7v+wzmjYPeSIRFR6X3xE09HQfb0W8uOZEvAm7Cl
-# Ljgs5lHbxzpmfYEdAfko7rxed8KDOr0k1pRvvvKkqiPNkAay0kmSJoLGwfKYfsM6
-# 30kJJiclq8HruEh1Fh52b+qTMWuxcnlrRFxWPSf+ymRL4+4mXzH2UPrfwxoT+pKX
-# b0m0mIrTqzD5VIZl7gf52UPe0lQCNdLlLgcKkPzpgGw2Yo5sPh8bdNUNxadigaaV
-# eeGkLD8Dx731d0k2Nt3bXcaNEGZekNaPUt6BvA==
+# SIb3DQEJBTEPFw0yNjEyMDEwMDMzMTZaMC8GCSqGSIb3DQEJBDEiBCCq8OBl6x0i
+# Kl30f7MEwGV9Ba8kfn1jdKMFCcUDUI1VLDANBgkqhkiG9w0BAQEFAASCAgAPNDuT
+# iSjb1TvhXVQQAzmkyVTiZ5FdE8k8PWj1q4ebrn7wPctpTYzEfc15ZuN1NbFEzjHH
+# sTU1oviV96UiIwSCMXmglUL5j9w8mS/VZ+gMT1M3SPC4F3NLqjpjFW4AsqoB0Vxe
+# /0fUsHzBXfhgBaLiFy6lgfgzkGXHO3Utw7SBYVntGfZqY549ENfY99NiM/0mSE1l
+# B80YTVeUhxekqCo+6kaqurY1UafCHG8/AIDoSh4EL+kx+IgImwMaPZtsem8tlMz7
+# w6OKVHmO+Fupr+NGw0i51Uin079KfGqtgULD6s059ZTekf0nzi270dqRoQa/I1yH
+# MZ9iwbLYR+kXkeqyXQcjPCx/0b0sCOWwJ0a56VdJBjxZT1B2NS735AqX54yVhu9N
+# Od+aHKbz1zM90gvyQQSfMlhWwEee81bXMPk9R64KQU3CXgSC6OJmM20vRGmEOOEs
+# 4nDpHDKPMZ7lvJ00Cj/nFmY0Lj3pP9g1Ghz7bjj1iqYiTAJcEqPjOPZ2lUxHZ5Fs
+# wRmbeTXTwnQEgbPFx7KAhu63NUq91SNnVr4sVR/MRVhcVjqbCZM+ZLFu6JyeljdE
+# s95+bqxPlgFpDFavZ20eYbkjzacDarxACyktjNGEORcBd23PhehWfsEP1yWQV5LO
+# qzgF+4OQMP8dvsUMRoRPyOUq1yGpOEJVSjycgQ==
 # SIG # End signature block

@@ -41,6 +41,13 @@
     What to do with discovery results. When specified, skips the interactive menu.
     Valid values: PushToWUG, ExportJSON, ExportCSV, ShowTable, Dashboard, None.
 
+.PARAMETER SkipDashboardDeployment
+    Do not copy the generated dashboard to a local WUG installation.
+
+.PARAMETER PlanOutputPath
+    Export the discovery plan as secret-redacted CLIXML for the runner.
+.PARAMETER RequireCompletePush
+    Require provider paging, API success, and target coverage to be proven before pushing.
 .PARAMETER WUGServer
     WhatsUp Gold server address. Default: 192.168.74.74.
 
@@ -81,8 +88,18 @@ param(
 
     [string]$OutputPath,
 
+    [string]$PlanOutputPath,
+
+    [switch]$SkipDashboardDeployment,
+
+    [switch]$RequireCompletePush,
+
     [switch]$NonInteractive
 )
+
+if ($RequireCompletePush -and -not $Action) {
+    throw 'VMware strict runner push is unavailable without an explicit action. WUG was not changed.'
+}
 
 # --- Output directory (persistent default for scheduled runs) -----------------
 if (-not $OutputPath) {
@@ -207,6 +224,38 @@ $plan = Invoke-Discovery -ProviderName 'VMware' `
     -Target @($VMwareServer) `
     -ApiPort $DefaultPort `
     -Credential @{ Username = $VMwareCred.UserName; Password = $VMwareCred.GetNetworkCredential().Password; PSCredential = $VMwareCred; UseRestApi = $UseRestApi }
+
+if ($RequireCompletePush -and $Action -in @('PushToWUG', 'DashboardAndPush')) {
+    $completenessByTarget = $global:VMwareDiscoveryCompletenessByTarget
+    $incompleteReasons = New-Object System.Collections.Generic.List[string]
+    foreach ($targetValue in @($VMwareServer)) {
+        $targetAddress = [string]$targetValue
+        $proof = $null
+        if ($completenessByTarget -is [hashtable] -and $completenessByTarget.ContainsKey($targetAddress)) {
+            $proof = $completenessByTarget[$targetAddress]
+        }
+        if (-not $proof) {
+            $incompleteReasons.Add("provider completeness proof is missing for '$targetAddress'")
+        }
+        elseif (-not $proof.PagingVerified) {
+            $incompleteReasons.Add("inventory paging is not verified for '$targetAddress'")
+        }
+        elseif (-not $proof.Complete) {
+            $incompleteReasons.Add("provider marked inventory incomplete for '$targetAddress'")
+        }
+        if ($proof -and $proof.FailedApiCalls -gt 0) {
+            $incompleteReasons.Add("$($proof.FailedApiCalls) required inventory API call(s) failed for '$targetAddress'")
+        }
+        if (-not @($plan | Where-Object { $_.DeviceIP -eq $targetAddress }).Count) {
+            $incompleteReasons.Add("no discovery items cover target '$targetAddress'")
+        }
+    }
+    if ($incompleteReasons.Count -gt 0) {
+        throw "VMware strict runner push is unavailable: $($incompleteReasons -join '; '). WUG was not changed."
+    }
+}
+
+if ($PlanOutputPath) { Export-DiscoveryRunnerPlan -Plan @($plan | Where-Object { $null -ne $_ }) -Path $PlanOutputPath -ErrorAction Stop }
 
 if (-not $plan -or $plan.Count -eq 0) {
     Write-Warning "No items discovered. Check vCenter connectivity and credentials."
@@ -585,7 +634,7 @@ switch ($currentChoice) {
                 "${env:ProgramFiles(x86)}\Ipswitch\WhatsUp\Html\NmConsole"
                 "${env:ProgramFiles}\Ipswitch\WhatsUp\Html\NmConsole"
             )
-            $nmConsolePath = $nmConsolePaths | Where-Object { Test-Path $_ } | Select-Object -First 1
+            $nmConsolePath = if (-not $SkipDashboardDeployment) { $nmConsolePaths | Where-Object { Test-Path $_ } | Select-Object -First 1 }
             if ($nmConsolePath) {
                 $wugDashDir = Join-Path $nmConsolePath 'dashboards'
                 if (-not (Test-Path $wugDashDir)) { New-Item -ItemType Directory -Path $wugDashDir -Force | Out-Null }
@@ -601,7 +650,7 @@ switch ($currentChoice) {
                 }
                 Deploy-DashboardWebConfig -Path $wugDashDir
             }
-            else {
+            elseif (-not $SkipDashboardDeployment) {
                 Write-Host ""
                 Write-Host "WUG NmConsole directory not found locally." -ForegroundColor Yellow
                 Write-Host "Copy the file to your WUG server:" -ForegroundColor Yellow
@@ -621,8 +670,8 @@ Write-Host "Re-run anytime to discover new VMware hosts/VMs." -ForegroundColor C
 # SIG # Begin signature block
 # MIImiAYJKoZIhvcNAQcCoIImeTCCJnUCAQExDzANBglghkgBZQMEAgEFADB5Bgor
 # BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCDmfNXNPAc9/Bvr
-# sFH4pociox3JFaYMl5GsNJg4vUINZ6CCH5owggWNMIIEdaADAgECAhAOmxiO+dAt
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCCpSVZGG1VFePwR
+# ITrE8FkCC/UZv1XdYmArl7hoTaFsPKCCH5owggWNMIIEdaADAgECAhAOmxiO+dAt
 # 5+/bUOIIQBhaMA0GCSqGSIb3DQEBDAUAMGUxCzAJBgNVBAYTAlVTMRUwEwYDVQQK
 # EwxEaWdpQ2VydCBJbmMxGTAXBgNVBAsTEHd3dy5kaWdpY2VydC5jb20xJDAiBgNV
 # BAMTG0RpZ2lDZXJ0IEFzc3VyZWQgSUQgUm9vdCBDQTAeFw0yMjA4MDEwMDAwMDBa
@@ -795,34 +844,34 @@ Write-Host "Re-run anytime to discover new VMware hosts/VMs." -ForegroundColor C
 # Z28gTGltaXRlZDErMCkGA1UEAxMiU2VjdGlnbyBQdWJsaWMgQ29kZSBTaWduaW5n
 # IENBIFIzNgIQB5zg5NEUf4XNOXPPdi036zANBglghkgBZQMEAgEFAKCBhDAYBgor
 # BgEEAYI3AgEMMQowCKACgAChAoAAMBkGCSqGSIb3DQEJAzEMBgorBgEEAYI3AgEE
-# MBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCCy
-# Uun4ukcsEmb8GyeWUtFoPCfj+7TjkT/B5ZdM6EEFETANBgkqhkiG9w0BAQEFAASC
-# AgBIMBnpS33vJdg32BoSFyjw0pc4wPbPeEMIhUos16VyYL1//mxucfIwbv5y3GxR
-# qc6+24FMN/3OBWMnJghis0Kr7a4wc3cTjfBnwl6Vwxvh/C6qqThyXBxKnkS1gFFW
-# 4I/rxsWKPRHHKHNc75VTorWpJ53aYeabq12O62GZZmshdshwxOOMfgy85qCAPqiH
-# 6izAQumeumA2r7J3Qo+ucqBfaqamTxN60jR0USeG78jRtz3tlM79xAIU7MgPLgkW
-# 9Q5+wzjc1v+TEdQr1ZCjJ1bB+3an+Ok4HvB8mOMP957zUhGWu2Y5F1j574hGNjX+
-# cORPjZW4qMNqn31lZuJJsDePg0YZtI1I+8aYpyEps08y0JbQ5rtHB++kJUGNCTHi
-# gkZlRTkHyHh7jpvEpkHYvToAYAlN1b4T1iI9BA4IKLjO7FCinmQncCKGur3W7kDQ
-# EVvtXxvGK7COk9hqmgnguUPug47kcWGKUEZQH+HQcCQA7Njcm7XREytqem+DdMsg
-# 5RasdWhmMHbhQrMXerUyfrOaJ/YH31o9cAQZPQMu0cRcyhj3549mprBFwpHpWdO8
-# McR2j6WsCKxQO1PGDPatGJ/ciytdHb8RIUZMgk32T5HASWrp3Oe+a72Dr980Yt19
-# R/nT9bkqeiIvJc7iEIn92/4ITAkLBbhOeZ+Id+a7ynSUaKGCAyYwggMiBgkqhkiG
+# MBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCBp
+# 0IHft4gHonaqb6gCQnC/KR8CDJVkqZsaCCFmoLkSmzANBgkqhkiG9w0BAQEFAASC
+# AgC/RGJsgSkCDk3oLyD6M5m2hDs7T3mLmsdB7hKD5uHpGmp8dnx5T+sOIjUekF4j
+# fUWw0ZFy+y6nbB/clw/fByKyNLLkzy1miJbqnsyGI0Mph/x3+r3ZOXhNFC2XA2GE
+# pOSmz7QN/zXUJZJts9wT0TKffkMv4Q7YpS8VaQcoZ/RyZWjodKXs5rOG133Jo4HH
+# 0CKuft9xMNpNP39v0QMHhttb1OvBgPMJk2N/HK5k6qmSSsyVCjqbhXiLHNIzw9cw
+# rQSOLus/4HiLcNfRZFlrlXEJFwyPXhpm7vfecmGFHcg7BEDmiGiB+BXtEmleZvD1
+# U3+UNZ0qn/Tv4QS5hTqSvmSgMn3S+fyuaZJwOmYBS5CUS+hXNx5cfUPW0Lh5UNTr
+# qAt3fwrMCGViGjQ+vfTpZKGbyEHdToxF4DYyZbF60TVoyjOBk2gIWImrCbfkvAIt
+# IBSQ2kAdQVWKk5cl6JDrp+DaLY873S48hgFJiW3ve+qCXmye28x6Lv8xIWE7uYLH
+# B9tkGH6IUHXzh2MpByqxgPaRTM8QZzpw0pUfahWUH/v50c3/K8EB5ORwrg50znEy
+# ia0F6D+Kap9LdQgb6iaJR/ltLl3s+rXUXx3Fbdy3R19iPDWBQQaCvut+BoReDeZc
+# 4ZGvLxISFrkgqOOdEf2PPIuIP9Xd8gSQtNUqEVoPYHnoZaGCAyYwggMiBgkqhkiG
 # 9w0BCQYxggMTMIIDDwIBATB9MGkxCzAJBgNVBAYTAlVTMRcwFQYDVQQKEw5EaWdp
 # Q2VydCwgSW5jLjFBMD8GA1UEAxM4RGlnaUNlcnQgVHJ1c3RlZCBHNCBUaW1lU3Rh
 # bXBpbmcgUlNBNDA5NiBTSEEyNTYgMjAyNSBDQTECEAhP3DNPfkVO28MPj/mSGDUw
 # DQYJYIZIAWUDBAIBBQCgaTAYBgkqhkiG9w0BCQMxCwYJKoZIhvcNAQcBMBwGCSqG
-# SIb3DQEJBTEPFw0yNjExMTMxODMzMjVaMC8GCSqGSIb3DQEJBDEiBCDDvkFRl6wI
-# Usi7/lGMw0V8whc53ztNkS6jFOupDYevdzANBgkqhkiG9w0BAQEFAASCAgCoWu7o
-# 4R4G7GxZa/Mu54E0AY/0JOU7kJo05bfF5maATSzIR7nylqFcwVOkwnTMc7aR4YTM
-# luFY23hxDDviCLILSxFF2tNM56nkf0QFTir9PUrBfGALrxFLUH7msw9dLYKwzKN7
-# 6wttbXFeCaJtOQB3nwwHIxvwL8Wy3rD2EsnDwSbrmPZAxHXo3xu6LoH5RuJ8Rlcc
-# tbmQ9yYjqd7aQbsxzQ1RFh+WIxW0tWEQKLDP4QzamxBaxiQUXIB3+HkLG34kN1Qv
-# 2Y1Gd3pMD746uZF5cnL2VawPAfPh/Xc5Ete132gWihiFb8KSpS5iRvHHNvEYq6sq
-# 3hbdlrizLyTSIYAoF2bD85ThOcsVHROvx93t2uUAQJqeZ8A9YlJpnDIFk+C0RPLM
-# zFOjff52PDnCnwQxJ03INGXqk1NO1fbFWmGcXRrtoLw/qn3c+Fu8gsXIBJqSOQBB
-# Df2gaj0E/0bjDb8I6WremmRWr0RS9j5H2kpURUr4wekrYVtquCZT+azM6DHNHHA1
-# WzPEjd3SGzgUjP+p+pc6JCUlY1wTJtNlZpWXzBGn8iKwnekGKD+iBEVBortZ2dAh
-# CTfApSQHhEOYANwhbfHZwoUS3tQyM6X22tfIo36/W6rZh4CEUU6cxt8qfLy9Tu8b
-# EJMJopgkhgB8YZxSZVWe0wzAcFcqD1FuId5RUQ==
+# SIb3DQEJBTEPFw0yNjEyMDEwMDQwMzRaMC8GCSqGSIb3DQEJBDEiBCCHbCwrSBYa
+# nEK4DUGmh267wvTc8dSKfLSeNd0WCuDoczANBgkqhkiG9w0BAQEFAASCAgBPClO1
+# MasdxeEmQrWjjTfCp0nBRGvC2+Uyf62Nz6Y41ku11zTT8HZOHKu+e6akVQSR/dCV
+# 0uoYptkmR3MKONrWufFptHEwtIHX3vx0SubXFyqj0yqrttpDZlwsRdVpK4YsBfLX
+# bv7tV9OxYKee+/xqzpwPZH3vzxbWIEv35Xm+Y3LZMss+omCanNTO8lHyCqYJW9t7
+# Y3H+A6SAAc6xoEUC0FZlDXVYx91H2xGdtXSHHjFcuDqmdqH2B3mCiNhANbgOho2Y
+# +Up+uF7i2/NGaV4vRbSiyQasoCaNC/lsfI9uUibsgGUhuI1yT1PXixVwaXpEVtKR
+# NsKDIKn+VJeqRgi0RVSZqXUGbVC8s6G9/I1IVSfqtWmXSZYqKisbqjOosogQTjpj
+# Hq8rI29IIAJ94wkmATS607lufk6s9dD5D3Xlj2fJ9C487zIAUiqL4f62u1wX3buz
+# 2jpDGMEVw4r6T9efm9zAitxlitEIkLKHeJkYqKFemHTuW9CWhyb4ae6/ft/AAzGd
+# 5n9Sz5VACId0AH9U3A/heZ3OzU9cegDmSX4lgfyHV59pK9sMY9aOOyi7yV9abvfA
+# g7GLHc7MhGnn9NaqTfxfYaHnRBHdLS7cSgQEESqNRp/2frnzzn5PNF0qW9X9RyTC
+# w2MH8Iq4pn0w6zpz5lljOyuep9nTNb7c270Cig==
 # SIG # End signature block

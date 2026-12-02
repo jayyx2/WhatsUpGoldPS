@@ -77,6 +77,40 @@ The wizard collects Cisco WLC and CUCM SNMP credentials even when testing is
 skipped. A saved credential with a different SNMP version is not removed or
 replaced; choose a different vault entry instead.
 
+### Wizard provider options
+
+All 26 setup providers are available in `Start-WUGDiscoverySetup.ps1`. The
+wizard collects the following options and uses the same prepared arguments for
+direct and UAC-elevated task registration:
+
+* **Azure:** an explicit subscription GUID, existing WUG OAuth2 credential ID,
+  and confirmation of complete service-principal visibility for push schedules.
+* **Proxmox:** optional pinned reporting, and a required SHA-256 certificate pin,
+  Token authentication, one target, and existing WUG REST credential ID for pushes.
+* **GCP:** project IDs and one existing WUG OAuth2 credential ID for pushes.
+* **LoadMaster:** one saved credential per appliance and one corresponding WUG
+  REST credential ID per target for pushes. Password authentication is required;
+  API-key reporting uses the appliance's existing `.ApiKey` vault entry.
+* **UniFi:** Protect discovery, separate Protect vault keys, and the per-site
+  device limit. Push schedules require explicit acknowledgement of API-key
+  storage in the WUG monitor library.
+* **ConfigDrift:** vendor profile, collection commands, policy packs, and baseline
+  store path. Enter commands individually; quotes and separators are preserved.
+  Linux and generic profiles require a command. Do not put credentials in commands,
+  which are stored in task arguments.
+* **Fortinet:** required VPN tunnels, HA members, and license statuses.
+* **OCI:** region selection and PowerShell 7 for both discovery tests and tasks.
+  If a shared push action is selected, the wizard asks for an OCI reporting action
+  or skips OCI explicitly; it does not enable the unsupported push path.
+
+Discovery tests remain dashboard-only and do not push to WUG. They receive the
+selected provider options, including Proxmox pins and UniFi/ConfigDrift settings.
+Failed tests prevent push task preparation. Missing prerequisites or declined
+confirmations leave that provider unscheduled and report why; existing WUG
+credentials are neither created nor rotated by this configuration step.
+Advanced setup, runner, and scheduler parameter names still differ where their
+roles differ; the wizard maps them rather than requiring identical parameter sets.
+
 ### Shared SNMP profiles
 
 Cisco WLC, CUCM and Network Neighbors can use the same named vault entry for

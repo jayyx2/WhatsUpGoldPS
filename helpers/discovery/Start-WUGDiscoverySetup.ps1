@@ -12,6 +12,11 @@
       Step 5 - Optionally schedule recurring discovery tasks
       Step 6 - Optionally schedule dashboard copy to WUG web console
 
+    Provider options are carried through discovery tests and both direct and
+    elevated task registration. Strict pushes collect existing WUG credential
+    IDs and provider-specific confirmations; they do not create or rotate them.
+    OCI tests and schedules use PowerShell 7 and remain reporting-only.
+
     All credentials are stored in the local DPAPI-encrypted vault so
     future runs (interactive or scheduled) are seamless.
 
@@ -221,7 +226,7 @@ $providerDefs = [ordered]@{
         CredVault   = $null
         AuthChoices = $null
         ApiPort     = 443
-        Notes       = 'Uses the local read-only Network API key. WUG push stores that key in REST monitor templates and requires explicit opt-in; scheduled WUG pushes are disabled.'
+        Notes       = 'Uses the local read-only Network API key. WUG push stores that key in REST monitor templates and requires explicit acknowledgement.'
     }
     GCP      = @{
         Label       = 'Google Cloud Platform (GCP)'
@@ -256,8 +261,8 @@ $providerDefs = [ordered]@{
         CredType    = $null
         CredVault   = $null
         AuthChoices = @(
-            @{ Key = '1'; Label = 'API Key (recommended for WUG monitoring)'; Value = 'ApiKey'; CredType = 'BearerToken' }
-            @{ Key = '2'; Label = 'bal:password (standalone discovery or Basic Auth)'; Value = 'Password'; CredType = 'PSCredential' }
+            @{ Key = '1'; Label = 'API Key (reporting only)'; Value = 'ApiKey'; CredType = 'BearerToken' }
+            @{ Key = '2'; Label = 'bal:password (required for WUG push)'; Value = 'Password'; CredType = 'PSCredential' }
         )
         ApiPort     = 443
         Notes       = 'Requires LoadMaster firmware 7.2.50+ for APIv2 JSON support.'
@@ -392,7 +397,7 @@ $providerDefs = [ordered]@{
     ConfigDrift = @{
         Label       = 'Configuration Drift (SSH baseline, diff and policy)'
         Script      = 'Setup-ConfigDrift-Discovery.ps1'
-        TargetLabel = 'Cisco IOS device(s) - IP or FQDN (comma-separated)'
+        TargetLabel = 'Configuration source host(s) - IP or FQDN (comma-separated)'
         TargetDefault = ''
         TargetParam = 'Target'
         CredType    = 'PSCredential'
@@ -460,6 +465,97 @@ function Write-WizardHeader {
 function Write-WizardNote {
     param([string]$Text)
     Write-Host "  $Text" -ForegroundColor Gray
+}
+
+function Read-WizardPositiveInteger {
+    param([string]$Prompt, [int]$Default = 0, [int]$Maximum = [int]::MaxValue)
+    while ($true) {
+        $value = Read-Host -Prompt $Prompt
+        if ([string]::IsNullOrWhiteSpace($value) -and $Default -gt 0) { return $Default }
+        $number = 0
+        if ([int]::TryParse($value, [ref]$number) -and $number -gt 0 -and $number -le $Maximum) { return $number }
+        Write-Warning "Enter an integer between 1 and $Maximum."
+    }
+}
+
+function New-WizardScheduleArguments {
+    param([string]$Provider, [hashtable]$Config, [string]$Action)
+    $args = @{ Mode = 'Provider'; Provider = $Provider; Action = $Action }
+    if ($Provider -eq 'Azure') {
+        if ($Config.Credential -isnot [PSCredential] -or $Config.Credential.UserName -notmatch '^[^|]+\|') {
+            throw 'Azure tenant ID could not be resolved from the service principal credential.'
+        }
+        $args.Target = @(($Config.Credential.UserName -split '\|', 2)[0])
+        if ($Config.Target) { $args.AzureSubscriptionFilter = $Config.Target }
+    }
+    elseif ($Config.Target) {
+        $args.Target = @($Config.Target -split ',' | ForEach-Object { $_.Trim() })
+    }
+    if ($Config.AuthMethod) { $args.AuthMethod = $Config.AuthMethod }
+    if ($Config.SnmpProfile) { $args.SnmpProfile = $Config.SnmpProfile }
+    if ($Config.ApiPort) { $args.ApiPort = $Config.ApiPort }
+    foreach ($entry in $Config.ScheduleOptions.GetEnumerator()) { $args[$entry.Key] = $entry.Value }
+
+    if ($Action -notin @('PushToWUG', 'DashboardAndPush')) { return $args }
+    if ($Provider -eq 'OCI') { throw 'OCI WUG push is unavailable; select a reporting action.' }
+    if ($Provider -eq 'UniFi') {
+        Write-Warning 'UniFi WUG monitor definitions store the API key in the monitor library.'
+        $ack = Read-Host -Prompt '  Allow UniFi API-key storage in WUG monitor library? [Y/N, default: N]'
+        if ($ack -notmatch '^[Yy]$') { throw 'UniFi push was not approved; no task was registered.' }
+        $args.AllowApiKeyInMonitorLibrary = $true
+    }
+    if ($Provider -in @('Azure', 'GCP', 'Proxmox', 'LoadMaster')) {
+        $connection = Resolve-DiscoveryCredential -Name 'WUG.Server' -CredType WUGServer -NonInteractive
+        if ($connection -isnot [hashtable] -or -not $connection.Server -or $connection.Credential -isnot [PSCredential]) {
+            throw 'Strict push requires WUG.Server in the selected vault; configure it before scheduling.'
+        }
+        if ($Provider -eq 'Azure') {
+            $guidPattern = '^[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$'
+            if ($args.Target[0] -notmatch $guidPattern -or $Config.Target -notmatch $guidPattern) {
+                throw 'Azure push requires one explicit tenant and subscription GUID; configure a subscription ID rather than a name or all.'
+            }
+            $confirmed = Read-Host -Prompt '  Confirm complete Azure subscription visibility for this service principal? [Y/N, default: N]'
+            if ($confirmed -notmatch '^[Yy]$') { throw 'Azure subscription visibility was not confirmed; no task was registered.' }
+            $args.AzureConfirmSubscriptionVisibility = $true
+        }
+        if ($Provider -eq 'Proxmox') {
+            if (@($args.Target).Count -ne 1 -or $Config.AuthMethod -ne 'Token') {
+                throw 'Proxmox push requires one explicit target and Token authentication.'
+            }
+            if (-not $args.ProxmoxPinnedCertificateSha256) {
+                $pin = Read-Host -Prompt '  Proxmox certificate SHA-256 pin (64 hexadecimal characters, required for push)'
+                if ($pin -notmatch '^[0-9a-fA-F]{64}$') { throw 'Invalid Proxmox certificate pin; no task was registered.' }
+                $args.ProxmoxPinnedCertificateSha256 = $pin.ToUpperInvariant()
+            }
+        }
+        if ($Provider -eq 'LoadMaster' -and $Config.AuthMethod -ne 'Password') {
+            throw 'LoadMaster push requires Password authentication; API keys are reporting-only.'
+        }
+        $credentialIds = [System.Collections.Generic.List[int]]::new()
+        $credentialTargets = if ($Provider -eq 'LoadMaster') { @($args.Target) } else { @($Provider) }
+        foreach ($target in $credentialTargets) {
+            $kind = if ($Provider -in @('Azure', 'GCP')) { 'OAuth2' } else { 'REST' }
+            $credentialIds.Add((Read-WizardPositiveInteger -Prompt "  Existing WUG $kind credential ID for $target (must match the vaulted provider credential)"))
+        }
+        $args.WUGRestCredentialId = @($credentialIds.ToArray())
+    }
+    return $args
+}
+
+function Invoke-WizardCoreTest {
+    param([string]$Script, [hashtable]$Arguments, [string]$VaultScope)
+    $core = Get-Command -Name 'pwsh.exe' -CommandType Application -ErrorAction Stop | Select-Object -First 1
+    $wrapper = Join-Path $scriptDir 'Invoke-DiscoveryTask.ps1'
+    if (-not (Test-Path -LiteralPath $wrapper)) { throw "Discovery test wrapper not found: $wrapper" }
+    $parts = [System.Collections.Generic.List[string]]::new()
+    foreach ($entry in $Arguments.GetEnumerator()) {
+        $json = ConvertTo-Json -InputObject $entry.Value -Depth 8 -Compress
+        $encoded = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($json))
+        $parts.Add("$($entry.Key):json64=$encoded")
+    }
+    & $core.Source -NoProfile -File $wrapper -Script $Script -ScriptArgs ($parts -join ';') `
+        -VaultScope $VaultScope -LogDir (Join-Path $Arguments.OutputPath 'logs') -TaskName 'WizardTest-OCI'
+    if ($LASTEXITCODE -ne 0) { throw "OCI discovery test failed in PowerShell Core with exit code $LASTEXITCODE." }
 }
 # endregion
 
@@ -663,8 +759,7 @@ foreach ($provKey in $selectedProviders) {
     # --- API port ---
     $apiPort = $def.ApiPort
     if ($apiPort) {
-        $portInput = Read-Host -Prompt "  API port [default: $apiPort]"
-        if ($portInput -match '^\d+$') { $apiPort = [int]$portInput }
+        $apiPort = Read-WizardPositiveInteger -Prompt "  API port [default: $apiPort]" -Default $apiPort -Maximum 65535
     }
 
     # --- Credentials ---
@@ -698,6 +793,9 @@ foreach ($provKey in $selectedProviders) {
             if ($provKey -eq 'Fortinet') {
                 $vaultName = "FortiGate.$firstTarget"
             }
+            elseif ($provKey -eq 'LoadMaster' -and $authMethod -eq 'ApiKey') {
+                $vaultName = "LoadMaster.$firstTarget.ApiKey"
+            }
             elseif ($authMethod -eq 'Token') {
                 $vaultName = "$provKey.$firstTarget.Token"
             }
@@ -710,25 +808,123 @@ foreach ($provKey in $selectedProviders) {
         }
 
         Write-Host ''
-        $credSplat = @{
-            Name          = $vaultName
-            CredType      = $credType
-            ProviderLabel = $provKey
+        $vaultNames = @($vaultName)
+        if ($provKey -eq 'LoadMaster') {
+            $suffix = if ($authMethod -eq 'ApiKey') { 'ApiKey' } else { 'Credential' }
+            $vaultNames = @($targetValue -split ',' | ForEach-Object { "LoadMaster.$($_.Trim()).$suffix" })
         }
-        try {
-            $credResolved = Resolve-DiscoveryCredential @credSplat
+        $credentialFailed = $false
+        foreach ($name in $vaultNames) {
+            try {
+                $credResolved = Resolve-DiscoveryCredential -Name $name -CredType $credType -ProviderLabel $provKey
+                if (-not $credResolved) { throw 'Credential not provided.' }
+            }
+            catch {
+                Write-Warning "Error resolving credential for ${provKey}: $_"
+                $credentialFailed = $true
+                break
+            }
         }
-        catch {
-            Write-Host "  Error resolving credential for ${provKey}: $_" -ForegroundColor Red
-            Write-Host "  Skipping $provKey." -ForegroundColor Yellow
-            continue
-        }
-        if (-not $credResolved) {
-            Write-Host "  Credential not provided - skipping $provKey." -ForegroundColor Yellow
-            continue
-        }
+        if ($credentialFailed) { Write-WizardNote "Skipping $provKey."; continue }
         Write-Host ''
     }
+
+    $setupOptions = @{}
+    $scheduleOptions = @{}
+    try {
+        if ($provKey -eq 'UniFi') {
+            $include = Read-Host -Prompt '  Include UniFi Protect discovery? [Y/N, default: N]'
+            if ($include -match '^[Yy]$') {
+                $setupOptions.IncludeProtect = $true
+                $scheduleOptions.IncludeProtect = $true
+                $separate = Read-Host -Prompt '  Use a separate UniFi Protect API key? [Y/N, default: N]'
+                if ($separate -match '^[Yy]$') {
+                    $protect = Resolve-DiscoveryCredential -Name "UniFi.$targetValue.Protect.Token" -CredType BearerToken -ProviderLabel 'UniFi Protect'
+                    if (-not $protect) { throw 'No UniFi Protect API key was provided.' }
+                    $setupOptions.UseSeparateProtectKey = $true
+                    $scheduleOptions.UseSeparateProtectKey = $true
+                    $protect = $null
+                }
+            }
+            $limit = Read-WizardPositiveInteger -Prompt '  UniFi maximum devices per site [default: 100]' -Default 100
+            $setupOptions.MaxDevicesPerSite = $limit
+            $scheduleOptions.UniFiMaxDevicesPerSite = $limit
+        }
+        elseif ($provKey -eq 'ConfigDrift') {
+            $profiles = @('cisco-ios', 'cisco-nxos', 'cisco-asa', 'linux', 'generic')
+            do {
+                $profile = Read-Host -Prompt "  ConfigDrift profile ($($profiles -join ', ')) [default: cisco-ios]"
+                if ([string]::IsNullOrWhiteSpace($profile)) { $profile = 'cisco-ios' }
+                if ($profile -notin $profiles) { Write-Warning 'Select a supported ConfigDrift profile.' }
+            } while ($profile -notin $profiles)
+            $commands = [System.Collections.Generic.List[string]]::new()
+            Write-WizardNote 'Enter collection commands one per prompt; quotes, commas and semicolons are preserved.'
+            do {
+                $command = Read-Host -Prompt '  ConfigDrift collection command (blank to finish)'
+                if (-not [string]::IsNullOrWhiteSpace($command)) { $commands.Add($command) }
+                elseif ($commands.Count -eq 0 -and $profile -in @('linux', 'generic')) {
+                    Write-Warning "Profile '$profile' requires at least one collection command."
+                    continue
+                }
+                else { break }
+            } while ($true)
+            do {
+                $policyInput = Read-Host -Prompt '  ConfigDrift policy packs (cisco-hardening,cisco-snmp,linux-ssh; comma-separated, blank for none)'
+                $policies = @($policyInput -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+                $invalid = @($policies | Where-Object { $_ -notin @('cisco-hardening', 'cisco-snmp', 'linux-ssh') })
+                if ($invalid.Count) { Write-Warning 'Select supported ConfigDrift policy packs.' }
+            } while ($invalid.Count)
+            $store = Read-Host -Prompt '  ConfigDrift baseline store path (blank uses the helper default)'
+            $setupOptions.Profile = $profile
+            $scheduleOptions.ConfigDriftProfile = $profile
+            if ($commands.Count) {
+                $setupOptions.Command = @($commands.ToArray())
+                $scheduleOptions.ConfigDriftCommand = @($commands.ToArray())
+            }
+            if ($policies.Count) {
+                $setupOptions.PolicyPack = $policies
+                $scheduleOptions.ConfigDriftPolicyPack = $policies
+            }
+            if (-not [string]::IsNullOrWhiteSpace($store)) {
+                $setupOptions.StorePath = $store
+                $scheduleOptions.ConfigDriftStorePath = $store
+            }
+        }
+        elseif ($provKey -eq 'OCI') {
+            $core = Get-Command -Name 'pwsh.exe' -CommandType Application -ErrorAction Stop | Select-Object -First 1
+            $major = @(& $core.Source -NoProfile -NonInteractive -Command '$PSVersionTable.PSVersion.Major')
+            if ($LASTEXITCODE -ne 0 -or $major.Count -ne 1 -or [string]$major[0] -notmatch '^\d+$' -or [int]$major[0] -lt 7) {
+                throw 'OCI requires PowerShell 7 or newer (pwsh.exe).'
+            }
+            Write-WizardNote 'OCI tests and scheduled tasks use PowerShell Core. WUG push is unavailable.'
+            $region = Read-Host -Prompt '  OCI region or all subscribed regions [default: all]'
+            if ([string]::IsNullOrWhiteSpace($region)) { $region = 'all' }
+            if ($region -notmatch '^[A-Za-z0-9._-]+$') { throw 'Invalid OCI region.' }
+            $setupOptions.Region = $region
+            $scheduleOptions.OCIRegion = $region
+            $scheduleOptions.UsePowerShellCore = $true
+        }
+        elseif ($provKey -eq 'Proxmox') {
+            $pin = Read-Host -Prompt '  Proxmox certificate SHA-256 pin (64 hex characters; blank for unpinned reporting)'
+            if (-not [string]::IsNullOrWhiteSpace($pin)) {
+                if ($pin -notmatch '^[0-9a-fA-F]{64}$' -or $authMethod -ne 'Token') {
+                    throw 'Pinned Proxmox discovery requires a valid SHA-256 pin and Token authentication.'
+                }
+                $setupOptions.PinnedCertificateSha256 = $pin.ToUpperInvariant()
+                $scheduleOptions.ProxmoxPinnedCertificateSha256 = $pin.ToUpperInvariant()
+            }
+        }
+        elseif ($provKey -eq 'Fortinet') {
+            foreach ($name in @('RequiredVpnTunnels', 'RequiredHaMembers', 'RequiredLicenseStatuses')) {
+                $values = Read-Host -Prompt "  Fortinet $name (comma-separated, blank for none)"
+                if (-not [string]::IsNullOrWhiteSpace($values)) {
+                    $setupOptions[$name] = @($values -split ',' | ForEach-Object { $_.Trim() })
+                    $scheduleOptions[$name] = $setupOptions[$name]
+                }
+            }
+        }
+    }
+    catch { Write-Warning "Skipping ${provKey}: $_"; continue }
 
     # Store config
     $providerConfigs[$provKey] = @{
@@ -739,6 +935,8 @@ foreach ($provKey in $selectedProviders) {
         Credential = $credResolved
         SnmpProfile = $snmpProfile
         Script     = Join-Path $scriptDir $def.Script
+        SetupOptions = $setupOptions
+        ScheduleOptions = $scheduleOptions
     }
 
     Write-Host "  $provKey configured." -ForegroundColor Green
@@ -778,13 +976,9 @@ if (-not $SkipTest) {
                 $runArgs = @{
                     Action     = 'Dashboard'
                     OutputPath = $OutputPath
+                    NonInteractive = $true
                 }
-                # SNMP-based providers handle their own credential prompts during first run
-                # and save to vault. Other providers already have creds resolved.
                 $snmpProviders = @('CUCM', 'CiscoWLC', 'NetworkNeighbors')
-                if ($provKey -notin $snmpProviders) {
-                    $runArgs['NonInteractive'] = $true
-                }
 
                 # Add target
                 $targetParam = $providerDefs[$provKey].TargetParam
@@ -824,9 +1018,13 @@ if (-not $SkipTest) {
                         $runArgs['TenantId'] = $azParts[0]
                     }
                 }
+                foreach ($entry in $cfg.SetupOptions.GetEnumerator()) { $runArgs[$entry.Key] = $entry.Value }
 
                 $testErrors = @()
-                & $cfg.Script @runArgs -ErrorVariable testErrors
+                if ($cfg.ScheduleOptions.UsePowerShellCore) {
+                    Invoke-WizardCoreTest -Script $cfg.Script -Arguments $runArgs -VaultScope $VaultScope
+                }
+                else { & $cfg.Script @runArgs -ErrorVariable testErrors }
                 if ($testErrors.Count -gt 0) {
                     throw "Discovery emitted $($testErrors.Count) error(s): $($testErrors[0])"
                 }
@@ -931,56 +1129,49 @@ if (-not $SkipSchedule) {
             Write-Host "  Register-DiscoveryScheduledTask.ps1 not found. Skipping." -ForegroundColor Yellow
         }
         else {
+            $registrationPlans = [ordered]@{}
+            :providerRegistration foreach ($provKey in $providerConfigs.Keys) {
+                $cfg = $providerConfigs[$provKey]
+                $providerAction = $schedAction
+                if ($provKey -eq 'OCI' -and $providerAction -in @('PushToWUG', 'DashboardAndPush')) {
+                    Write-Warning 'OCI strict push is unavailable. Other providers can still use the selected push action.'
+                    $ociAction = Read-Host -Prompt '  OCI schedule: [1] Dashboard, [2] Export JSON, [3] Skip [default: 1]'
+                    switch ($ociAction) {
+                        '2' { $providerAction = 'ExportJSON' }
+                        '3' { Write-WizardNote 'Skipping OCI task registration.'; continue providerRegistration }
+                        { $_ -in @('', '1') } { $providerAction = 'Dashboard' }
+                        default { Write-Warning 'Invalid OCI action; skipping task registration.'; continue providerRegistration }
+                    }
+                }
+                try {
+                    if ($providerAction -in @('PushToWUG', 'DashboardAndPush') -and
+                        $cfg.ContainsKey('TestPassed') -and -not $cfg.TestPassed) {
+                        throw 'Discovery testing failed; fix it before scheduling a push.'
+                    }
+                    $regArgs = New-WizardScheduleArguments -Provider $provKey -Config $cfg -Action $providerAction
+                    $regArgs.TriggerType = $schedTrigger
+                    $regArgs.OutputPath = $OutputPath
+                    if ($VaultScope -eq 'LocalMachine') {
+                        $regArgs.UseSystemVault = $true
+                        $regArgs.SkipVaultPopulate = $true
+                    }
+                    if ($wugServer) { $regArgs.WUGServer = $wugServer }
+                    if ($schedTrigger -eq 'Hourly') { $regArgs.RepeatIntervalMinutes = $schedInterval }
+                    else { $regArgs.TimeOfDay = $schedTime }
+                    $registrationPlans[$provKey] = $regArgs
+                }
+                catch { Write-Warning "No task prepared for ${provKey}: $_" }
+            }
             if ($isAdmin) {
-                # Already elevated — register directly
-                foreach ($provKey in $providerConfigs.Keys) {
-                    $cfg = $providerConfigs[$provKey]
+                foreach ($provKey in $registrationPlans.Keys) {
                     Write-Host ''
                     Write-Host "  Registering scheduled task for $provKey..." -ForegroundColor Cyan
 
                     try {
-                        $regArgs = @{
-                            Mode        = 'Provider'
-                            Provider    = $provKey
-                            Action      = $schedAction
-                            TriggerType = $schedTrigger
-                            OutputPath  = $OutputPath
-                        }
-                        if ($VaultScope -eq 'LocalMachine') {
-                            $regArgs['UseSystemVault']    = $true
-                            $regArgs['SkipVaultPopulate'] = $true
-                        }
-                        if ($provKey -eq 'Azure') {
-                            if ($cfg.Credential -isnot [PSCredential] -or $cfg.Credential.UserName -notmatch '^[^|]+\|') {
-                                throw 'Azure tenant ID could not be resolved from the service principal credential.'
-                            }
-                            $regArgs['Target'] = @(($cfg.Credential.UserName -split '\|', 2)[0])
-                            if ($cfg.Target) { $regArgs['AzureSubscriptionFilter'] = $cfg.Target }
-                        }
-                        elseif ($cfg.Target) {
-                            if ($cfg.Target -match ',') {
-                                $regArgs['Target'] = ($cfg.Target -split ',' | ForEach-Object { $_.Trim() })
-                            }
-                            else {
-                                $regArgs['Target'] = @($cfg.Target)
-                            }
-                        }
-                        if ($cfg.AuthMethod) {
-                            $regArgs['AuthMethod'] = $cfg.AuthMethod
-                        }
-                        if ($cfg.SnmpProfile) { $regArgs['SnmpProfile'] = $cfg.SnmpProfile }
-                        if ($cfg.ApiPort) { $regArgs['ApiPort'] = $cfg.ApiPort }
-                        if ($wugServer) {
-                            $regArgs['WUGServer'] = $wugServer
-                        }
-                        if ($schedTrigger -eq 'Hourly') {
-                            $regArgs['RepeatIntervalMinutes'] = $schedInterval
-                        }
-                        else {
-                            $regArgs['TimeOfDay'] = $schedTime
-                        }
-
-                        & $regScript @regArgs
+                        $regArgs = $registrationPlans[$provKey]
+                        $registrationErrors = @()
+                        & $regScript @regArgs -ErrorVariable registrationErrors
+                        if ($registrationErrors.Count) { throw 'Task registration emitted errors; the task was not confirmed.' }
                         Write-Host "  $provKey - task registered." -ForegroundColor Green
                     }
                     catch {
@@ -988,94 +1179,53 @@ if (-not $SkipSchedule) {
                     }
                 }
             }
-            else {
-                # Not elevated — build temporary script and self-elevate via UAC
+            elseif ($registrationPlans.Count -gt 0) {
                 Write-Host ''
                 Write-Host '  Launching elevated prompt to register tasks...' -ForegroundColor Cyan
 
-                $tempScript = Join-Path $env:TEMP "DiscoverySyncRegister_$(Get-Date -Format yyyyMMdd_HHmmss).ps1"
+                $tempScript = Join-Path $env:TEMP "DiscoverySyncRegister_$([guid]::NewGuid().ToString('N')).ps1"
                 $sl = [System.Collections.Generic.List[string]]::new()
                 [void]$sl.Add('# Elevated scheduled task registration')
                 [void]$sl.Add("`$ErrorActionPreference = 'Stop'")
                 [void]$sl.Add("`$regScript = '$($regScript -replace "'","''")'")
+                [void]$sl.Add('$failures = 0')
                 [void]$sl.Add('')
 
-                foreach ($provKey in $providerConfigs.Keys) {
-                    $cfg = $providerConfigs[$provKey]
+                foreach ($provKey in $registrationPlans.Keys) {
+                    $json = ConvertTo-Json -InputObject $registrationPlans[$provKey] -Depth 8 -Compress
+                    $encoded = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($json))
                     [void]$sl.Add("Write-Host '  Registering $provKey...' -ForegroundColor Cyan")
                     [void]$sl.Add('try {')
-                    [void]$sl.Add("    `$a = @{")
-                    [void]$sl.Add("        Mode        = 'Provider'")
-                    [void]$sl.Add("        Provider    = '$provKey'")
-                    [void]$sl.Add("        Action      = '$schedAction'")
-                    [void]$sl.Add("        TriggerType = '$schedTrigger'")
-                    [void]$sl.Add("        OutputPath  = '$($OutputPath -replace "'","''")'")
-                    [void]$sl.Add('    }')
-                    if ($provKey -eq 'Azure') {
-                        if ($cfg.Credential -isnot [PSCredential] -or $cfg.Credential.UserName -notmatch '^[^|]+\|') {
-                            Write-Host '  Azure tenant ID could not be resolved; skipping task.' -ForegroundColor Red
-                            [void]$sl.Add("    throw 'Azure tenant ID could not be resolved from the service principal credential.'")
-                        }
-                        else {
-                            $tenant = ($cfg.Credential.UserName -split '\|', 2)[0] -replace "'", "''"
-                            [void]$sl.Add("    `$a['Target'] = @('$tenant')")
-                            if ($cfg.Target) {
-                                $subscription = $cfg.Target -replace "'", "''"
-                                [void]$sl.Add("    `$a['AzureSubscriptionFilter'] = '$subscription'")
-                            }
-                        }
-                    }
-                    elseif ($cfg.Target) {
-                        if ($cfg.Target -match ',') {
-                            $tArr = ($cfg.Target -split ',' | ForEach-Object { "'$($_.Trim())'" }) -join ', '
-                            [void]$sl.Add("    `$a['Target'] = @($tArr)")
-                        }
-                        else {
-                            [void]$sl.Add("    `$a['Target'] = @('$($cfg.Target)')")
-                        }
-                    }
-                    if ($cfg.AuthMethod) {
-                        [void]$sl.Add("    `$a['AuthMethod'] = '$($cfg.AuthMethod)'")
-                    }
-                    if ($cfg.SnmpProfile) {
-                        [void]$sl.Add("    `$a['SnmpProfile'] = '$($cfg.SnmpProfile -replace "'","''")'")
-                    }
-                    if ($cfg.ApiPort) { [void]$sl.Add("    `$a['ApiPort'] = $($cfg.ApiPort)") }
-                    if ($wugServer) {
-                        [void]$sl.Add("    `$a['WUGServer'] = '$wugServer'")
-                    }
-                    if ($schedTrigger -eq 'Hourly') {
-                        [void]$sl.Add("    `$a['RepeatIntervalMinutes'] = $schedInterval")
-                    }
-                    else {
-                        [void]$sl.Add("    `$a['TimeOfDay'] = '$schedTime'")
-                    }
-                    [void]$sl.Add('    & $regScript @a')
+                    [void]$sl.Add("    `$decoded = ConvertFrom-Json -InputObject ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('$encoded'))) -ErrorAction Stop")
+                    [void]$sl.Add('    $a = @{}')
+                    [void]$sl.Add('    foreach ($property in $decoded.PSObject.Properties) { $a[$property.Name] = $property.Value }')
+                    [void]$sl.Add('    $registrationErrors = @()')
+                    [void]$sl.Add('    & $regScript @a -ErrorVariable registrationErrors')
+                    [void]$sl.Add("    if (`$registrationErrors.Count) { throw 'Task registration emitted errors.' }")
                     [void]$sl.Add("    Write-Host '  $provKey - task registered.' -ForegroundColor Green")
                     [void]$sl.Add('} catch {')
+                    [void]$sl.Add('    $failures++')
                     [void]$sl.Add("    Write-Host `"  $provKey - FAILED: `$_`" -ForegroundColor Red")
                     [void]$sl.Add('}')
                     [void]$sl.Add('')
                 }
 
-                [void]$sl.Add("Write-Host ''")
-                [void]$sl.Add("Write-Host '  Press Enter to close...' -ForegroundColor Gray")
-                [void]$sl.Add('Read-Host')
+                [void]$sl.Add('if ($failures) { exit 1 }')
 
-                ($sl -join "`r`n") | Set-Content -Path $tempScript -Encoding UTF8
+                [IO.File]::WriteAllText($tempScript, ($sl -join "`r`n") + "`r`n", (New-Object Text.UTF8Encoding($true)))
 
                 try {
-                    Start-Process powershell -Verb RunAs -ArgumentList @(
-                        '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $tempScript
-                    ) -Wait
+                    $process = Start-Process -FilePath 'powershell.exe' -Verb RunAs -ArgumentList (
+                        '-NoProfile -ExecutionPolicy Bypass -File "' + $tempScript + '"'
+                    ) -Wait -PassThru
+                    if ($process.ExitCode -ne 0) { throw "Elevated task registration failed with exit code $($process.ExitCode)." }
                     Write-Host '  Elevated registration complete.' -ForegroundColor Green
                 }
                 catch {
-                    Write-Host "  Failed to launch elevated prompt: $_" -ForegroundColor Red
-                    Write-Host '  Run this wizard as Administrator to register tasks.' -ForegroundColor Yellow
+                    Write-Warning "Elevated task registration failed: $_"
                 }
                 finally {
-                    Remove-Item $tempScript -ErrorAction SilentlyContinue
+                    Remove-Item -LiteralPath $tempScript -Force -ErrorAction Stop
                 }
             }
         }
@@ -1243,210 +1393,209 @@ Write-Host ''
 # endregion
 
 # SIG # Begin signature block
-# MIImiAYJKoZIhvcNAQcCoIImeTCCJnUCAQExDzANBglghkgBZQMEAgEFADB5Bgor
-# BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCBUaszMwzsyn9IU
-# HNzaCSk2TUScu+5+oqsrbWBDqjMxsqCCH5owggWNMIIEdaADAgECAhAOmxiO+dAt
-# 5+/bUOIIQBhaMA0GCSqGSIb3DQEBDAUAMGUxCzAJBgNVBAYTAlVTMRUwEwYDVQQK
-# EwxEaWdpQ2VydCBJbmMxGTAXBgNVBAsTEHd3dy5kaWdpY2VydC5jb20xJDAiBgNV
-# BAMTG0RpZ2lDZXJ0IEFzc3VyZWQgSUQgUm9vdCBDQTAeFw0yMjA4MDEwMDAwMDBa
-# Fw0zMTExMDkyMzU5NTlaMGIxCzAJBgNVBAYTAlVTMRUwEwYDVQQKEwxEaWdpQ2Vy
-# dCBJbmMxGTAXBgNVBAsTEHd3dy5kaWdpY2VydC5jb20xITAfBgNVBAMTGERpZ2lD
-# ZXJ0IFRydXN0ZWQgUm9vdCBHNDCCAiIwDQYJKoZIhvcNAQEBBQADggIPADCCAgoC
-# ggIBAL/mkHNo3rvkXUo8MCIwaTPswqclLskhPfKK2FnC4SmnPVirdprNrnsbhA3E
-# MB/zG6Q4FutWxpdtHauyefLKEdLkX9YFPFIPUh/GnhWlfr6fqVcWWVVyr2iTcMKy
-# unWZanMylNEQRBAu34LzB4TmdDttceItDBvuINXJIB1jKS3O7F5OyJP4IWGbNOsF
-# xl7sWxq868nPzaw0QF+xembud8hIqGZXV59UWI4MK7dPpzDZVu7Ke13jrclPXuU1
-# 5zHL2pNe3I6PgNq2kZhAkHnDeMe2scS1ahg4AxCN2NQ3pC4FfYj1gj4QkXCrVYJB
-# MtfbBHMqbpEBfCFM1LyuGwN1XXhm2ToxRJozQL8I11pJpMLmqaBn3aQnvKFPObUR
-# WBf3JFxGj2T3wWmIdph2PVldQnaHiZdpekjw4KISG2aadMreSx7nDmOu5tTvkpI6
-# nj3cAORFJYm2mkQZK37AlLTSYW3rM9nF30sEAMx9HJXDj/chsrIRt7t/8tWMcCxB
-# YKqxYxhElRp2Yn72gLD76GSmM9GJB+G9t+ZDpBi4pncB4Q+UDCEdslQpJYls5Q5S
-# UUd0viastkF13nqsX40/ybzTQRESW+UQUOsxxcpyFiIJ33xMdT9j7CFfxCBRa2+x
-# q4aLT8LWRV+dIPyhHsXAj6KxfgommfXkaS+YHS312amyHeUbAgMBAAGjggE6MIIB
-# NjAPBgNVHRMBAf8EBTADAQH/MB0GA1UdDgQWBBTs1+OC0nFdZEzfLmc/57qYrhwP
-# TzAfBgNVHSMEGDAWgBRF66Kv9JLLgjEtUYunpyGd823IDzAOBgNVHQ8BAf8EBAMC
-# AYYweQYIKwYBBQUHAQEEbTBrMCQGCCsGAQUFBzABhhhodHRwOi8vb2NzcC5kaWdp
-# Y2VydC5jb20wQwYIKwYBBQUHMAKGN2h0dHA6Ly9jYWNlcnRzLmRpZ2ljZXJ0LmNv
-# bS9EaWdpQ2VydEFzc3VyZWRJRFJvb3RDQS5jcnQwRQYDVR0fBD4wPDA6oDigNoY0
-# aHR0cDovL2NybDMuZGlnaWNlcnQuY29tL0RpZ2lDZXJ0QXNzdXJlZElEUm9vdENB
-# LmNybDARBgNVHSAECjAIMAYGBFUdIAAwDQYJKoZIhvcNAQEMBQADggEBAHCgv0Nc
-# Vec4X6CjdBs9thbX979XB72arKGHLOyFXqkauyL4hxppVCLtpIh3bb0aFPQTSnov
-# Lbc47/T/gLn4offyct4kvFIDyE7QKt76LVbP+fT3rDB6mouyXtTP0UNEm0Mh65Zy
-# oUi0mcudT6cGAxN3J0TU53/oWajwvy8LpunyNDzs9wPHh6jSTEAZNUZqaVSwuKFW
-# juyk1T3osdz9HNj0d1pcVIxv76FQPfx2CWiEn2/K2yCNNWAcAgPLILCsWKAOQGPF
-# mCLBsln1VWvPJ6tsds5vIy30fnFqI2si/xK4VC0nftg62fC2h5b9W9FcrBjDTZ9z
-# twGpn1eqXijiuZQwggYaMIIEAqADAgECAhBiHW0MUgGeO5B5FSCJIRwKMA0GCSqG
-# SIb3DQEBDAUAMFYxCzAJBgNVBAYTAkdCMRgwFgYDVQQKEw9TZWN0aWdvIExpbWl0
-# ZWQxLTArBgNVBAMTJFNlY3RpZ28gUHVibGljIENvZGUgU2lnbmluZyBSb290IFI0
-# NjAeFw0yMTAzMjIwMDAwMDBaFw0zNjAzMjEyMzU5NTlaMFQxCzAJBgNVBAYTAkdC
-# MRgwFgYDVQQKEw9TZWN0aWdvIExpbWl0ZWQxKzApBgNVBAMTIlNlY3RpZ28gUHVi
-# bGljIENvZGUgU2lnbmluZyBDQSBSMzYwggGiMA0GCSqGSIb3DQEBAQUAA4IBjwAw
-# ggGKAoIBgQCbK51T+jU/jmAGQ2rAz/V/9shTUxjIztNsfvxYB5UXeWUzCxEeAEZG
-# bEN4QMgCsJLZUKhWThj/yPqy0iSZhXkZ6Pg2A2NVDgFigOMYzB2OKhdqfWGVoYW3
-# haT29PSTahYkwmMv0b/83nbeECbiMXhSOtbam+/36F09fy1tsB8je/RV0mIk8XL/
-# tfCK6cPuYHE215wzrK0h1SWHTxPbPuYkRdkP05ZwmRmTnAO5/arnY83jeNzhP06S
-# hdnRqtZlV59+8yv+KIhE5ILMqgOZYAENHNX9SJDm+qxp4VqpB3MV/h53yl41aHU5
-# pledi9lCBbH9JeIkNFICiVHNkRmq4TpxtwfvjsUedyz8rNyfQJy/aOs5b4s+ac7I
-# H60B+Ja7TVM+EKv1WuTGwcLmoU3FpOFMbmPj8pz44MPZ1f9+YEQIQty/NQd/2yGg
-# W+ufflcZ/ZE9o1M7a5Jnqf2i2/uMSWymR8r2oQBMdlyh2n5HirY4jKnFH/9gRvd+
-# QOfdRrJZb1sCAwEAAaOCAWQwggFgMB8GA1UdIwQYMBaAFDLrkpr/NZZILyhAQnAg
-# NpFcF4XmMB0GA1UdDgQWBBQPKssghyi47G9IritUpimqF6TNDDAOBgNVHQ8BAf8E
-# BAMCAYYwEgYDVR0TAQH/BAgwBgEB/wIBADATBgNVHSUEDDAKBggrBgEFBQcDAzAb
-# BgNVHSAEFDASMAYGBFUdIAAwCAYGZ4EMAQQBMEsGA1UdHwREMEIwQKA+oDyGOmh0
-# dHA6Ly9jcmwuc2VjdGlnby5jb20vU2VjdGlnb1B1YmxpY0NvZGVTaWduaW5nUm9v
-# dFI0Ni5jcmwwewYIKwYBBQUHAQEEbzBtMEYGCCsGAQUFBzAChjpodHRwOi8vY3J0
-# LnNlY3RpZ28uY29tL1NlY3RpZ29QdWJsaWNDb2RlU2lnbmluZ1Jvb3RSNDYucDdj
-# MCMGCCsGAQUFBzABhhdodHRwOi8vb2NzcC5zZWN0aWdvLmNvbTANBgkqhkiG9w0B
-# AQwFAAOCAgEABv+C4XdjNm57oRUgmxP/BP6YdURhw1aVcdGRP4Wh60BAscjW4HL9
-# hcpkOTz5jUug2oeunbYAowbFC2AKK+cMcXIBD0ZdOaWTsyNyBBsMLHqafvIhrCym
-# laS98+QpoBCyKppP0OcxYEdU0hpsaqBBIZOtBajjcw5+w/KeFvPYfLF/ldYpmlG+
-# vd0xqlqd099iChnyIMvY5HexjO2AmtsbpVn0OhNcWbWDRF/3sBp6fWXhz7DcML4i
-# TAWS+MVXeNLj1lJziVKEoroGs9Mlizg0bUMbOalOhOfCipnx8CaLZeVme5yELg09
-# Jlo8BMe80jO37PU8ejfkP9/uPak7VLwELKxAMcJszkyeiaerlphwoKx1uHRzNyE6
-# bxuSKcutisqmKL5OTunAvtONEoteSiabkPVSZ2z76mKnzAfZxCl/3dq3dUNw4rg3
-# sTCggkHSRqTqlLMS7gjrhTqBmzu1L90Y1KWN/Y5JKdGvspbOrTfOXyXvmPL6E52z
-# 1NZJ6ctuMFBQZH3pwWvqURR8AgQdULUvrxjUYbHHj95Ejza63zdrEcxWLDX6xWls
-# /GDnVNueKjWUH3fTv1Y8Wdho698YADR7TNx8X8z2Bev6SivBBOHY+uqiirZtg0y9
-# ShQoPzmCcn63Syatatvx157YK9hlcPmVoa1oDE5/L9Uo2bC5a4CH2RwwggY+MIIE
-# pqADAgECAhAHnODk0RR/hc05c892LTfrMA0GCSqGSIb3DQEBDAUAMFQxCzAJBgNV
-# BAYTAkdCMRgwFgYDVQQKEw9TZWN0aWdvIExpbWl0ZWQxKzApBgNVBAMTIlNlY3Rp
-# Z28gUHVibGljIENvZGUgU2lnbmluZyBDQSBSMzYwHhcNMjYwMjA5MDAwMDAwWhcN
-# MjkwNDIxMjM1OTU5WjBVMQswCQYDVQQGEwJVUzEUMBIGA1UECAwLQ29ubmVjdGlj
-# dXQxFzAVBgNVBAoMDkphc29uIEFsYmVyaW5vMRcwFQYDVQQDDA5KYXNvbiBBbGJl
-# cmlubzCCAiIwDQYJKoZIhvcNAQEBBQADggIPADCCAgoCggIBAPN6aN4B1yYWkI5b
-# 5TBj3I0VV/peETrHb6EY4BHGxt8Ap+eT+WpEpJyEtRYPxEmNJL3A38Bkg7mwzPE3
-# /1NK570ZBCuBjSAn4mSDIgIuXZnvyBO9W1OQs5d67MlJLUAEufl18tOr3ST1DeO9
-# gSjQSAE5Nql0QDxPnm93OZBon+Fz3CmE+z3MwAe2h4KdtRAnCqwM+/V7iBdbw+JO
-# xolpx+7RVjGyProTENIG3pe/hKvPb501lf8uBAADLdjZr5ip8vIWbf857Yw1Bu10
-# nVI7HW3eE8Cl5//d1ribHlzTzQLfttW+k+DaFsKZBBL56l4YAlIVRsrOiE1kdHYY
-# x6IGrEA809R7+TZA9DzGqyFiv9qmJAbL4fDwetDeyIq+Oztz1LvEdy8Rcd0JBY+J
-# 4S0eDEFIA3X0N8VcLeAwabKb9AjulKXwUeqCJLvN79CJ90UTZb2+I+tamj0dn+IK
-# MEsJ4v4Ggx72sxFr9+6XziodtTg5Luf2xd6+PhhamOxF2px9LObhBLLEMyRsCHZI
-# zVZOFKu9BpHQH7ufGB+Sa80Tli0/6LEyn9+bMYWi2ttn6lLOPThXMiQaooRUq6q2
-# u3+F4SaPlxVFLI7OJVMhar6nW6joBvELTJPmANSMjDSRFDfHRCdGbZsL/keELJNy
-# +jZctF6VvxQEjFM8/bazu6qYhrA7AgMBAAGjggGJMIIBhTAfBgNVHSMEGDAWgBQP
-# Kssghyi47G9IritUpimqF6TNDDAdBgNVHQ4EFgQU6YF0o0D5AVhKHbVocr8GaSIB
-# ibAwDgYDVR0PAQH/BAQDAgeAMAwGA1UdEwEB/wQCMAAwEwYDVR0lBAwwCgYIKwYB
-# BQUHAwMwSgYDVR0gBEMwQTA1BgwrBgEEAbIxAQIBAwIwJTAjBggrBgEFBQcCARYX
-# aHR0cHM6Ly9zZWN0aWdvLmNvbS9DUFMwCAYGZ4EMAQQBMEkGA1UdHwRCMEAwPqA8
-# oDqGOGh0dHA6Ly9jcmwuc2VjdGlnby5jb20vU2VjdGlnb1B1YmxpY0NvZGVTaWdu
-# aW5nQ0FSMzYuY3JsMHkGCCsGAQUFBwEBBG0wazBEBggrBgEFBQcwAoY4aHR0cDov
-# L2NydC5zZWN0aWdvLmNvbS9TZWN0aWdvUHVibGljQ29kZVNpZ25pbmdDQVIzNi5j
-# cnQwIwYIKwYBBQUHMAGGF2h0dHA6Ly9vY3NwLnNlY3RpZ28uY29tMA0GCSqGSIb3
-# DQEBDAUAA4IBgQAEIsm4xnOd/tZMVrKwi3doAXvCwOA/RYQnFJD7R/bSQRu3wXEK
-# 4o9SIefye18B/q4fhBkhNAJuEvTQAGfqbbpxow03J5PrDTp1WPCWbXKX8Oz9vGWJ
-# FyJxRGftkdzZ57JE00synEMS8XCwLO9P32MyR9Z9URrpiLPJ9rQjfHMb1BUdvaNa
-# yomm7aWLAnD+X7jm6o8sNT5An1cwEAob7obWDM6sX93wphwJNBJAstH9Ozs6LwIS
-# OX6sKS7CKm9N3Kp8hOUue0ZHAtZdFl6o5u12wy+zzieGEI50fKnN77FfNKFOWKlS
-# 6OJwlArcbFegB5K89LcE5iNSmaM3VMB2ADV1FEcjGSHw4lTg1Wx+WMAMdl/7nbvf
-# FxJ9uu5tNiT54B0s+lZO/HztwXYQUczdsFon3pjsNrsk9ZlalBi5SHkIu+F6g7tW
-# iEv3rtVApmJRnLkUr2Xq2a4nbslUCt4jKs5UX4V1nSX8OM++AXoyVGO+iTj7z+pl
-# 6XE9Gw/Td6WKKKswgga0MIIEnKADAgECAhANx6xXBf8hmS5AQyIMOkmGMA0GCSqG
-# SIb3DQEBCwUAMGIxCzAJBgNVBAYTAlVTMRUwEwYDVQQKEwxEaWdpQ2VydCBJbmMx
-# GTAXBgNVBAsTEHd3dy5kaWdpY2VydC5jb20xITAfBgNVBAMTGERpZ2lDZXJ0IFRy
-# dXN0ZWQgUm9vdCBHNDAeFw0yNTA1MDcwMDAwMDBaFw0zODAxMTQyMzU5NTlaMGkx
-# CzAJBgNVBAYTAlVTMRcwFQYDVQQKEw5EaWdpQ2VydCwgSW5jLjFBMD8GA1UEAxM4
-# RGlnaUNlcnQgVHJ1c3RlZCBHNCBUaW1lU3RhbXBpbmcgUlNBNDA5NiBTSEEyNTYg
-# MjAyNSBDQTEwggIiMA0GCSqGSIb3DQEBAQUAA4ICDwAwggIKAoICAQC0eDHTCphB
-# cr48RsAcrHXbo0ZodLRRF51NrY0NlLWZloMsVO1DahGPNRcybEKq+RuwOnPhof6p
-# vF4uGjwjqNjfEvUi6wuim5bap+0lgloM2zX4kftn5B1IpYzTqpyFQ/4Bt0mAxAHe
-# HYNnQxqXmRinvuNgxVBdJkf77S2uPoCj7GH8BLuxBG5AvftBdsOECS1UkxBvMgEd
-# gkFiDNYiOTx4OtiFcMSkqTtF2hfQz3zQSku2Ws3IfDReb6e3mmdglTcaarps0wjU
-# jsZvkgFkriK9tUKJm/s80FiocSk1VYLZlDwFt+cVFBURJg6zMUjZa/zbCclF83bR
-# VFLeGkuAhHiGPMvSGmhgaTzVyhYn4p0+8y9oHRaQT/aofEnS5xLrfxnGpTXiUOeS
-# LsJygoLPp66bkDX1ZlAeSpQl92QOMeRxykvq6gbylsXQskBBBnGy3tW/AMOMCZIV
-# NSaz7BX8VtYGqLt9MmeOreGPRdtBx3yGOP+rx3rKWDEJlIqLXvJWnY0v5ydPpOjL
-# 6s36czwzsucuoKs7Yk/ehb//Wx+5kMqIMRvUBDx6z1ev+7psNOdgJMoiwOrUG2Zd
-# SoQbU2rMkpLiQ6bGRinZbI4OLu9BMIFm1UUl9VnePs6BaaeEWvjJSjNm2qA+sdFU
-# eEY0qVjPKOWug/G6X5uAiynM7Bu2ayBjUwIDAQABo4IBXTCCAVkwEgYDVR0TAQH/
-# BAgwBgEB/wIBADAdBgNVHQ4EFgQU729TSunkBnx6yuKQVvYv1Ensy04wHwYDVR0j
-# BBgwFoAU7NfjgtJxXWRM3y5nP+e6mK4cD08wDgYDVR0PAQH/BAQDAgGGMBMGA1Ud
-# JQQMMAoGCCsGAQUFBwMIMHcGCCsGAQUFBwEBBGswaTAkBggrBgEFBQcwAYYYaHR0
-# cDovL29jc3AuZGlnaWNlcnQuY29tMEEGCCsGAQUFBzAChjVodHRwOi8vY2FjZXJ0
-# cy5kaWdpY2VydC5jb20vRGlnaUNlcnRUcnVzdGVkUm9vdEc0LmNydDBDBgNVHR8E
-# PDA6MDigNqA0hjJodHRwOi8vY3JsMy5kaWdpY2VydC5jb20vRGlnaUNlcnRUcnVz
-# dGVkUm9vdEc0LmNybDAgBgNVHSAEGTAXMAgGBmeBDAEEAjALBglghkgBhv1sBwEw
-# DQYJKoZIhvcNAQELBQADggIBABfO+xaAHP4HPRF2cTC9vgvItTSmf83Qh8WIGjB/
-# T8ObXAZz8OjuhUxjaaFdleMM0lBryPTQM2qEJPe36zwbSI/mS83afsl3YTj+IQhQ
-# E7jU/kXjjytJgnn0hvrV6hqWGd3rLAUt6vJy9lMDPjTLxLgXf9r5nWMQwr8Myb9r
-# EVKChHyfpzee5kH0F8HABBgr0UdqirZ7bowe9Vj2AIMD8liyrukZ2iA/wdG2th9y
-# 1IsA0QF8dTXqvcnTmpfeQh35k5zOCPmSNq1UH410ANVko43+Cdmu4y81hjajV/gx
-# dEkMx1NKU4uHQcKfZxAvBAKqMVuqte69M9J6A47OvgRaPs+2ykgcGV00TYr2Lr3t
-# y9qIijanrUR3anzEwlvzZiiyfTPjLbnFRsjsYg39OlV8cipDoq7+qNNjqFzeGxcy
-# tL5TTLL4ZaoBdqbhOhZ3ZRDUphPvSRmMThi0vw9vODRzW6AxnJll38F0cuJG7uEB
-# YTptMSbhdhGQDpOXgpIUsWTjd6xpR6oaQf/DJbg3s6KCLPAlZ66RzIg9sC+NJpud
-# /v4+7RWsWCiKi9EOLLHfMR2ZyJ/+xhCx9yHbxtl5TPau1j/1MIDpMPx0LckTetiS
-# uEtQvLsNz3Qbp7wGWqbIiOWCnb5WqxL3/BAPvIXKUjPSxyZsq8WhbaM2tszWkPZP
-# ubdcMIIG7TCCBNWgAwIBAgIQCE/cM09+RU7bww+P+ZIYNTANBgkqhkiG9w0BAQsF
-# ADBpMQswCQYDVQQGEwJVUzEXMBUGA1UEChMORGlnaUNlcnQsIEluYy4xQTA/BgNV
-# BAMTOERpZ2lDZXJ0IFRydXN0ZWQgRzQgVGltZVN0YW1waW5nIFJTQTQwOTYgU0hB
-# MjU2IDIwMjUgQ0ExMB4XDTI2MDgwNTAwMDAwMFoXDTM3MTEwNDIzNTk1OVowYzEL
-# MAkGA1UEBhMCVVMxFzAVBgNVBAoTDkRpZ2lDZXJ0LCBJbmMuMTswOQYDVQQDEzJE
-# aWdpQ2VydCBTSEEyNTYgUlNBNDA5NiBUaW1lc3RhbXAgUmVzcG9uZGVyIDIwMjYg
-# MTCCAiIwDQYJKoZIhvcNAQEBBQADggIPADCCAgoCggIBALZ7pvLJ/s1K+NSbTGWz
-# /TjGMPh8CQ6RucZCLv5anHzWJjF/NWJrFIhy24fcpKXlgRiky4WAawDfU3YP0BMx
-# t9l3Dm5oCG5Z69AqEN1kgHg2epx+l+lZBcmJCcN0ASURML5uFIS80sZsDwO3BSkU
-# xDjLJhBI+qiZP3aixAC/qEGLjsBNlLol9VZ7pfGEXiMlneJIC5/YKuizVzNFKZZE
-# eoy/0B8Zm+nzKBgSWG52lCO1w+nCg6XpCtklTJXeIg283hw7TmmsZXR+SMbjbrEO
-# vZ3fP2VxIgeR28Y90ZStd3F9VuA5RVynb/whITPAo9b75Zr4Ta6Mj3URm26QZYMn
-# /FnbuTegcoRcFEZ9FOqM5T6MTdtr/n74lIT/ug0eeOzmZ6QTFg33otX+bFRsIolv
-# ykE1jive4PuESaT8zzVeFWDAMDtozNgLctkGD1ZjkEyZtJrLl5ya0m5doH/ScpaZ
-# CZVl6pNUOCybMc/kxC6EAmSJY24L0yYKD1Nkddsnb/ItVKi/2nXpQNMu1PT5prW8
-# 3vV8d67WowuUs0HdY4H8AMLGvdL/WHEj3ZnqMqAQQP9u3Ai9t+5eQ02GDwy0ODjd
-# zi0xlp70W+ow63/0++YDEX1M0iwgUHwbrJvfpklkZQvw3+kv3vUPItdwroczk9ic
-# flf55W1zOEKAcJVAIXpcMCU9AgMBAAGjggGVMIIBkTAMBgNVHRMBAf8EAjAAMB0G
-# A1UdDgQWBBQUyWOKMC7USvtulPPm40B+9ezN4jAfBgNVHSMEGDAWgBTvb1NK6eQG
-# fHrK4pBW9i/USezLTjAOBgNVHQ8BAf8EBAMCB4AwFgYDVR0lAQH/BAwwCgYIKwYB
-# BQUHAwgwgZUGCCsGAQUFBwEBBIGIMIGFMCQGCCsGAQUFBzABhhhodHRwOi8vb2Nz
-# cC5kaWdpY2VydC5jb20wXQYIKwYBBQUHMAKGUWh0dHA6Ly9jYWNlcnRzLmRpZ2lj
-# ZXJ0LmNvbS9EaWdpQ2VydFRydXN0ZWRHNFRpbWVTdGFtcGluZ1JTQTQwOTZTSEEy
-# NTYyMDI1Q0ExLmNydDBfBgNVHR8EWDBWMFSgUqBQhk5odHRwOi8vY3JsMy5kaWdp
-# Y2VydC5jb20vRGlnaUNlcnRUcnVzdGVkRzRUaW1lU3RhbXBpbmdSU0E0MDk2U0hB
-# MjU2MjAyNUNBMS5jcmwwIAYDVR0gBBkwFzAIBgZngQwBBAIwCwYJYIZIAYb9bAcB
-# MA0GCSqGSIb3DQEBCwUAA4ICAQCNxTphHp1SCt+ZrAmAfn0oQLFr0mLywSLaDXQI
-# ENoyKqxrFbJblzCVP/pkXmwXOdrOpWygLzlT12os5ipDCy35RBCg2UMeApEtrfGh
-# z45F4Wt4WGdNdIbRWt3YTYJmpR+b7lr4d7Uwn+H600u4D7RnOGf8Wj4UNgAdZkfH
-# hHv1mx9EVh71SJelcEN/oORSjXzdjfw1iZH9d8Nh/thn6hH23d+VsPAr6GAYyzSA
-# 02nXD1nYLI7Ijmiv+xLCiYC41DSFYL3GhTiy0PxpawPtGRyaBVGzq+UiTfM8pD7K
-# VyF5aQyWP4KhVGUUTnmm/RlYJoW3TiXA/+t0YcT2oRVBm3JETjajHug2AL+v5jht
-# KVnd3D0rbHXEu27o+Q8p4sEWPMqKDB+qbceb6T/6WcwTwXmQ9lOCLLYcsQeSWmvK
-# qzpAec9etE14jOQAzLKWdE3w/TCaKtLRaRT7LCkRYVnhA2D73FLje1O5b3HR5eHs
-# 0NzU/+xX7NbEdcofy0W3Wdwd1XOqtlpg/JgwtKfZM5dqO94lbUveOiJBI+xZEbGR
-# sMNbXmMREUTgu+Oca7Y73MPWcslIx2VhkSKSXjDbD6rgg39H5Mh7QfieAIjWagkJ
-# Nt68Yfim6cjEzVSiLSeZfdkr5dtFPTW6jATlWJdYeeDRGCyatf8R1hSjzSvdN8yW
-# QPT9gzGCBkQwggZAAgEBMGgwVDELMAkGA1UEBhMCR0IxGDAWBgNVBAoTD1NlY3Rp
-# Z28gTGltaXRlZDErMCkGA1UEAxMiU2VjdGlnbyBQdWJsaWMgQ29kZSBTaWduaW5n
-# IENBIFIzNgIQB5zg5NEUf4XNOXPPdi036zANBglghkgBZQMEAgEFAKCBhDAYBgor
-# BgEEAYI3AgEMMQowCKACgAChAoAAMBkGCSqGSIb3DQEJAzEMBgorBgEEAYI3AgEE
-# MBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCBC
-# GYzEx+g5DIvFLifGTufNadrUKn74JWoh6vP6AB1QSjANBgkqhkiG9w0BAQEFAASC
-# AgDSv4NLx3swyUarN9AyuKbm7L7ry2LJz37UIWGuMYHDKoYqk1jXrCziKGo/3OnU
-# PaZKGgNXPgV9j6cvUB9S0ls3gSnb+hAtm4O/ZcgREzeO45nzFR0bKI4ygIM55h7Y
-# Tm/vsu0WPSr8dDAiePsU3n9GVKnWZPMVQPkff7DyeT775tXHxm/snxwUL8tHj9s9
-# MGVBIOy5rVzZ/kwji4yVktDPAV6nvksJCsFqAN8jH7GPsrQvaZIZNbAYUJ3iQaO1
-# xDO4PNqa+Zo+rYbwob7GS4yHBHtkDFg/gla9E3zAsTDbG7VX36yOe/Yu7ngjXIbv
-# CYx2LPY3wSUi+LxZM9EcdXx76wkQhwivN2LWzVlL1pe+sEb5OT3L6DDE/5YCwNrN
-# sS+ybJ5vFw2285qWMYYfBggSO9YnrxZyrzsDd9CS7mSe/HUsCCc00qLvVaqZBzni
-# NUVxfBOa6UAshs8MSGJS6LVx6EUfW8MP4jxnmnc0l6BGZNUNggN57X5x+ZLv3JLQ
-# YP15keRwSSVeNWDvaJvd5fvkCwxSgjHunDzEf2kKbpiSHkEZzSqjnj4WcbqxhklW
-# 2kWhh9kAnVp/8H+1IgDl0xUpQJNLw0w4dGgp9/M8iRTvimfS2yZIjpcp4eFask2a
-# q4lT4kGYiAV8n8aYCl/0V0WPskCWOGyTAn5r5R9Sz8oIYqGCAyYwggMiBgkqhkiG
-# 9w0BCQYxggMTMIIDDwIBATB9MGkxCzAJBgNVBAYTAlVTMRcwFQYDVQQKEw5EaWdp
-# Q2VydCwgSW5jLjFBMD8GA1UEAxM4RGlnaUNlcnQgVHJ1c3RlZCBHNCBUaW1lU3Rh
-# bXBpbmcgUlNBNDA5NiBTSEEyNTYgMjAyNSBDQTECEAhP3DNPfkVO28MPj/mSGDUw
-# DQYJYIZIAWUDBAIBBQCgaTAYBgkqhkiG9w0BCQMxCwYJKoZIhvcNAQcBMBwGCSqG
-# SIb3DQEJBTEPFw0yNjEyMDExMjQ2NTRaMC8GCSqGSIb3DQEJBDEiBCAW4Qm8yVqt
-# 2LSS+MC2ijRufofgylYUlsYfYx0BgDJyVjANBgkqhkiG9w0BAQEFAASCAgAwnbQu
-# aYwr4GellsAmRC85Qm8BIXGcRFMr2aJGxn4uGBxRnh3Ll5ybVrSE4KVnB1WGlSiz
-# qSxCUGaQ6MP1EQXoaBM869cBZ/j6WRlAjGnKmQGs+4exdKYnAv0XiUIlJkKlkXOs
-# xLD5XcFoRfd26MW5e0elx3QdiFj2IeWtyaR6QDsfBaI8tJ95PUVhX6WZpjvbO3ia
-# o6NTLNQRqMyylWd27S/4/KCkvi8hfPNXpytubC45ln79Xf/VNyf4FaikLV4S9ogQ
-# pEn4LK8Mx6RsZrfzCzAz6PeSB+MA7IXpZLR9OHTObOv1LzD5VlE484bhMVj71exJ
-# DJAa2BTowOrJYtxn1eje+wqJgr0wxuEL8UzYnoMX7PnaQ44DTf/2EDGEYpfUrqGd
-# AdefocInZPmXv0tepmjMeqe3tXfPz7JBA758V95WcKwp6TVu/kaIAIxRJMYoVq4S
-# uXmD8qqjsYhfNMKNpGc17ZtDEwiQJEUUzvapckH8XJDBOCGOIMz5C0YFSIiwohoB
-# xe524D1oSgWuAxWtSly2Ah6Yu9QpfdByHbajFNvnBSfU9EyzrVs1vr1ftMUzUvIV
-# hAYdDFFYLIjfEOAff5ClqOr7OZuzvxv2NqSOXJPVWrvS9iKyFli18PQuJ/ZKG084
-# UFzum5m+kBHs0IuRAc1hSuvfHuRexJu14TcRuA==
+# MIImYwYJKoZIhvcNAQcCoIImVDCCJlACAQExCzAJBgUrDgMCGgUAMGkGCisGAQQB
+# gjcCAQSgWzBZMDQGCisGAQQBgjcCAR4wJgIDAQAABBAfzDtgWUsITrck0sYpfvNR
+# AgEAAgEAAgEAAgEAAgEAMCEwCQYFKw4DAhoFAAQUDMCqHn8/RW2xskoSUhFOb2OF
+# M/mggh+aMIIFjTCCBHWgAwIBAgIQDpsYjvnQLefv21DiCEAYWjANBgkqhkiG9w0B
+# AQwFADBlMQswCQYDVQQGEwJVUzEVMBMGA1UEChMMRGlnaUNlcnQgSW5jMRkwFwYD
+# VQQLExB3d3cuZGlnaWNlcnQuY29tMSQwIgYDVQQDExtEaWdpQ2VydCBBc3N1cmVk
+# IElEIFJvb3QgQ0EwHhcNMjIwODAxMDAwMDAwWhcNMzExMTA5MjM1OTU5WjBiMQsw
+# CQYDVQQGEwJVUzEVMBMGA1UEChMMRGlnaUNlcnQgSW5jMRkwFwYDVQQLExB3d3cu
+# ZGlnaWNlcnQuY29tMSEwHwYDVQQDExhEaWdpQ2VydCBUcnVzdGVkIFJvb3QgRzQw
+# ggIiMA0GCSqGSIb3DQEBAQUAA4ICDwAwggIKAoICAQC/5pBzaN675F1KPDAiMGkz
+# 7MKnJS7JIT3yithZwuEppz1Yq3aaza57G4QNxDAf8xukOBbrVsaXbR2rsnnyyhHS
+# 5F/WBTxSD1Ifxp4VpX6+n6lXFllVcq9ok3DCsrp1mWpzMpTREEQQLt+C8weE5nQ7
+# bXHiLQwb7iDVySAdYyktzuxeTsiT+CFhmzTrBcZe7FsavOvJz82sNEBfsXpm7nfI
+# SKhmV1efVFiODCu3T6cw2Vbuyntd463JT17lNecxy9qTXtyOj4DatpGYQJB5w3jH
+# trHEtWoYOAMQjdjUN6QuBX2I9YI+EJFwq1WCQTLX2wRzKm6RAXwhTNS8rhsDdV14
+# Ztk6MUSaM0C/CNdaSaTC5qmgZ92kJ7yhTzm1EVgX9yRcRo9k98FpiHaYdj1ZXUJ2
+# h4mXaXpI8OCiEhtmmnTK3kse5w5jrubU75KSOp493ADkRSWJtppEGSt+wJS00mFt
+# 6zPZxd9LBADMfRyVw4/3IbKyEbe7f/LVjHAsQWCqsWMYRJUadmJ+9oCw++hkpjPR
+# iQfhvbfmQ6QYuKZ3AeEPlAwhHbJUKSWJbOUOUlFHdL4mrLZBdd56rF+NP8m800ER
+# ElvlEFDrMcXKchYiCd98THU/Y+whX8QgUWtvsauGi0/C1kVfnSD8oR7FwI+isX4K
+# Jpn15GkvmB0t9dmpsh3lGwIDAQABo4IBOjCCATYwDwYDVR0TAQH/BAUwAwEB/zAd
+# BgNVHQ4EFgQU7NfjgtJxXWRM3y5nP+e6mK4cD08wHwYDVR0jBBgwFoAUReuir/SS
+# y4IxLVGLp6chnfNtyA8wDgYDVR0PAQH/BAQDAgGGMHkGCCsGAQUFBwEBBG0wazAk
+# BggrBgEFBQcwAYYYaHR0cDovL29jc3AuZGlnaWNlcnQuY29tMEMGCCsGAQUFBzAC
+# hjdodHRwOi8vY2FjZXJ0cy5kaWdpY2VydC5jb20vRGlnaUNlcnRBc3N1cmVkSURS
+# b290Q0EuY3J0MEUGA1UdHwQ+MDwwOqA4oDaGNGh0dHA6Ly9jcmwzLmRpZ2ljZXJ0
+# LmNvbS9EaWdpQ2VydEFzc3VyZWRJRFJvb3RDQS5jcmwwEQYDVR0gBAowCDAGBgRV
+# HSAAMA0GCSqGSIb3DQEBDAUAA4IBAQBwoL9DXFXnOF+go3QbPbYW1/e/Vwe9mqyh
+# hyzshV6pGrsi+IcaaVQi7aSId229GhT0E0p6Ly23OO/0/4C5+KH38nLeJLxSA8hO
+# 0Cre+i1Wz/n096wwepqLsl7Uz9FDRJtDIeuWcqFItJnLnU+nBgMTdydE1Od/6Fmo
+# 8L8vC6bp8jQ87PcDx4eo0kxAGTVGamlUsLihVo7spNU96LHc/RzY9HdaXFSMb++h
+# UD38dglohJ9vytsgjTVgHAIDyyCwrFigDkBjxZgiwbJZ9VVrzyerbHbObyMt9H5x
+# aiNrIv8SuFQtJ37YOtnwtoeW/VvRXKwYw02fc7cBqZ9Xql4o4rmUMIIGGjCCBAKg
+# AwIBAgIQYh1tDFIBnjuQeRUgiSEcCjANBgkqhkiG9w0BAQwFADBWMQswCQYDVQQG
+# EwJHQjEYMBYGA1UEChMPU2VjdGlnbyBMaW1pdGVkMS0wKwYDVQQDEyRTZWN0aWdv
+# IFB1YmxpYyBDb2RlIFNpZ25pbmcgUm9vdCBSNDYwHhcNMjEwMzIyMDAwMDAwWhcN
+# MzYwMzIxMjM1OTU5WjBUMQswCQYDVQQGEwJHQjEYMBYGA1UEChMPU2VjdGlnbyBM
+# aW1pdGVkMSswKQYDVQQDEyJTZWN0aWdvIFB1YmxpYyBDb2RlIFNpZ25pbmcgQ0Eg
+# UjM2MIIBojANBgkqhkiG9w0BAQEFAAOCAY8AMIIBigKCAYEAmyudU/o1P45gBkNq
+# wM/1f/bIU1MYyM7TbH78WAeVF3llMwsRHgBGRmxDeEDIArCS2VCoVk4Y/8j6stIk
+# mYV5Gej4NgNjVQ4BYoDjGMwdjioXan1hlaGFt4Wk9vT0k2oWJMJjL9G//N523hAm
+# 4jF4UjrW2pvv9+hdPX8tbbAfI3v0VdJiJPFy/7XwiunD7mBxNtecM6ytIdUlh08T
+# 2z7mJEXZD9OWcJkZk5wDuf2q52PN43jc4T9OkoXZ0arWZVeffvMr/iiIROSCzKoD
+# mWABDRzV/UiQ5vqsaeFaqQdzFf4ed8peNWh1OaZXnYvZQgWx/SXiJDRSAolRzZEZ
+# quE6cbcH747FHncs/Kzcn0Ccv2jrOW+LPmnOyB+tAfiWu01TPhCr9VrkxsHC5qFN
+# xaThTG5j4/Kc+ODD2dX/fmBECELcvzUHf9shoFvrn35XGf2RPaNTO2uSZ6n9otv7
+# jElspkfK9qEATHZcodp+R4q2OIypxR//YEb3fkDn3UayWW9bAgMBAAGjggFkMIIB
+# YDAfBgNVHSMEGDAWgBQy65Ka/zWWSC8oQEJwIDaRXBeF5jAdBgNVHQ4EFgQUDyrL
+# IIcouOxvSK4rVKYpqhekzQwwDgYDVR0PAQH/BAQDAgGGMBIGA1UdEwEB/wQIMAYB
+# Af8CAQAwEwYDVR0lBAwwCgYIKwYBBQUHAwMwGwYDVR0gBBQwEjAGBgRVHSAAMAgG
+# BmeBDAEEATBLBgNVHR8ERDBCMECgPqA8hjpodHRwOi8vY3JsLnNlY3RpZ28uY29t
+# L1NlY3RpZ29QdWJsaWNDb2RlU2lnbmluZ1Jvb3RSNDYuY3JsMHsGCCsGAQUFBwEB
+# BG8wbTBGBggrBgEFBQcwAoY6aHR0cDovL2NydC5zZWN0aWdvLmNvbS9TZWN0aWdv
+# UHVibGljQ29kZVNpZ25pbmdSb290UjQ2LnA3YzAjBggrBgEFBQcwAYYXaHR0cDov
+# L29jc3Auc2VjdGlnby5jb20wDQYJKoZIhvcNAQEMBQADggIBAAb/guF3YzZue6EV
+# IJsT/wT+mHVEYcNWlXHRkT+FoetAQLHI1uBy/YXKZDk8+Y1LoNqHrp22AKMGxQtg
+# CivnDHFyAQ9GXTmlk7MjcgQbDCx6mn7yIawsppWkvfPkKaAQsiqaT9DnMWBHVNIa
+# bGqgQSGTrQWo43MOfsPynhbz2Hyxf5XWKZpRvr3dMapandPfYgoZ8iDL2OR3sYzt
+# gJrbG6VZ9DoTXFm1g0Rf97Aaen1l4c+w3DC+IkwFkvjFV3jS49ZSc4lShKK6BrPT
+# JYs4NG1DGzmpToTnwoqZ8fAmi2XlZnuchC4NPSZaPATHvNIzt+z1PHo35D/f7j2p
+# O1S8BCysQDHCbM5Mnomnq5aYcKCsdbh0czchOm8bkinLrYrKpii+Tk7pwL7TjRKL
+# Xkomm5D1Umds++pip8wH2cQpf93at3VDcOK4N7EwoIJB0kak6pSzEu4I64U6gZs7
+# tS/dGNSljf2OSSnRr7KWzq03zl8l75jy+hOds9TWSenLbjBQUGR96cFr6lEUfAIE
+# HVC1L68Y1GGxx4/eRI82ut83axHMViw1+sVpbPxg51Tbnio1lB93079WPFnYaOvf
+# GAA0e0zcfF/M9gXr+korwQTh2Prqooq2bYNMvUoUKD85gnJ+t0smrWrb8dee2CvY
+# ZXD5laGtaAxOfy/VKNmwuWuAh9kcMIIGPjCCBKagAwIBAgIQB5zg5NEUf4XNOXPP
+# di036zANBgkqhkiG9w0BAQwFADBUMQswCQYDVQQGEwJHQjEYMBYGA1UEChMPU2Vj
+# dGlnbyBMaW1pdGVkMSswKQYDVQQDEyJTZWN0aWdvIFB1YmxpYyBDb2RlIFNpZ25p
+# bmcgQ0EgUjM2MB4XDTI2MDIwOTAwMDAwMFoXDTI5MDQyMTIzNTk1OVowVTELMAkG
+# A1UEBhMCVVMxFDASBgNVBAgMC0Nvbm5lY3RpY3V0MRcwFQYDVQQKDA5KYXNvbiBB
+# bGJlcmlubzEXMBUGA1UEAwwOSmFzb24gQWxiZXJpbm8wggIiMA0GCSqGSIb3DQEB
+# AQUAA4ICDwAwggIKAoICAQDzemjeAdcmFpCOW+UwY9yNFVf6XhE6x2+hGOARxsbf
+# AKfnk/lqRKSchLUWD8RJjSS9wN/AZIO5sMzxN/9TSue9GQQrgY0gJ+JkgyICLl2Z
+# 78gTvVtTkLOXeuzJSS1ABLn5dfLTq90k9Q3jvYEo0EgBOTapdEA8T55vdzmQaJ/h
+# c9wphPs9zMAHtoeCnbUQJwqsDPv1e4gXW8PiTsaJacfu0VYxsj66ExDSBt6Xv4Sr
+# z2+dNZX/LgQAAy3Y2a+YqfLyFm3/Oe2MNQbtdJ1SOx1t3hPApef/3da4mx5c080C
+# 37bVvpPg2hbCmQQS+epeGAJSFUbKzohNZHR2GMeiBqxAPNPUe/k2QPQ8xqshYr/a
+# piQGy+Hw8HrQ3siKvjs7c9S7xHcvEXHdCQWPieEtHgxBSAN19DfFXC3gMGmym/QI
+# 7pSl8FHqgiS7ze/QifdFE2W9viPrWpo9HZ/iCjBLCeL+BoMe9rMRa/ful84qHbU4
+# OS7n9sXevj4YWpjsRdqcfSzm4QSyxDMkbAh2SM1WThSrvQaR0B+7nxgfkmvNE5Yt
+# P+ixMp/fmzGFotrbZ+pSzj04VzIkGqKEVKuqtrt/heEmj5cVRSyOziVTIWq+p1uo
+# 6AbxC0yT5gDUjIw0kRQ3x0QnRm2bC/5HhCyTcvo2XLRelb8UBIxTPP22s7uqmIaw
+# OwIDAQABo4IBiTCCAYUwHwYDVR0jBBgwFoAUDyrLIIcouOxvSK4rVKYpqhekzQww
+# HQYDVR0OBBYEFOmBdKNA+QFYSh21aHK/BmkiAYmwMA4GA1UdDwEB/wQEAwIHgDAM
+# BgNVHRMBAf8EAjAAMBMGA1UdJQQMMAoGCCsGAQUFBwMDMEoGA1UdIARDMEEwNQYM
+# KwYBBAGyMQECAQMCMCUwIwYIKwYBBQUHAgEWF2h0dHBzOi8vc2VjdGlnby5jb20v
+# Q1BTMAgGBmeBDAEEATBJBgNVHR8EQjBAMD6gPKA6hjhodHRwOi8vY3JsLnNlY3Rp
+# Z28uY29tL1NlY3RpZ29QdWJsaWNDb2RlU2lnbmluZ0NBUjM2LmNybDB5BggrBgEF
+# BQcBAQRtMGswRAYIKwYBBQUHMAKGOGh0dHA6Ly9jcnQuc2VjdGlnby5jb20vU2Vj
+# dGlnb1B1YmxpY0NvZGVTaWduaW5nQ0FSMzYuY3J0MCMGCCsGAQUFBzABhhdodHRw
+# Oi8vb2NzcC5zZWN0aWdvLmNvbTANBgkqhkiG9w0BAQwFAAOCAYEABCLJuMZznf7W
+# TFaysIt3aAF7wsDgP0WEJxSQ+0f20kEbt8FxCuKPUiHn8ntfAf6uH4QZITQCbhL0
+# 0ABn6m26caMNNyeT6w06dVjwlm1yl/Ds/bxliRcicURn7ZHc2eeyRNNLMpxDEvFw
+# sCzvT99jMkfWfVEa6Yizyfa0I3xzG9QVHb2jWsqJpu2liwJw/l+45uqPLDU+QJ9X
+# MBAKG+6G1gzOrF/d8KYcCTQSQLLR/Ts7Oi8CEjl+rCkuwipvTdyqfITlLntGRwLW
+# XRZeqObtdsMvs84nhhCOdHypze+xXzShTlipUujicJQK3GxXoAeSvPS3BOYjUpmj
+# N1TAdgA1dRRHIxkh8OJU4NVsfljADHZf+5273xcSfbrubTYk+eAdLPpWTvx87cF2
+# EFHM3bBaJ96Y7Da7JPWZWpQYuUh5CLvheoO7VohL967VQKZiUZy5FK9l6tmuJ27J
+# VAreIyrOVF+FdZ0l/DjPvgF6MlRjvok4+8/qZelxPRsP03eliiirMIIGtDCCBJyg
+# AwIBAgIQDcesVwX/IZkuQEMiDDpJhjANBgkqhkiG9w0BAQsFADBiMQswCQYDVQQG
+# EwJVUzEVMBMGA1UEChMMRGlnaUNlcnQgSW5jMRkwFwYDVQQLExB3d3cuZGlnaWNl
+# cnQuY29tMSEwHwYDVQQDExhEaWdpQ2VydCBUcnVzdGVkIFJvb3QgRzQwHhcNMjUw
+# NTA3MDAwMDAwWhcNMzgwMTE0MjM1OTU5WjBpMQswCQYDVQQGEwJVUzEXMBUGA1UE
+# ChMORGlnaUNlcnQsIEluYy4xQTA/BgNVBAMTOERpZ2lDZXJ0IFRydXN0ZWQgRzQg
+# VGltZVN0YW1waW5nIFJTQTQwOTYgU0hBMjU2IDIwMjUgQ0ExMIICIjANBgkqhkiG
+# 9w0BAQEFAAOCAg8AMIICCgKCAgEAtHgx0wqYQXK+PEbAHKx126NGaHS0URedTa2N
+# DZS1mZaDLFTtQ2oRjzUXMmxCqvkbsDpz4aH+qbxeLho8I6jY3xL1IusLopuW2qft
+# JYJaDNs1+JH7Z+QdSKWM06qchUP+AbdJgMQB3h2DZ0Mal5kYp77jYMVQXSZH++0t
+# rj6Ao+xh/AS7sQRuQL37QXbDhAktVJMQbzIBHYJBYgzWIjk8eDrYhXDEpKk7RdoX
+# 0M980EpLtlrNyHw0Xm+nt5pnYJU3Gmq6bNMI1I7Gb5IBZK4ivbVCiZv7PNBYqHEp
+# NVWC2ZQ8BbfnFRQVESYOszFI2Wv82wnJRfN20VRS3hpLgIR4hjzL0hpoYGk81coW
+# J+KdPvMvaB0WkE/2qHxJ0ucS638ZxqU14lDnki7CcoKCz6eum5A19WZQHkqUJfdk
+# DjHkccpL6uoG8pbF0LJAQQZxst7VvwDDjAmSFTUms+wV/FbWBqi7fTJnjq3hj0Xb
+# Qcd8hjj/q8d6ylgxCZSKi17yVp2NL+cnT6Toy+rN+nM8M7LnLqCrO2JP3oW//1sf
+# uZDKiDEb1AQ8es9Xr/u6bDTnYCTKIsDq1BtmXUqEG1NqzJKS4kOmxkYp2WyODi7v
+# QTCBZtVFJfVZ3j7OgWmnhFr4yUozZtqgPrHRVHhGNKlYzyjlroPxul+bgIspzOwb
+# tmsgY1MCAwEAAaOCAV0wggFZMBIGA1UdEwEB/wQIMAYBAf8CAQAwHQYDVR0OBBYE
+# FO9vU0rp5AZ8esrikFb2L9RJ7MtOMB8GA1UdIwQYMBaAFOzX44LScV1kTN8uZz/n
+# upiuHA9PMA4GA1UdDwEB/wQEAwIBhjATBgNVHSUEDDAKBggrBgEFBQcDCDB3Bggr
+# BgEFBQcBAQRrMGkwJAYIKwYBBQUHMAGGGGh0dHA6Ly9vY3NwLmRpZ2ljZXJ0LmNv
+# bTBBBggrBgEFBQcwAoY1aHR0cDovL2NhY2VydHMuZGlnaWNlcnQuY29tL0RpZ2lD
+# ZXJ0VHJ1c3RlZFJvb3RHNC5jcnQwQwYDVR0fBDwwOjA4oDagNIYyaHR0cDovL2Ny
+# bDMuZGlnaWNlcnQuY29tL0RpZ2lDZXJ0VHJ1c3RlZFJvb3RHNC5jcmwwIAYDVR0g
+# BBkwFzAIBgZngQwBBAIwCwYJYIZIAYb9bAcBMA0GCSqGSIb3DQEBCwUAA4ICAQAX
+# zvsWgBz+Bz0RdnEwvb4LyLU0pn/N0IfFiBowf0/Dm1wGc/Do7oVMY2mhXZXjDNJQ
+# a8j00DNqhCT3t+s8G0iP5kvN2n7Jd2E4/iEIUBO41P5F448rSYJ59Ib61eoalhnd
+# 6ywFLerycvZTAz40y8S4F3/a+Z1jEMK/DMm/axFSgoR8n6c3nuZB9BfBwAQYK9FH
+# aoq2e26MHvVY9gCDA/JYsq7pGdogP8HRtrYfctSLANEBfHU16r3J05qX3kId+ZOc
+# zgj5kjatVB+NdADVZKON/gnZruMvNYY2o1f4MXRJDMdTSlOLh0HCn2cQLwQCqjFb
+# qrXuvTPSegOOzr4EWj7PtspIHBldNE2K9i697cvaiIo2p61Ed2p8xMJb82Yosn0z
+# 4y25xUbI7GIN/TpVfHIqQ6Ku/qjTY6hc3hsXMrS+U0yy+GWqAXam4ToWd2UQ1KYT
+# 70kZjE4YtL8Pbzg0c1ugMZyZZd/BdHLiRu7hAWE6bTEm4XYRkA6Tl4KSFLFk43es
+# aUeqGkH/wyW4N7OigizwJWeukcyIPbAvjSabnf7+Pu0VrFgoiovRDiyx3zEdmcif
+# /sYQsfch28bZeUz2rtY/9TCA6TD8dC3JE3rYkrhLULy7Dc90G6e8BlqmyIjlgp2+
+# VqsS9/wQD7yFylIz0scmbKvFoW2jNrbM1pD2T7m3XDCCBu0wggTVoAMCAQICEAhP
+# 3DNPfkVO28MPj/mSGDUwDQYJKoZIhvcNAQELBQAwaTELMAkGA1UEBhMCVVMxFzAV
+# BgNVBAoTDkRpZ2lDZXJ0LCBJbmMuMUEwPwYDVQQDEzhEaWdpQ2VydCBUcnVzdGVk
+# IEc0IFRpbWVTdGFtcGluZyBSU0E0MDk2IFNIQTI1NiAyMDI1IENBMTAeFw0yNjA4
+# MDUwMDAwMDBaFw0zNzExMDQyMzU5NTlaMGMxCzAJBgNVBAYTAlVTMRcwFQYDVQQK
+# Ew5EaWdpQ2VydCwgSW5jLjE7MDkGA1UEAxMyRGlnaUNlcnQgU0hBMjU2IFJTQTQw
+# OTYgVGltZXN0YW1wIFJlc3BvbmRlciAyMDI2IDEwggIiMA0GCSqGSIb3DQEBAQUA
+# A4ICDwAwggIKAoICAQC2e6byyf7NSvjUm0xls/04xjD4fAkOkbnGQi7+Wpx81iYx
+# fzViaxSIctuH3KSl5YEYpMuFgGsA31N2D9ATMbfZdw5uaAhuWevQKhDdZIB4Nnqc
+# fpfpWQXJiQnDdAElETC+bhSEvNLGbA8DtwUpFMQ4yyYQSPqomT92osQAv6hBi47A
+# TZS6JfVWe6XxhF4jJZ3iSAuf2Cros1czRSmWRHqMv9AfGZvp8ygYElhudpQjtcPp
+# woOl6QrZJUyV3iINvN4cO05prGV0fkjG426xDr2d3z9lcSIHkdvGPdGUrXdxfVbg
+# OUVcp2/8ISEzwKPW++Wa+E2ujI91EZtukGWDJ/xZ27k3oHKEXBRGfRTqjOU+jE3b
+# a/5++JSE/7oNHnjs5mekExYN96LV/mxUbCKJb8pBNY4r3uD7hEmk/M81XhVgwDA7
+# aMzYC3LZBg9WY5BMmbSay5ecmtJuXaB/0nKWmQmVZeqTVDgsmzHP5MQuhAJkiWNu
+# C9MmCg9TZHXbJ2/yLVSov9p16UDTLtT0+aa1vN71fHeu1qMLlLNB3WOB/ADCxr3S
+# /1hxI92Z6jKgEED/btwIvbfuXkNNhg8MtDg43c4tMZae9FvqMOt/9PvmAxF9TNIs
+# IFB8G6yb36ZJZGUL8N/pL971DyLXcK6HM5PYnH5X+eVtczhCgHCVQCF6XDAlPQID
+# AQABo4IBlTCCAZEwDAYDVR0TAQH/BAIwADAdBgNVHQ4EFgQUFMljijAu1Er7bpTz
+# 5uNAfvXszeIwHwYDVR0jBBgwFoAU729TSunkBnx6yuKQVvYv1Ensy04wDgYDVR0P
+# AQH/BAQDAgeAMBYGA1UdJQEB/wQMMAoGCCsGAQUFBwMIMIGVBggrBgEFBQcBAQSB
+# iDCBhTAkBggrBgEFBQcwAYYYaHR0cDovL29jc3AuZGlnaWNlcnQuY29tMF0GCCsG
+# AQUFBzAChlFodHRwOi8vY2FjZXJ0cy5kaWdpY2VydC5jb20vRGlnaUNlcnRUcnVz
+# dGVkRzRUaW1lU3RhbXBpbmdSU0E0MDk2U0hBMjU2MjAyNUNBMS5jcnQwXwYDVR0f
+# BFgwVjBUoFKgUIZOaHR0cDovL2NybDMuZGlnaWNlcnQuY29tL0RpZ2lDZXJ0VHJ1
+# c3RlZEc0VGltZVN0YW1waW5nUlNBNDA5NlNIQTI1NjIwMjVDQTEuY3JsMCAGA1Ud
+# IAQZMBcwCAYGZ4EMAQQCMAsGCWCGSAGG/WwHATANBgkqhkiG9w0BAQsFAAOCAgEA
+# jcU6YR6dUgrfmawJgH59KECxa9Ji8sEi2g10CBDaMiqsaxWyW5cwlT/6ZF5sFzna
+# zqVsoC85U9dqLOYqQwst+UQQoNlDHgKRLa3xoc+OReFreFhnTXSG0Vrd2E2CZqUf
+# m+5a+He1MJ/h+tNLuA+0Zzhn/Fo+FDYAHWZHx4R79ZsfRFYe9UiXpXBDf6DkUo18
+# 3Y38NYmR/XfDYf7YZ+oR9t3flbDwK+hgGMs0gNNp1w9Z2CyOyI5or/sSwomAuNQ0
+# hWC9xoU4stD8aWsD7RkcmgVRs6vlIk3zPKQ+ylcheWkMlj+CoVRlFE55pv0ZWCaF
+# t04lwP/rdGHE9qEVQZtyRE42ox7oNgC/r+Y4bSlZ3dw9K2x1xLtu6PkPKeLBFjzK
+# igwfqm3Hm+k/+lnME8F5kPZTgiy2HLEHklpryqs6QHnPXrRNeIzkAMyylnRN8P0w
+# mirS0WkU+ywpEWFZ4QNg+9xS43tTuW9x0eXh7NDc1P/sV+zWxHXKH8tFt1ncHdVz
+# qrZaYPyYMLSn2TOXajveJW1L3joiQSPsWRGxkbDDW15jERFE4LvjnGu2O9zD1nLJ
+# SMdlYZEikl4w2w+q4IN/R+TIe0H4ngCI1moJCTbevGH4punIxM1Uoi0nmX3ZK+Xb
+# RT01uowE5ViXWHng0RgsmrX/EdYUo80r3TfMlkD0/YMxggYzMIIGLwIBATBoMFQx
+# CzAJBgNVBAYTAkdCMRgwFgYDVQQKEw9TZWN0aWdvIExpbWl0ZWQxKzApBgNVBAMT
+# IlNlY3RpZ28gUHVibGljIENvZGUgU2lnbmluZyBDQSBSMzYCEAec4OTRFH+FzTlz
+# z3YtN+swCQYFKw4DAhoFAKB4MBgGCisGAQQBgjcCAQwxCjAIoAKAAKECgAAwGQYJ
+# KoZIhvcNAQkDMQwGCisGAQQBgjcCAQQwHAYKKwYBBAGCNwIBCzEOMAwGCisGAQQB
+# gjcCARUwIwYJKoZIhvcNAQkEMRYEFJiQ28s9ziwvrX+S3dUu9bytN+5BMA0GCSqG
+# SIb3DQEBAQUABIICAJvJvS9rGM8zgMnBiS3b0SN5fD2GtPbDBiijLquewHzTWRek
+# xP4wW6jHdCAZk2lvsnh5+GOrb9yQ1SpPCv4C0q+uqCLlzOA9QTWx3P7FmJbZe+tE
+# Krw2KbtFmEnZyb5JZrC7cErK3eIOr0m1SBVQwxwc2wJjVYZ/2Nbtk2/wyi9LDz5R
+# tdOaOdhKBCGsZ8R82tWLZNDdlMhMaYvgj1/2oBWV7KDPC6LZuAAYS2lEA6kRhkOf
+# FpIGvDX9yKUxilYSdW971zjm6TkBrexDUZzbvFvE6Y7t15f2QOCqWV2m8l+hWXtQ
+# uI+469fOua3UVGJ6VgHMrzgq0c9/GxBKAlogf89AUSvLbmpwF+8aI/WwZVu0FSys
+# 2koKPPy0+zIFaRo00u5J8KOfPCWo/7tCYatH8RTNRB6slyCMFo2fFH73WPQU4RHI
+# IdeNcKQ37lVhbauQz9TZV5nWBWdbo0evnT53PuIk16UgTZNQOqjDMSmEgJsro8+o
+# Rm8ZfVntY7QMUiJ4T4RUNrPe0kCpxfjJVZtbo+bLBmthGpjk1Htq9MGvgoHqxT1a
+# RcviSXOU4DmNNU2X3/RchbO8/lDyXlQgOMiSqcJu9KjnV4p6pgfXgwl1KqFrgpMS
+# u25DoWk2Rd2KaYuKdJqSDGMYZ7HtSvc8K8LZw9A744cPGzQydcanCAi5+mjToYID
+# JjCCAyIGCSqGSIb3DQEJBjGCAxMwggMPAgEBMH0waTELMAkGA1UEBhMCVVMxFzAV
+# BgNVBAoTDkRpZ2lDZXJ0LCBJbmMuMUEwPwYDVQQDEzhEaWdpQ2VydCBUcnVzdGVk
+# IEc0IFRpbWVTdGFtcGluZyBSU0E0MDk2IFNIQTI1NiAyMDI1IENBMQIQCE/cM09+
+# RU7bww+P+ZIYNTANBglghkgBZQMEAgEFAKBpMBgGCSqGSIb3DQEJAzELBgkqhkiG
+# 9w0BBwEwHAYJKoZIhvcNAQkFMQ8XDTI2MTIwMjIyMzAwOFowLwYJKoZIhvcNAQkE
+# MSIEIN8EXnWTvMWrhzhzqLqK05XU8OVw15auoqnqQO4IWOm6MA0GCSqGSIb3DQEB
+# AQUABIICABEEqkykV50ETeNTddu9WkMfFf9vzjMso/ZZy9CSe+FF/xicX0cnMs1Z
+# crM0P8cUCn24j17sQE4cjTizOYZnvk5Odv0TmaZW8KzjhD/UVmwOqKGFrwUeCtqC
+# CKiaLbAMo/HQDWZTLfmfhY5X9TXituAVp8qLxJcgrf2i3FcYHd2r6FDaQS2VDWWc
+# ZF5iVqq4ihUNliqoSUo2aErNYPocBHcHoaShSn83YhnLCyRA/483db6RX1jEqdW6
+# NLBI2FiOpJziLndRdd8ZEypo29F8FDrFCxdm5AG3VU0xcPkbzt/X9zcjnX2yAtYL
+# 8DVHOAdA+6ewz8j3fu1P+Gqg6fpZUjuh1a+pnw5tUcZOfk8CMzQe1fsJuRXA3e78
+# YTCb+e5X85akm0KzIBGD4YMBQUVlwmjUnL21yk2X8JypJBX6g8SEXGFCLHsPB3yU
+# 8eJdwHIC/mfMIMwqBg1GAjCJ9olcJBJxy5HX55j8RnJbDTkZAxf4jr1lRAZ1bK3o
+# hhoq2JRaesWJUApo7lYKxUp8TIpEr+wV5C6w/MuDvJYlq1unfWa9v7lMSiVEd2zS
+# QM3vBjV4Kui6InOwJN5pIS7pNzHl1BavQdlYs9d+M54/NlohPTq+Eb84/o6qGn80
+# ODdOjFRI5tJWP5uoYNz2ckmsHSsyBbmjb3jqISxn25f6xtfkhzIg
 # SIG # End signature block

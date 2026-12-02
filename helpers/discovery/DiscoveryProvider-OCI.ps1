@@ -72,6 +72,7 @@ Register-DiscoveryProvider -Name 'OCI' `
         if ($ctx.Options -and $ctx.Options.RequireCompletePush) {
             throw 'OCI: Strict runner push is blocked because discovery covers only the configured/default region and complete regional and permission coverage is not proven.'
         }
+        $strictInventory = [bool]($ctx.Options -and $ctx.Options.RequireCompleteInventory)
         $cred = $ctx.Credential
 
         # OCI config file and profile
@@ -88,6 +89,7 @@ Register-DiscoveryProvider -Name 'OCI' `
             Connect-OCIProfile @connectSplat
         }
         catch {
+            if ($strictInventory) { throw "OCI: Authentication failed: $_" }
             Write-Warning "OCI: Authentication failed: $_"
             return $items
         }
@@ -109,6 +111,7 @@ Register-DiscoveryProvider -Name 'OCI' `
             $compartments = @(Get-OCICompartments @compSplat)
         }
         catch {
+            if ($strictInventory) { throw "OCI: Could not list all compartments: $_" }
             Write-Warning "OCI: Could not list compartments: $_"
         }
 
@@ -195,10 +198,12 @@ Register-DiscoveryProvider -Name 'OCI' `
         foreach ($compId in $compIds) {
             try {
                 $instSplat = @{ CompartmentId = $compId } + $baseSplat
+                if ($strictInventory) { $instSplat['RequireCompleteInventory'] = $true }
                 $instances = @(Get-OCIComputeInstances @instSplat)
                 $allInstances += $instances
             }
             catch {
+                if ($strictInventory) { throw "OCI: Could not list instances in compartment ${compId}: $_" }
                 Write-Verbose "OCI: Could not list instances in compartment ${compId}: $_"
             }
         }
@@ -281,6 +286,7 @@ Register-DiscoveryProvider -Name 'OCI' `
                 $allDBSystems += $dbs
             }
             catch {
+                if ($strictInventory) { throw "OCI: Could not list DB systems in compartment ${compId}: $_" }
                 Write-Verbose "OCI: Could not list DB systems in compartment ${compId}: $_"
             }
         }
@@ -368,6 +374,7 @@ Register-DiscoveryProvider -Name 'OCI' `
                 $allADBs += $adbs
             }
             catch {
+                if ($strictInventory) { throw "OCI: Could not list autonomous DBs in compartment ${compId}: $_" }
                 Write-Verbose "OCI: Could not list autonomous DBs in compartment ${compId}: $_"
             }
         }
@@ -445,6 +452,7 @@ Register-DiscoveryProvider -Name 'OCI' `
                 $allLBs += $lbs
             }
             catch {
+                if ($strictInventory) { throw "OCI: Could not list load balancers in compartment ${compId}: $_" }
                 Write-Verbose "OCI: Could not list load balancers in compartment ${compId}: $_"
             }
         }
@@ -534,8 +542,8 @@ Register-DiscoveryProvider -Name 'OCI' `
 # SIG # Begin signature block
 # MIImiAYJKoZIhvcNAQcCoIImeTCCJnUCAQExDzANBglghkgBZQMEAgEFADB5Bgor
 # BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCAyh0jzUsB5jIpe
-# 888z44f0sUNiwP3e0w8A6DhU0sPYbKCCH5owggWNMIIEdaADAgECAhAOmxiO+dAt
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCCKGwP4VEwVUR0f
+# gO5OlXtyV4avvNDWDUNm88hs8AfzbqCCH5owggWNMIIEdaADAgECAhAOmxiO+dAt
 # 5+/bUOIIQBhaMA0GCSqGSIb3DQEBDAUAMGUxCzAJBgNVBAYTAlVTMRUwEwYDVQQK
 # EwxEaWdpQ2VydCBJbmMxGTAXBgNVBAsTEHd3dy5kaWdpY2VydC5jb20xJDAiBgNV
 # BAMTG0RpZ2lDZXJ0IEFzc3VyZWQgSUQgUm9vdCBDQTAeFw0yMjA4MDEwMDAwMDBa
@@ -708,34 +716,34 @@ Register-DiscoveryProvider -Name 'OCI' `
 # Z28gTGltaXRlZDErMCkGA1UEAxMiU2VjdGlnbyBQdWJsaWMgQ29kZSBTaWduaW5n
 # IENBIFIzNgIQB5zg5NEUf4XNOXPPdi036zANBglghkgBZQMEAgEFAKCBhDAYBgor
 # BgEEAYI3AgEMMQowCKACgAChAoAAMBkGCSqGSIb3DQEJAzEMBgorBgEEAYI3AgEE
-# MBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCAB
-# aeTRgtcv7u98WF9q559cjXZOoJ7luxMtiYsO47RGKTANBgkqhkiG9w0BAQEFAASC
-# AgBMagxJHriBIFPP0TEOR7ktWDC/Oo4R8VIzt8JW8YALUa7vfEPYTMA5x6H4WIG+
-# g4rK7w2VVs61zFzZOLkT+Iw06VgMqzh/wrncCZlFvIM2qs8VUJTH0Fu+rxsx8o0i
-# iR+SsniHroQJ4K1YvB9Gxp/HfX3bxTWaNzlTWJZbIVSr9RQ4JTV/9bReukwjgs7/
-# mJQAhHJYcmMowEE2nanoGz8tkYChy1EVgSjIN2Pggno2cUErnmfSOHEILnNpqbgw
-# Tm/H1tlvbKh9VXRjLfzQDEbPu/RUKf+WQLrkEvdYwD08C94+gxQxUjBxOayf38sQ
-# zaSw9s0HEiM9RslnRQ9tWb3rAM/ayHMsv+aeuNYITdR1HKU3eHlfYX5sllWlCUoO
-# d3MksDqTKTljqRfahK0/HlOiWmDDWYDpgCh5LzKCeLm0VshnWnCv4vMBE+sLgOAx
-# EecI+bsLxy9BKKgHV+6JrSleghYBQpUR6owtAPwmrLYTctI4G7mwtty7eY2V1sZT
-# b2422lWeIM8+m4xTqgwYqfjN2M4p62XJQIIi3j/mZiGh+nMgyl6hrE5yafQfUZsN
-# gTbm+Q/0BS59lfvEP0nyF8oJaGHr3EoO+9dxeyxz2XZHAi0KvRAiYckSK/3kLdAC
-# KvCiSNnrZbcFy5VWma50QLirj+gwO09CBiVEtC+qVJJa3KGCAyYwggMiBgkqhkiG
+# MBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCAz
+# 5ZdAHNsHkj+txv0KNfXcTuKjhF7rr7J5WP1z97jShDANBgkqhkiG9w0BAQEFAASC
+# AgDciqt1zkwgt0LMd7wi7QOcuwjO/j2sB+bDf8qm8Eog07v8Ab0s3q+mEQCk3XNT
+# QhDQK5C+V7w3T+fS5hb+gFkuCkT3IxEXHuxL2cCrAuxKT8J0p4cmyzD9f3IRIRg3
+# VA2aUKhLKfuKcmlKfBqQIvtMBTXXpSdIzbXVyH6RcnmsqF++S6CL+OTQbvtsWJf7
+# iHGpSARRBj1l0L/Ne645oKH4eQFJea0ouil1wZc6S/AG17NF0U1REMtvUFsqn15U
+# 7WNdsGBEnaLGfR1vAbJoH+9vYY4TuasPi4K3wgX/fYt65RWTSyiuwQHR74sy4Yjj
+# 8uDBmnrpr3I1IwkzuvRrhnZZP2P5nLJMiSajtvKX7BklVFWCcj++L13uIBLYpMD8
+# qTwK5gJahHz6Gua3ZEhu4M3tcdApeIE8rE0eOgS+gU1DoMpiibedJI4WTix9z7Ju
+# NaMDShharCAh4rmS0DoyAe82fDyIXZASIbGrTouYqO/n0HvRgjGlAaQVdXKztFUb
+# es6voJx1UR2DU3n22yNWNHKr9K/LXOqjf9cbZGtKTk9B5bpzdjSBAC+M9ELxl1Cf
+# 283a7GqMaGVN1D6QO9IxwcvPrvOmfWpAyghdf+lfOo5+xEBU/VoGvB7RBXK6HWZI
+# apQt3pum138TWoaqV5En0WrrNH5HO5IIfR8SaP1iWBRSz6GCAyYwggMiBgkqhkiG
 # 9w0BCQYxggMTMIIDDwIBATB9MGkxCzAJBgNVBAYTAlVTMRcwFQYDVQQKEw5EaWdp
 # Q2VydCwgSW5jLjFBMD8GA1UEAxM4RGlnaUNlcnQgVHJ1c3RlZCBHNCBUaW1lU3Rh
 # bXBpbmcgUlNBNDA5NiBTSEEyNTYgMjAyNSBDQTECEAhP3DNPfkVO28MPj/mSGDUw
 # DQYJYIZIAWUDBAIBBQCgaTAYBgkqhkiG9w0BCQMxCwYJKoZIhvcNAQcBMBwGCSqG
-# SIb3DQEJBTEPFw0yNjExMzAyMzMwNTNaMC8GCSqGSIb3DQEJBDEiBCCKp1lTCESG
-# YaS0AV+clwy+PAxhkTkNOtOmzT5WkSTT7zANBgkqhkiG9w0BAQEFAASCAgCbzrbz
-# XG45ZCJQQlZ9z9dmubZ2R4bGbyMP6K4YTOA0In48D+RQAeguBTh7C+wCG1afFYa7
-# NQ36k407J5Bs5cWl207uMPJq5Gy3P92BkWABk3zTvqRwcEUGruVn4ie4G34nmE+e
-# odeRb5rsqK1Sj8KnuEacZDukltwpyYLz5nIJzNBAKlfQDD6Ud14OTwnj40Vs5V5C
-# evmnQLdVeBJ3yAMnVLilMenNWgpCm8KvD7jkAF377uKwMk81+Lrx/sbjZNiiqmuL
-# Jfn/cvvBAcgF3dA9hXip1w1pVpds7BV8SCbETe9E/oi3IsreFJL6TR7SWViRaZWc
-# o7vtfepq+BTU6fepYv8GtcnNOVMneJEqTXjwz3ApfaMJkWH/ulZzyD4YSvZSyoWN
-# BU7RKiInHmymoNyMwmqyBYwcj06rPBps8c5oxGJwDqFgQuHPFIl4U8J+PEX3DPG+
-# fXp3zneiERGLL9khXJa80OnFhmGn44bSI5p7PwSiSqUzV4UitZ4JOdW3dOhmiqd6
-# lvdLlrvV9h7PBn2Wt5Mphm4qKoGYzm+ajpos76UaHZUs1AhNg8T2rMuhrdDipgrU
-# DeaPHkh6fS6zE6uaAl2HvEXhD7AthX5e2sVS8XR2RMXFR4V/AfTiHDhQT+VhNXRf
-# FAASPDWvZgpKlFEtLKu9IJNmNYgOrvek3H7NbA==
+# SIb3DQEJBTEPFw0yNjEyMDEyMDM1NDNaMC8GCSqGSIb3DQEJBDEiBCDD7lEotFfd
+# pKWWGJ1CKHKpQULO1oZ3rzq3pJIcCcZAYTANBgkqhkiG9w0BAQEFAASCAgADxCVa
+# 5TxbdUFVkNxaW3nzzpNQJ7dCZOlHXvTwX2LFlvlGcHwmFxWLXLovoPZHOzcx9rJQ
+# U+sbKeJOpjc6H9D5PgZ5/9m+EHUUlnXiDhIV1oiuD4H0DyqFbG6c7AcAI+k1g/df
+# wh2Np90kmaBOn6ewIeYAlHyag0igtS42kIhqMivYU10hAlSZc6FIwnJXB2r2w6nJ
+# 1gh1Req57oaBaJCHtzexc1gCORBm/KA6N1bJoKfBSlDTewHXddweA4nDSH1Iqi+H
+# QYJ3ZoonW9wIM7T0AD/3Y9sgbqDhdVK9UjSKAHSkO5PJttJw1dJcM0+lIFDaB4NN
+# FdXaaRzoX1xpaR7bHSapulk/ik+Rp7q5GUz5uPt30Fggx6jAhEGmNAVE3lFGayE9
+# H5vKtLd1MK5pWDhKNhs1YwN6ewi/ybOpUXjV86EMHKR3HZ5keao7IgrJk2sLFbzG
+# PSYsdBcvMSEXVyfOISN85EfLjgGUQf9tkNwOiZ9TLnHMiF/HrvFloeG0DdQyUjTc
+# BQ8sCFu7l7QKYPGix4omtaz4XQMGVo3bvCljS+AXdiKN+99maJNTqitm76b3DDrC
+# i/cKPqkK01JhyhOZ95EEt1zSo/Ptov2wUhAyHB+kCwhgzC1tl5roGVSYpxUnhIda
+# cdx8MZrbTpolNzKXGIsdKLReM2RQTht3iFK4IA==
 # SIG # End signature block

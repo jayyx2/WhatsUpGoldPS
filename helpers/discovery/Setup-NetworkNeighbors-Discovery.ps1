@@ -32,7 +32,11 @@
     Protocols to walk. Default: BGP, EIGRP, CDP, LLDP.
 
 .PARAMETER SnmpCredentialName
-    Vault entry holding the SNMP v1/v2c community. Default: Cisco.Snmp (shared with helpers\neighbors).
+    Named SNMP vault entry shared with Cisco WLC and CUCM. Default: Cisco.Snmp.
+
+.PARAMETER SnmpVersion
+    Version to use when creating a missing entry; if specified for an existing
+    entry, it must match. Existing entries otherwise select their stored version.
 
 .PARAMETER UseSsh
     Also collect SSH show-command output for the dashboard (not used for monitors).
@@ -77,7 +81,14 @@ param(
     [ValidateSet('BGP', 'EIGRP', 'CDP', 'LLDP')]
     [string[]]$Protocols = @('BGP', 'EIGRP', 'CDP', 'LLDP'),
 
+    [Alias('SnmpProfile')]
+    [ValidatePattern('^[\w\-\.]+$')]
     [string]$SnmpCredentialName = 'Cisco.Snmp',
+
+    [ValidateSet(1, 2, 3)]
+    [int]$SnmpVersion = 2,
+
+    [switch]$CollectCredentialsOnly,
 
     [switch]$UseSsh,
 
@@ -116,6 +127,28 @@ if (Test-Path $neighborDashboardPath) { . $neighborDashboardPath }
 
 Write-Host '=== Network Neighbors Discovery (BGP / EIGRP / CDP / LLDP) ===' -ForegroundColor Cyan
 
+try {
+    $storedSnmp = Get-DiscoveryCredential -Name $SnmpCredentialName -ErrorAction Stop
+}
+catch {
+    if ($_.Exception.Message -ne "Credential '$SnmpCredentialName' not found in vault.") { throw }
+    $storedSnmp = $null
+}
+if (-not $storedSnmp) {
+    if ($NonInteractive) { throw "SNMP vault entry '$SnmpCredentialName' is missing." }
+    $collectArgs = @{
+        VaultName = $SnmpCredentialName; SnmpVersion = $SnmpVersion
+        Community = ''; Action = 'None'; CollectCredentialsOnly = $true; ErrorAction = 'Stop'
+    }
+    & (Join-Path $scriptDir 'Setup-CiscoWLC-Discovery.ps1') @collectArgs
+    $storedSnmp = Get-DiscoveryCredential -Name $SnmpCredentialName -ErrorAction Stop
+}
+$snmp = ConvertFrom-DiscoverySnmpCredential -Stored $storedSnmp
+if ($PSBoundParameters.ContainsKey('SnmpVersion') -and $snmp.SnmpVersion -ne $SnmpVersion) {
+    throw "SNMP vault entry '$SnmpCredentialName' is version $($snmp.SnmpVersion), not $SnmpVersion. The entry was not changed."
+}
+if ($CollectCredentialsOnly) { return }
+
 if ($Target) {
     $targets = @($Target | ForEach-Object { $_ -split '\s*,\s*' } | Where-Object { $_ })
 }
@@ -131,14 +164,8 @@ Write-Host "  Targets:   $($targets -join ', ')"
 Write-Host "  Protocols: $($Protocols -join ', ')"
 Write-Host "  Output:    $OutputPath"
 
-$snmpSplat = @{ Name = $SnmpCredentialName; CredType = 'SNMPv2'; ProviderLabel = 'Network Neighbors SNMP' }
-if ($NonInteractive) { $snmpSplat.NonInteractive = $true }
-elseif ($Action) { $snmpSplat.AutoUse = $true }
-Write-Host "Authentication: resolving SNMP community from vault entry '$SnmpCredentialName' ..." -ForegroundColor Cyan
-$snmp = Resolve-DiscoveryCredential @snmpSplat
-if (-not $snmp -or -not $snmp.Community) { throw "No SNMP community available in vault entry '$SnmpCredentialName'." }
-$snmpVersion = if ([int]$snmp.Version -eq 1) { 'V1' } else { 'V2' }
-Write-Host "Authentication: SNMP $snmpVersion community resolved." -ForegroundColor Green
+$snmpVersionName = "V$($snmp.SnmpVersion)"
+Write-Host "Authentication: SNMP $snmpVersionName profile '$SnmpCredentialName' resolved." -ForegroundColor Green
 
 $sshCredential = $null
 if ($UseSsh) {
@@ -151,7 +178,8 @@ if ($UseSsh) {
 
 $options = @{
     Community     = [string]$snmp.Community
-    SnmpVersion   = $snmpVersion
+    SnmpVersion   = $snmpVersionName
+    SnmpSettings  = $snmp
     SnmpPort      = $SnmpPort
     Protocols     = $Protocols
 }
@@ -159,6 +187,17 @@ if ($sshCredential) { $options['SshCredential'] = $sshCredential }
 
 $plan = @(Invoke-Discovery -ProviderName 'NetworkNeighbors' -Target $targets -ApiPort $SnmpPort -Options $options)
 if ($plan.Count -eq 0) { throw 'Network neighbor discovery returned no results. Check SNMP reachability and community.' }
+if ($NonInteractive) {
+    foreach ($targetAddress in $targets) {
+        $carrier = $plan | Where-Object { $_.DeviceIP -eq $targetAddress -and $_.PSObject.Properties['NeighborCounts'] } | Select-Object -First 1
+        if (-not $carrier) { throw "Network neighbor discovery returned no protocol results for '$targetAddress'." }
+        foreach ($protocol in $Protocols) {
+            if (-not $carrier.NeighborCounts.Contains($protocol) -or $carrier.NeighborCounts[$protocol] -eq 'error') {
+                throw "$protocol discovery failed for '$targetAddress'."
+            }
+        }
+    }
+}
 if ($PlanOutputPath) { Export-DiscoveryRunnerPlan -Plan $plan -Path $PlanOutputPath }
 
 $rows = @($plan | Where-Object { $_.PSObject.Properties['NeighborRows'] } | ForEach-Object { @($_.NeighborRows) })
@@ -248,15 +287,25 @@ foreach ($currentChoice in $actionsToRun) {
             Import-Module (Join-Path $repoRoot 'WhatsUpGoldPS.psd1') -Force -ErrorAction Stop
             if (-not (Connect-WUGDiscoveryServer -WUGServer $WUGServer -WUGCredential $WUGCredential)) { throw 'Could not connect to WhatsUp Gold.' }
 
-            $credentialType = if ($snmpVersion -eq 'V1') { 'snmpV1' } else { 'snmpV2' }
-            $credentialName = "WhatsUpGoldPS Neighbors SNMP $snmpVersion ($SnmpCredentialName)"
+            $credentialType = "snmp$snmpVersionName"
+            if ($snmpVersionName -eq 'V3') {
+                $authCode = switch ($snmp.AuthProtocol) { 'MD5' { '1' } { $_ -in @('SHA', 'SHA1') } { '3' } default { throw "WUG credential creation does not support SNMPv3 auth protocol '$($snmp.AuthProtocol)'." } }
+                $privacyCode = switch ($snmp.PrivacyProtocol) { 'DES' { '1' } { $_ -in @('AES', 'AES128') } { '3' } default { throw "WUG credential creation does not support SNMPv3 privacy protocol '$($snmp.PrivacyProtocol)'." } }
+            }
+            $credentialName = "WhatsUpGoldPS Neighbors SNMP $snmpVersionName ($SnmpCredentialName)"
             $credentialMatches = @(Get-WUGCredential -SearchValue $credentialName -Type $credentialType -View basic -ErrorAction Stop |
                 Where-Object { $_.name -eq $credentialName })
             if ($credentialMatches.Count -gt 1) { throw "More than one WUG credential is named '$credentialName'." }
             $wugCredential = $credentialMatches | Select-Object -First 1
             if (-not $wugCredential) {
                 Write-Host "  Creating WUG credential '$credentialName' ..." -ForegroundColor Yellow
-                $wugCredential = Add-WUGCredential -Name $credentialName -Type $credentialType -SnmpReadCommunity ([string]$snmp.Community) -Confirm:$false -ErrorAction Stop
+                if ($snmpVersionName -eq 'V3') {
+                    $wugCredential = Add-WUGCredential -Name $credentialName -Type $credentialType -SnmpV3Username $snmp.Username `
+                        -SnmpV3Context $snmp.Context -SnmpV3AuthProtocol $authCode -SnmpV3AuthPassword $snmp.AuthPassword `
+                        -SnmpV3EncryptProtocol $privacyCode -SnmpV3EncryptPassword $snmp.PrivacyPassword -Confirm:$false -ErrorAction Stop
+                } else {
+                    $wugCredential = Add-WUGCredential -Name $credentialName -Type $credentialType -SnmpReadCommunity $snmp.Community -Confirm:$false -ErrorAction Stop
+                }
             }
             $wugCredentialId = if ($wugCredential.PSObject.Properties['resourceId']) { [string]$wugCredential.resourceId } else { [string]$wugCredential.id }
             if (-not $wugCredentialId) { throw "Could not resolve WUG credential '$credentialName'." }
@@ -281,7 +330,7 @@ foreach ($currentChoice in $actionsToRun) {
                         PrimaryRole   = 'Router'
                         Note          = 'Added by WhatsUpGoldPS network neighbor discovery.'
                     }
-                    if ($snmpVersion -eq 'V1') { $createSplat['CredentialSnmpV1'] = $credentialName } else { $createSplat['CredentialSnmpV2'] = $credentialName }
+                    $createSplat["CredentialSnmp$snmpVersionName"] = $credentialName
                     $created = Add-WUGDeviceTemplate @createSplat -ErrorAction Stop
                     if ($created.idMap) { $wugDeviceId = [int]($created.idMap | Select-Object -First 1).resultId }
                     if (-not $wugDeviceId) { throw "WUG did not return a device ID for '$targetAddress'." }
@@ -331,8 +380,8 @@ foreach ($currentChoice in $actionsToRun) {
 # SIG # Begin signature block
 # MIImiAYJKoZIhvcNAQcCoIImeTCCJnUCAQExDzANBglghkgBZQMEAgEFADB5Bgor
 # BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCBFqv7apO4I09nI
-# lEWo/202Ux+unGcFN3eJ1yDpUbDl9aCCH5owggWNMIIEdaADAgECAhAOmxiO+dAt
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCCtsQxWX1fa+vke
+# naUTmPPZ7BViKVHuGlDFXin5GdAYiqCCH5owggWNMIIEdaADAgECAhAOmxiO+dAt
 # 5+/bUOIIQBhaMA0GCSqGSIb3DQEBDAUAMGUxCzAJBgNVBAYTAlVTMRUwEwYDVQQK
 # EwxEaWdpQ2VydCBJbmMxGTAXBgNVBAsTEHd3dy5kaWdpY2VydC5jb20xJDAiBgNV
 # BAMTG0RpZ2lDZXJ0IEFzc3VyZWQgSUQgUm9vdCBDQTAeFw0yMjA4MDEwMDAwMDBa
@@ -505,34 +554,34 @@ foreach ($currentChoice in $actionsToRun) {
 # Z28gTGltaXRlZDErMCkGA1UEAxMiU2VjdGlnbyBQdWJsaWMgQ29kZSBTaWduaW5n
 # IENBIFIzNgIQB5zg5NEUf4XNOXPPdi036zANBglghkgBZQMEAgEFAKCBhDAYBgor
 # BgEEAYI3AgEMMQowCKACgAChAoAAMBkGCSqGSIb3DQEJAzEMBgorBgEEAYI3AgEE
-# MBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCCu
-# V+ctWG8hLSTYBMJZEwbGZ9A/xrIba3+RdatgNnOQvjANBgkqhkiG9w0BAQEFAASC
-# AgDrgX67EwAvZtY/AiQFvHIXkG6SzO27tiZV7h1fUoTOV1iCP3hvrnT+pTsANsrr
-# oIXfdxEpaM4ckQuvLWPn9ERT0Dea/5pCZQu3PlrhhaErY8VJ3ywO77FvYpX+2rfK
-# DIOgfvaoM8f8YDMAVQfNKRbQ5KSNAbkHovhFZ6t18vY+PTntsDAVMHFwddsyEOfa
-# TswBNTp87UlOhWXazA6/VX263Fe6lV9gCKvXp7Aja25kAOkydXdOfkwk4/s8Kig9
-# Mr4/IChfHs2F+RStlP3hGbPSxGSWoOBxrRNvPh1PWAGqjJjFd9ggwBdmsTXc4eQ4
-# lsjMZllJjhKlGgEyYtSAXKQqKbEhj9J9AKqLee/8hkW4vTW8qkTROsuiXy56nO6x
-# ZjflVup/xsF/dJiYLnKzLPQyILWIa/mPB+TbCx9acwYwPrsaGg+iHOE81Gp6qX28
-# f+IFjdTZwjZOqqTzSESKDVh3v28TQ9DNoKouczelI5ytkslN08YlQWJ/6REJndxe
-# d0owWa6vyaz7gyDgs803ovvYDcIhS6vugLCN4qyGRH4jcXi+nndbhlIB9k2RisHK
-# FVvCr+0XIJ1rT8ufus+9ocfvggXTZ1p6WUoVJ9fqovHrZQLcuu8yQ4akgMxnUQS+
-# DvBvlPTHkA4OgEbOhTurlkxAxnmiDxVbIlm+yHt0YtYCf6GCAyYwggMiBgkqhkiG
+# MBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCAM
+# CilyLBwPcs17dzbqIG7APE3hvSRTlctiHqCG7G44sDANBgkqhkiG9w0BAQEFAASC
+# AgBVf33/J2kCu9Hrhk3ovodll5SdPkPLNgf+DFQjKBheASB7reh4xSgXEQvpEXGQ
+# 19GFCza3mn2h00jfarpllha9SbajBbPOcyaPyL66i7lYsgLWJfxcCn4NYDrE7lS6
+# P1fCfskV7VsUqFFuU6/2SBUnLHPlFSayAZvca84PyIqj0NLVwbyvpgR9lItAxQ30
+# H/iC/OTxmv1nbyxApx2OZV/PFyGNfbNvi9aSUulcMyYBzEpUbxc3xgXA/HTObfVJ
+# nltdkdbYH4mMp34Wg2/KRfpnp5xE0SUpEfnN1cGRmX5fn+/J5vWhr6kugLbysi8g
+# GvN7orxdM65lGWJGvihDPwS3WwjYLvhPhJipbYZan46Q/CC64xWrEe8VwtH01Lsv
+# FNNTpppYDxceqcdRJYEX+Ig2mLWtmeEx5bqsM0OFpe5SZSXFLwREXJLVTS/O8++g
+# /84Q7y9sebu6UGM4p3bUjyhMa9dzrSAYXwB7UnzVPimubBI6NERxKVEEjm/u/gcC
+# cO2hwc5Si1SGRwfACD5yzZQcLcEuPkZLznEzR1QtIwP/MMWkqXF4M4eJyxgs6jP6
+# buoob04O+QJBzuLhF9+CDMBmSo9BELJvb76XC+R4Hqn4ThsbI6HjZ2KwP8k7+Vzt
+# 5uQt7//Hj9vojZ5Nt2XMUGReQI1e/w63rVVNrQVt91DDSqGCAyYwggMiBgkqhkiG
 # 9w0BCQYxggMTMIIDDwIBATB9MGkxCzAJBgNVBAYTAlVTMRcwFQYDVQQKEw5EaWdp
 # Q2VydCwgSW5jLjFBMD8GA1UEAxM4RGlnaUNlcnQgVHJ1c3RlZCBHNCBUaW1lU3Rh
 # bXBpbmcgUlNBNDA5NiBTSEEyNTYgMjAyNSBDQTECEAhP3DNPfkVO28MPj/mSGDUw
 # DQYJYIZIAWUDBAIBBQCgaTAYBgkqhkiG9w0BCQMxCwYJKoZIhvcNAQcBMBwGCSqG
-# SIb3DQEJBTEPFw0yNjExMjIxODIwMTJaMC8GCSqGSIb3DQEJBDEiBCCnKe2RRB1Z
-# P84bNDAQceJEQkM7xmhCbWxg0OSQtlLe/TANBgkqhkiG9w0BAQEFAASCAgBAT4eg
-# Qb2OxKmevCzHSMRQ136UvUxpP4DCpN+82Kv/1v55xgV9iyheaseqN0P2RoPGNI8W
-# 5b9t1sP6XeJu5YPcmj2IosjhrF34J3MXxC1vCy4i0oFHzpLKVxI/7UsanT0Q9V2G
-# Fr9WHLXkSP0dKuVMibVXFpR99mheVbTt3ky2bgpOOlV30A70GfQqA9xPemssmN3z
-# 5vvyGMEDH9g4aGUlToQ2fvg1/tWO/qlFJ1thTSYp22J9GDmwUIch9XxtUBbGBe11
-# k7GrwkCvrHZ4W6oIM0RwjmJI2t9lJX7PEk9Cp5VtQaJ7wTByqYPSpvjiHIIiX7nH
-# R1jCM4lXDt7J53LgbcTN/g1Hos+hH7dFAWRSW0xOVy3GqAcZXJf8ixpdA+RzOegT
-# G23E1d82WPYy/5wTDkoR7zQXa478iJEhb3IbljxnDmzzsRZcS+/qoAQmiYsIxihZ
-# arupbAPSdPZ3DiN2AneyS8z5To7xMabWA4jx5jBlSnk1MkNJwaM6/rwgEbPb6FRv
-# +m/pOG3DBMk+mUs0h8Gfast9szFvd3Fi+JCqG68nsGOd5gEFFnGHITms6/EGiPOS
-# ZifMsh5QSMDlW8jyokAhZKDeh+6SaH7kTf+b6m0mAhWRlavTFAyJm0fODUOFI7rq
-# +adV/y7IiZdpKOW3jl8gqfFZUlHKa326brONeQ==
+# SIb3DQEJBTEPFw0yNjEyMDExNTE1NTFaMC8GCSqGSIb3DQEJBDEiBCDl4wXkwl73
+# ravfqaGzUotXZpHb+BD1Jb/lT6j5SySyMTANBgkqhkiG9w0BAQEFAASCAgBUwR+L
+# xl9Kp+jw4SKk7BfH9JC4iHWEZkTKg4+lXqD++12QTcqMAd6hJUm5APHMGcyh12sQ
+# ICY4NBM4ZPuSH4eIXGMHRaCUueJ2nmk0RN642vy2A2rHoHkYlqJ/RhVFMGZKsgR9
+# mq+CZkarlVeuk+z6yWo2THwOzU6/MgSyHK47e60EW3AO1kcaedqHOgLQPOWVnN4Q
+# quuwUyotIVa3xJTHJlY5M59D1SM9jpsek6MDWAZlfSfALef5Ob/W6ejOJwtzckMY
+# jSszNXTUcWVxdBLi6PkwoK70cE7AI5cgwGsvV5N2doBIeHJndrV7Bm45eoJ+vBo0
+# v6N6TypYSMaCEpN5NhXGak6oBly5GRdkxUd9E95vx7uxkgLWg1oHitMhNnZBVKC8
+# U7QV1YhnoeJi+0Ib+2uJK7ls/d/Mqat9NFZgaZ6bd9tV4x/r6nKeAJHypR/Bu/Kq
+# FtBSmMt5hjKChSmhmWY8r6jwIpXBvCm1FdShlbiUmRYgufvVW08Y1cFiAqxVbqfg
+# DJiQ7gfQ//pkQ0UqI4y7DPwKJDFxQMbwNDBaj/Oo6QpbtI0YydQYFaF/AEg13428
+# lna8dfJWF3KnMox9kHBjaLjmIvV8p/L+l/2SIZMCIbGmt5urpFKj//zFHBt8dy3P
+# kBn4A3PdKDJSPBdE5KiK4zTNQjIz0RKta2xxSg==
 # SIG # End signature block

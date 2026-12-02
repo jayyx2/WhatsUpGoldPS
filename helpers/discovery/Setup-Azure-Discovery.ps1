@@ -1,7 +1,6 @@
 ﻿<#
 .SYNOPSIS
-    Azure Discovery -- Discover all resources + metrics, push to WhatsUp Gold as
-    cloud devices with per-metric REST API monitors.
+    Azure Discovery -- Discover resources and metrics and generate dashboards.
 
 .DESCRIPTION
     Discovers ALL Azure resources across ALL subscriptions the service principal
@@ -9,13 +8,7 @@
     builds a comprehensive monitoring plan.
 
     Menu options:
-      [1] Push ALL resources to WhatsUp Gold
-          - Adds every resource as a WUG device (0.0.0.0 for cloud-only resources)
-          - Creates Azure + REST API (OAuth2) credentials in WUG library
-          - Assigns credentials to each device
-          - Creates one REST API Active Monitor per resource (Azure Resource Health)
-          - Creates one REST API Performance Monitor per Azure metric per resource
-          - Sets 15+ Azure attributes on each device (ResourceID, Type, SKU, etc.)
+      [1] Push to WhatsUp Gold (requires explicit strict invocation)
       [2] Export discovery plan to JSON
       [3] Export discovery plan to CSV
       [4] Show full plan table in console
@@ -37,10 +30,8 @@
 
     Quick Start:
       1. .\Setup-Azure-Discovery.ps1                       # interactive first run
-      2. .\Setup-Azure-Discovery.ps1 -Action PushToWUG     # push to WUG
+      2. .\Setup-Azure-Discovery.ps1 -Action Dashboard -NonInteractive
       3. .\Setup-Azure-Discovery.ps1 -Action TestCredential # verify WUG creds work
-      4. .\Setup-Azure-Discovery.ps1 -TenantId 'xxx' -SubscriptionFilter all -WUGServer 192.168.74.74 -Action PushToWUG
-         # fully automated — uses vault creds, no prompts
 
 .PARAMETER TenantId
     Azure Tenant ID. Required for non-interactive mode.
@@ -52,7 +43,9 @@
 .PARAMETER Action
     What to do with discovery results. When specified, skips the interactive menu.
     Valid values: PushToWUG, ExportJSON, ExportCSV, ShowTable, Dashboard,
-    TestCredential, None.
+    TestCredential, None. PushToWUG and DashboardAndPush require RequireCompletePush,
+    explicit tenant/subscription IDs, an existing OAuth2 REST credential, and
+    ConfirmSubscriptionVisibility. Non-strict and interactive menu pushes are rejected.
 
 .PARAMETER WUGServer
     WhatsUp Gold server address. Default: 192.168.74.74.
@@ -67,8 +60,15 @@
     Write a redacted native discovery plan to this path.
 
 .PARAMETER RequireCompletePush
-    Require a verified complete push. Strict mode is blocked because the service
-    principal's complete visibility of the requested subscriptions cannot be proven.
+    Require complete scoped inventory, validated monitor responses, and ownership-checked
+    WUG provisioning. Existing WUG devices must match the generated identity and
+    ownership marker; unrelated devices are never adopted.
+
+.PARAMETER WUGRestCredentialId
+    ID of an existing WUG OAuth2 REST credential for the Azure service principal.
+
+.PARAMETER ConfirmSubscriptionVisibility
+    Confirm that the service principal can see the entire requested subscription scope.
 
 .PARAMETER NonInteractive
     Suppress all prompts. Uses cached vault credentials and parameter defaults.
@@ -97,6 +97,10 @@
 .EXAMPLE
     .\Setup-Azure-Discovery.ps1 -TenantId 'xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx' -Action ExportJSON -NonInteractive
     # Scheduled mode — uses vault credentials, exports JSON, no prompts.
+
+.EXAMPLE
+    .\Setup-Azure-Discovery.ps1 -TenantId '<tenant-guid>' -SubscriptionFilter '<subscription-guid>' -Action PushToWUG -RequireCompletePush -WUGRestCredentialId 166 -ConfirmSubscriptionVisibility -NonInteractive
+    # Strict push using the selected vault WUG.Server connection and an existing Azure OAuth2 credential.
 #>
 [CmdletBinding()]
 param(
@@ -120,6 +124,11 @@ param(
 
     [switch]$RequireCompletePush,
 
+    [ValidateRange(1, 2147483647)]
+    [int]$WUGRestCredentialId,
+
+    [switch]$ConfirmSubscriptionVisibility,
+
     [int]$MaxPerformanceMonitorsPerDevice = 10,
 
     [ValidateSet('PT1H', 'PT6H', 'PT12H', 'P1D', 'P7D')]
@@ -138,7 +147,27 @@ param(
 )
 
 if ($RequireCompletePush) {
-    throw 'Azure complete runner push is not supported: ARM list calls paginate, but discovery cannot prove the service principal can see every resource in the requested subscription scope; a successful partial-permission response is indistinguishable from complete inventory. No WUG changes were made.'
+    $subscriptionsForPush = @($SubscriptionFilter -split '\s*,\s*' | Where-Object { $_ })
+    $seenSubscriptions = @{}
+    if ($Action -notin @('PushToWUG', 'DashboardAndPush') -or
+        $TenantId -notmatch '^[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$' -or
+        -not $subscriptionsForPush.Count -or -not $WUGRestCredentialId -or
+        -not $ConfirmSubscriptionVisibility -or $WUGCredential) {
+        throw 'Azure strict push requires an explicit tenant and subscription IDs, an existing WUG OAuth2 REST credential, a visibility confirmation, and the selected vault WUG.Server connection.'
+    }
+    foreach ($subscription in $subscriptionsForPush) {
+        if ($subscription -notmatch '^[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$' -or
+            $seenSubscriptions.ContainsKey($subscription)) {
+            throw 'Azure strict push requires unique, valid subscription IDs.'
+        }
+        $seenSubscriptions[$subscription] = $true
+    }
+}
+elseif ($Action -in @('PushToWUG', 'DashboardAndPush')) {
+    throw 'Azure WUG push is disabled without -RequireCompletePush and its explicit scope, credential and visibility confirmation. No WUG changes were made.'
+}
+elseif ($PSBoundParameters.ContainsKey('WUGRestCredentialId') -or $ConfirmSubscriptionVisibility) {
+    throw 'WUGRestCredentialId and ConfirmSubscriptionVisibility require a strict Azure push.'
 }
 
 # --- Output directory (persistent default for scheduled runs) -----------------
@@ -273,7 +302,7 @@ if (-not $SubscriptionFilter -or $SubscriptionFilter -eq 'all') { $SubscriptionF
 # When the action is known up front (PushToWUG / TestCredential), connect to
 # WUG *before* discovery so the entire pipeline runs without user interruption.
 $wugConnected = $false
-if ($Action -and ($Action -eq 'PushToWUG' -or $Action -eq 'DashboardAndPush' -or $Action -eq 'TestCredential')) {
+if (-not $RequireCompletePush -and $Action -and ($Action -eq 'PushToWUG' -or $Action -eq 'DashboardAndPush' -or $Action -eq 'TestCredential')) {
     if ($WUGCredential) {
         Connect-WUGServer -serverUri $WUGServer -Credential $WUGCredential -IgnoreSSLErrors
     }
@@ -306,14 +335,47 @@ elseif ($AzureCred -is [hashtable]) {
     $plainAzSecret = $AzureCred.ClientSecret
 }
 else {
+    if ($RequireCompletePush) { throw 'No valid Azure service principal credential is available; WUG was not changed.' }
     Write-Warning "No valid Azure service principal credential available."
     return
 }
+if ($RequireCompletePush -and $azTenantId -ine $TenantId) {
+    throw 'The Azure vault credential tenant does not match the requested tenant; WUG was not changed.'
+}
 
-$plan = Invoke-Discovery -ProviderName 'Azure' `
-    -Target @($SubscriptionFilter) `
-    -Credential @{ TenantId = $azTenantId; ApplicationId = $azAppId; ClientSecret = $plainAzSecret; UseRestApi = $true; MetricsTimespan = $MetricsTimespan }
+$discoveryArgs = @{
+    ProviderName = 'Azure'
+    Target = @($SubscriptionFilter)
+    Credential = @{ TenantId = $azTenantId; ApplicationId = $azAppId; ClientSecret = $plainAzSecret; UseRestApi = $true; MetricsTimespan = $MetricsTimespan }
+}
+if ($RequireCompletePush) {
+    $provider = Get-DiscoveryProvider -Name 'Azure'
+    if (-not $provider) { throw 'Azure strict discovery provider is not registered.' }
+    $ctx = @{
+        DeviceId = 1; DeviceName = $SubscriptionFilter; DeviceIP = $SubscriptionFilter
+        BaseUri = 'https://management.azure.com:443'; Port = 443; Protocol = 'https'
+        ProviderName = 'Azure'; AttributeValue = ''; Credential = $discoveryArgs.Credential
+        ExistingMonitors = @(); IgnoreCertErrors = $false; Options = @{ RequireCompletePush = $true }
+    }
+    $plan = @(& $provider.DiscoverScript $ctx)
+    foreach ($item in $plan) {
+        $item | Add-Member -NotePropertyName 'DeviceName' -NotePropertyValue $SubscriptionFilter -Force
+        $item | Add-Member -NotePropertyName 'DeviceIP' -NotePropertyValue $SubscriptionFilter -Force
+        $item | Add-Member -NotePropertyName 'ProviderName' -NotePropertyValue 'Azure' -Force
+    }
+}
+else {
+    if ($NonInteractive) { $discoveryArgs.Options = @{ RequireCompleteInventory = $true } }
+    $discoveryWarnings = @()
+    $plan = Invoke-Discovery @discoveryArgs -WarningVariable +discoveryWarnings
+}
+if (-not $RequireCompletePush -and $NonInteractive -and @($discoveryWarnings | Where-Object { "$_" -like "Discovery failed for '*" }).Count -gt 0) {
+    throw 'Azure discovery failed; incomplete inventory was not exported.'
+}
 
+if ($RequireCompletePush -and $plan.Count -gt 0) {
+    $null = @(Get-AzureWUGDevicePlan -Plan @($plan) -SubscriptionId $subscriptionsForPush)
+}
 if ($PlanOutputPath) {
     $exportPlan = @()
     if ($plan) { $exportPlan = @($plan) }
@@ -321,8 +383,27 @@ if ($PlanOutputPath) {
 }
 
 if (-not $plan -or $plan.Count -eq 0) {
+    if ($RequireCompletePush) { throw 'No Azure resources were discovered; no WUG push was started.' }
     Write-Warning "No items discovered. Check service principal permissions and connectivity."
     return
+}
+
+if ($RequireCompletePush) {
+    $wugConnection = Resolve-DiscoveryCredential -Name 'WUG.Server' -CredType WUGServer -NonInteractive
+    if (-not $wugConnection -or -not $wugConnection.Server -or -not $wugConnection.Credential) {
+        throw 'A WUG.Server connection is required in the selected discovery vault.'
+    }
+    if ($PSBoundParameters.ContainsKey('WUGServer') -and $WUGServer -ine $wugConnection.Server) {
+        throw 'The selected vault WUG.Server does not match -WUGServer. WUG was not changed.'
+    }
+    Connect-WUGServer -serverUri $wugConnection.Server -Port $wugConnection.Port `
+        -Protocol $wugConnection.Protocol -Credential $wugConnection.Credential `
+        -IgnoreSSLErrors:$wugConnection.IgnoreSSL -DoNotSave -ErrorAction Stop
+    Invoke-AzureWUGProvision -Plan @($plan) -SubscriptionId $subscriptionsForPush -TenantId $azTenantId `
+        -ApplicationId $azAppId -WUGRestCredentialId $WUGRestCredentialId `
+        -ConfirmSubscriptionVisibility -Confirm:$false -ErrorAction Stop
+    if ($Action -ne 'DashboardAndPush') { return }
+    $Action = 'Dashboard'
 }
 
 # ==============================================================================
@@ -483,7 +564,7 @@ if (-not $choice -and $NonInteractive) { $choice = '5' }
 
 if (-not $choice) {
     Write-Host "What would you like to do?" -ForegroundColor Cyan
-    Write-Host "  [1] Push ALL resources to WhatsUp Gold (cloud devices + REST API metrics monitors)"
+    Write-Host "  [1] Push to WhatsUp Gold (requires explicit strict invocation)"
     Write-Host "  [2] Export plan to JSON file"
     Write-Host "  [3] Export plan to CSV file"
     Write-Host "  [4] Show full plan table"
@@ -491,9 +572,12 @@ if (-not $choice) {
     Write-Host "  [6] Exit (do nothing)"
     Write-Host "  [7] Test Azure credential in WUG (add + verify + remove)"
     Write-Host "  [8] Generate Validated Metrics HTML dashboard"
-    Write-Host "  [9] Dashboard + Push to WUG"
+    Write-Host "  [9] Dashboard + Push to WUG (requires explicit strict invocation)"
     Write-Host ""
     $choice = Read-Host -Prompt "Choice [1-9]"
+}
+if ($choice -in @('1', '9')) {
+    throw 'Azure WUG push is disabled from the interactive menu. Invoke an explicit strict action with -RequireCompletePush, scope, credential and visibility confirmation. No WUG changes were made.'
 }
 
 # Handle DashboardAndPush: run Dashboard then PushToWUG sequentially
@@ -1606,8 +1690,8 @@ Write-Host "Re-run anytime to discover new Azure resources." -ForegroundColor Cy
 # SIG # Begin signature block
 # MIImiAYJKoZIhvcNAQcCoIImeTCCJnUCAQExDzANBglghkgBZQMEAgEFADB5Bgor
 # BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCDFMrwg/pIxwVDs
-# eK2lTw9ZGpI4mOfrPZ2eBrRySA8afqCCH5owggWNMIIEdaADAgECAhAOmxiO+dAt
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCAw7f50HzeLpJOK
+# k6EbvPil8KW+RQuTiYm2X0DkoRZKl6CCH5owggWNMIIEdaADAgECAhAOmxiO+dAt
 # 5+/bUOIIQBhaMA0GCSqGSIb3DQEBDAUAMGUxCzAJBgNVBAYTAlVTMRUwEwYDVQQK
 # EwxEaWdpQ2VydCBJbmMxGTAXBgNVBAsTEHd3dy5kaWdpY2VydC5jb20xJDAiBgNV
 # BAMTG0RpZ2lDZXJ0IEFzc3VyZWQgSUQgUm9vdCBDQTAeFw0yMjA4MDEwMDAwMDBa
@@ -1780,34 +1864,34 @@ Write-Host "Re-run anytime to discover new Azure resources." -ForegroundColor Cy
 # Z28gTGltaXRlZDErMCkGA1UEAxMiU2VjdGlnbyBQdWJsaWMgQ29kZSBTaWduaW5n
 # IENBIFIzNgIQB5zg5NEUf4XNOXPPdi036zANBglghkgBZQMEAgEFAKCBhDAYBgor
 # BgEEAYI3AgEMMQowCKACgAChAoAAMBkGCSqGSIb3DQEJAzEMBgorBgEEAYI3AgEE
-# MBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCDg
-# KVHesgfu8efqwhUwVuvMfAKNlgyDwM5ClFUfeMkT0zANBgkqhkiG9w0BAQEFAASC
-# AgAvnkoc31l0I7FnebBiUVl9aFDqfI1zdBMo5UoldxePYHw6BL2P60QY0q2MIsjK
-# dHbQ0zK/4OhAOZqgbX9rNZVU9qHi+WE7sSNfS4IFcD8XSPCiRcHv9sCvX78KXbCB
-# cAEaDMQ9auuyZD8DBqJh9b60JqzpALzNN180zmfTJKlodjg4FaXTVegKbC38NMja
-# irR+V+LSXNNLagZS8q/OZ9mZ/R8e6kWbLAxCQzyG6fIOtmkvqAGfzPjOy+uEt5jG
-# TBq7/ydE/ef+hvsTvY23BI2pPBVF4rmTq6dHHQPaIfanWC1qAudkT0doJzOrBdtG
-# uubUtUi+UIhpgrPKMbklvSfj9t63kC+alRIugfS9lo26Gu1kuzet+KMusMjuOQ11
-# 3k3Qf7C67OwY08WvIajR8FUwlHnCuZ1sA0rktUrJBaYlOD0cT7SGbLvTLyuQdrz1
-# 2wfD9/DqE8Fzwj4N4XPbaqZqCiivYqcYs2FN28Dc0qtj+4YT0pity2vvz9FQVecy
-# Mn9OaEzWSphKz2rIQlxuk3/Mdd6I2JEJU/lSxyYcrjj1zHAtBSBdJyP/QEGX4eAk
-# Bx1cCmDBHQDzl+9qfIYWOAZ0WiEGnoAowC4U75ajFIhVVDvxzhoQvFv7k0IEydkx
-# x+uR+LHWnL2W8UlLGd7gmRIoEL4NhRHWWx5oULqs6DTYpqGCAyYwggMiBgkqhkiG
+# MBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCBa
+# Pmm6Rm4O0Mpi9rPt1LUlxHSyZgebLSjzSY2AoFMmDjANBgkqhkiG9w0BAQEFAASC
+# AgBXf/9Rr6tY5QSrE30cgLYwqyA9PiagegCxJldBT6Zu+XUAItYwn+//4WbsQy9e
+# BEEl5kvo9lgZ1yGeBnOxw3thcs5T7lvyJvNvrb/L630ouk/4U2jQzqAU4ehohMx1
+# XZ0yg4cjqPLJlu0mRkmXlfP3CxxnYsuYHlwK4JBPOVn5nifLBhjCBUDKVfrcZIEM
+# c432dQ8ePMLgs7ntUY6hXrXRxu3TfjPjlscRzyMED+7X7zhCqke/TZyw9BJRoRkZ
+# pm/3AQw2nDpf1ll7HPI+J57vl/wTmIkVuQWma7Oqk9M3ZqNUljpAJ5/RVj9dqMKo
+# u6R6gSmZNgCdKppKHjRIn+a0rvAHuj5i7WPDTB+73ZkTQFAeKVfniuazdPkN0CWa
+# uryS4m6cDTRY24BUZ5Y4WwZrubTX0w7L12LPg9+JNqZyHFnPRuu6hZgf0wDSn/f+
+# vzSiSjP9uwTztYZAOs6MQEgQhnhU13YVI2VVxmiKaMaqXSv7ZYPTdEPtMro73Kk1
+# gaKRfOezMTemFrB8PiPQbHfaFuPYYmXkp9vNRpFr7pbk62zVczuJzIq2Duwe8HKr
+# 3+6v+IBjgamQOLwURCqU5YmvXWxs3Ubcsu5Qr6wnGhZkyVPSiWoCtiXvL2t+a+g+
+# qpaOqsIEfB/QTaF9bg5GmkCFl1uDBtUiO9g9YgcPPTqs7aGCAyYwggMiBgkqhkiG
 # 9w0BCQYxggMTMIIDDwIBATB9MGkxCzAJBgNVBAYTAlVTMRcwFQYDVQQKEw5EaWdp
 # Q2VydCwgSW5jLjFBMD8GA1UEAxM4RGlnaUNlcnQgVHJ1c3RlZCBHNCBUaW1lU3Rh
 # bXBpbmcgUlNBNDA5NiBTSEEyNTYgMjAyNSBDQTECEAhP3DNPfkVO28MPj/mSGDUw
 # DQYJYIZIAWUDBAIBBQCgaTAYBgkqhkiG9w0BCQMxCwYJKoZIhvcNAQcBMBwGCSqG
-# SIb3DQEJBTEPFw0yNjEyMDEwMDM5NTBaMC8GCSqGSIb3DQEJBDEiBCASsnVVXxKT
-# FPm7CQQ4FOhCwia3l9c3qZMDAfNNg48bYTANBgkqhkiG9w0BAQEFAASCAgAoy9hm
-# 3gvNOMPZQcLVS+F+jeezMuBsxn/XcSS3em5WBuXdRQ8wszD3t4sUqJdxycwlSIg7
-# H2hP8cbfw06swRiazKs+fEm8YZI4NuSBXG3ovjAkQSdCNXlar3NpAWaVsEcARiy6
-# 2xKUrF0hAk06pHctXUP0UH5sliSSLwBTh69xb1g6yJs7BmaJCH/48PLJzIrhxjwC
-# tYUfrdEKDtU7/NY0hAv28/wPdc0jSmXf+fQSpbAGmu94Q842SLaYQdxQOS2VSdqr
-# eEcmvNRlAyyNlvJtZH4NIWH3kzX0x5n1+TixXy9BfckPoL1+GzPw2uWi11bpE4Pc
-# 4aQA1yC4Q7BaA85hLqMM7qTOpN6N60wmhg7/VJYGsNkcy2KqcECvWAFhtxhJH18a
-# +iZRelnUq02ep1UbkvX8R70dzmD+4n4SnH+7aSl7XzSxcr4thhcCsa2xJxldMpbm
-# pXQVXbdGNxaEcNuQPh2BcyELb+2BB0IMJbZ7L3ryYUb9Gepp0dkY0sRRxD0tnBfa
-# cIh3Qw8vmWYcXMQZyBz8Df6AGf4OWSErKIspqy1btSmGc2EDcRaiIfjUV/UkuekL
-# 2XnXGrvmZ8Aucy8ISuTWNH/UvaQOoSJgLcIjEUvmIxGJK6LRbwyu5KDqPdGjKlIB
-# 0Ur4rYhHJYvswIx75aqHqTzO7xmrbhEiMtZPFw==
+# SIb3DQEJBTEPFw0yNjEyMDIxOTU4MzdaMC8GCSqGSIb3DQEJBDEiBCAy8IPwRrny
+# aHQKoG/gbgGHSjqpZaeOhexNVHvs4VakDDANBgkqhkiG9w0BAQEFAASCAgBXA09B
+# hSuJwRKdGLcI1UP3f4ee0ERFG4YT57a08xFJe1+ROMAWLUJp3Rvq+0hcBkilFQg4
+# j0sEb+0UTvfjOCau2RSk0bS/y4+k+xzh//yrLvVtharNIczlV1PsU5l8M+OMnmRe
+# HjjQF7UgqH7bJyMa68of1OH2c+bZJZMY12GxDvaBU7DTmPdQUobj3N5rzySBssmG
+# GrcM5JqxaNr/AutpcOJIJcH+ucelrBJQgSxbjbAoHIUGyWE9o0yr6baW9rQgC8O+
+# bDNeXLCvZ/JFCtfjx2N3RaK0ozGjxi8bAw5pJA5+QPwJxQqfGZcS0LndyHaczC7K
+# 7PPUWCFrDYCN6VCPZoFHTsWf2z0L4MfFjF6rwteYlFSi4Qftv2ugvmWxgim0Y0xO
+# BRsMNWw7mxKaLkUdWafe/NaUP+M+s8tGUicvlhHavIHQaiNVUMolbSXL2upi2j+S
+# HwbCfj57NWGMTLF2rSqOeMeleOeVA+0MOiNggAS14GFKJva5EPxHZE1h4AzxuCNj
+# KPbNN1nhuWrv3LnGCGDRlq5wKqTGU19nndICVPxF8Pb18DsRUxDEfHqYchirZOm9
+# S+siXL2x7ZyfGkU6xFGuwk7bO7MA3YwZ0gpd4/KzwUYFbhllCXoU1rI4XM/06gWT
+# rT/K3O7Q7nA91lfuIIk//Ay+OhiK41BlFSCNoQ==
 # SIG # End signature block

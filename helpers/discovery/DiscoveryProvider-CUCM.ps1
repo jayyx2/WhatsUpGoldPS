@@ -534,11 +534,13 @@ function Get-CUCMPhoneInventory {
         if ($snmpVersion -in @(1, 2)) {
             $walkParams['Version']   = "V$snmpVersion"
             $walkParams['Community'] = $community
-            $walkResult = Invoke-SNMPBulkWalk @walkParams -ErrorAction Stop
+            if ($snmpVersion -eq 1) { $walkResult = Invoke-SNMPWalk @walkParams -ErrorAction Stop }
+            else { $walkResult = Invoke-SNMPBulkWalk @walkParams -ErrorAction Stop }
         }
         else {
             $walkParams['Version']      = 'V3'
             $walkParams['Username']     = $username
+            $walkParams['ContextName']  = $context
             $walkParams['AuthProtocol'] = $authProtocol
             $walkParams['PrivProtocol'] = $privacyProtocol
 
@@ -807,8 +809,8 @@ Register-DiscoveryProvider -Name 'CUCM' `
 # SIG # Begin signature block
 # MIImiAYJKoZIhvcNAQcCoIImeTCCJnUCAQExDzANBglghkgBZQMEAgEFADB5Bgor
 # BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCAP0/MrdXzP3iSu
-# 2P8TzmhQPpwye6BiTWXZOnokhowr2aCCH5owggWNMIIEdaADAgECAhAOmxiO+dAt
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCCmlm+081J/yA40
+# Cey6/r5xDwQsXlCrngaC7+Ihw2rex6CCH5owggWNMIIEdaADAgECAhAOmxiO+dAt
 # 5+/bUOIIQBhaMA0GCSqGSIb3DQEBDAUAMGUxCzAJBgNVBAYTAlVTMRUwEwYDVQQK
 # EwxEaWdpQ2VydCBJbmMxGTAXBgNVBAsTEHd3dy5kaWdpY2VydC5jb20xJDAiBgNV
 # BAMTG0RpZ2lDZXJ0IEFzc3VyZWQgSUQgUm9vdCBDQTAeFw0yMjA4MDEwMDAwMDBa
@@ -981,34 +983,34 @@ Register-DiscoveryProvider -Name 'CUCM' `
 # Z28gTGltaXRlZDErMCkGA1UEAxMiU2VjdGlnbyBQdWJsaWMgQ29kZSBTaWduaW5n
 # IENBIFIzNgIQB5zg5NEUf4XNOXPPdi036zANBglghkgBZQMEAgEFAKCBhDAYBgor
 # BgEEAYI3AgEMMQowCKACgAChAoAAMBkGCSqGSIb3DQEJAzEMBgorBgEEAYI3AgEE
-# MBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCDi
-# 6peTNitMP1tRCWDebLuUw7TJ9SZxEQM/rXD05ih7gDANBgkqhkiG9w0BAQEFAASC
-# AgC5wfEo/DvJz28CyP36uaSJmpjFj5VkJ8vlpCVb8jsv96Jp/2bLSMuLFXh/owme
-# rTrwaU0DmrRU/T3uN6EbLh+5Ab8YEypJUtG3Kg6SjVRVBY2a4UZKFgHNkcIhVAX8
-# ztYv+vWyrzJLvz2S0tW64lnc3k4KK8CnzVfm6ECJka2/dU9KV1fitBplw2iMmq8B
-# oJEH6ld6pbQfFeVUniIp0hYZhmuCj4r84eoR6tPW2o/uOPmOba0xYsYRLAf7S0Qp
-# mDVFay61hYQBdUjcS4/a00TWN1smFb7y/+y8uTfWE8qledCMLM9iLUK+kT3o6Afn
-# y1v0oDDBMIuapFHF6dYgRiI6LxQZQ2VShKGkLwTZ2+7TZl4C6V2Fr/M7B7fTFkbD
-# cQyWVjNHufjL7y51fy4pcKG/RhmlGfOBtRW5JAi/DPCTy0cdi0mHk94Ea3FTg3Mt
-# 9r6SoBwrUhWvlxu5f762k6Qsxrf+rAEXU5RmeCSjkh5QTcahnM2beAt1Wonn9x3J
-# LF/l2T19R6nq/NNcjxCck1sJxJdaUUlmYkTxKohno/hfxJEPGjk/Kis6ryGT7GhE
-# smqUtFC7McBB1MVoVl81MrGX0CP7hXqOwr1oG4XrjD8UKe6qfiJjhD1kAW3sfU0G
-# 2CFppFewFzCaA2zx3HVjs4xQhcvfLy05Z8TGl8FvbBq7tqGCAyYwggMiBgkqhkiG
+# MBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCBW
+# Yv+RBwK/xg/zN5Q+yd2/8xjtGo7Nb0bv10DuBKv85zANBgkqhkiG9w0BAQEFAASC
+# AgCKoFW1aH4Yv6qVnlPfaoLVv4zD8s1PW1XuSfza3HKH8py86nf9tRPO1IwQhW0+
+# YS/Rbfvrtji64I+zYGbb7qqCg/DY3JtsRIYAQkPmmGf9LHTJ4QPSfElViJY70oZ+
+# dmbu41YtEqmzVHCDWI3+fBCYCeEs/t6qUUi5bPC2bmpZQj9WHZ3on9rSyb0hdbFe
+# CVy+CdgFgKAeqM2417RFldzlINmXdaOj+R5yrDXLJIZQhqTEvVxAR3dNEPOASCfw
+# aVRbh3MdrEm9HerZwvjKiSxka7saDJjOustTU7sqQ5v6E3xV6/3xUco9VfaSdEZW
+# xD3/jFT1RQt/Z9X21vr1G7ZAPQys0kL15TAY4mS3jITdjkO3+m8wdHk3xw3iddOa
+# k66iMxwmkfbYcRj2XK5p4EkvxkQmU0/dsH+8gEVpOMys0EID9cQAGZqeynZ25QYL
+# L6CGdjmMBzy+Br+Rt+wi1oVnlM222hKt+ohdk4iNEIKB2hV9IiNwJ07lscaYbrFv
+# XLe+hVcKjElqCIPGngSCyiGvF2NZYPS9qtIVQaX4HK932y13rGswU6H7EM+ssAX0
+# Y/p8/kIRX1adG3VEezj+l4MSvoOfbyguW1x2wcV5kOkdgwN4SnZvhoMUmq6YLrwb
+# 8laPYV3UBT9PzlKmQtKtxxZjznzXsVO9PGBnteaMrK57AKGCAyYwggMiBgkqhkiG
 # 9w0BCQYxggMTMIIDDwIBATB9MGkxCzAJBgNVBAYTAlVTMRcwFQYDVQQKEw5EaWdp
 # Q2VydCwgSW5jLjFBMD8GA1UEAxM4RGlnaUNlcnQgVHJ1c3RlZCBHNCBUaW1lU3Rh
 # bXBpbmcgUlNBNDA5NiBTSEEyNTYgMjAyNSBDQTECEAhP3DNPfkVO28MPj/mSGDUw
 # DQYJYIZIAWUDBAIBBQCgaTAYBgkqhkiG9w0BCQMxCwYJKoZIhvcNAQcBMBwGCSqG
-# SIb3DQEJBTEPFw0yNjExMjIxNzA4MTlaMC8GCSqGSIb3DQEJBDEiBCCoGXCk+5LD
-# UHwKJDJ3wEqViM/EKzQfeRrL/RGNT9FimDANBgkqhkiG9w0BAQEFAASCAgAF+1ym
-# WH3o0uRWuNJHZIpu97inS7Wp9tNjCgeTN7QYd9/gyHbq7YbdcOm12366QCIxyXXx
-# 2PRJwB+dns8Z+xmshlsySl1FJNazs9SBp/3tXPzbpV5PrT/y4mS1bPahluVuQSTd
-# a7J9xsPP+FrwEVP2J3nIg/0lAX9G58A6jSyE3LpqBPm9GQx6qKc86Y7xF7lErtMx
-# 4gLo6bTapZ2/xLnzjSquzNWNv0N2UZZcHpYX3JRfa3bqCnmOJfgIgU8U40SiWLCx
-# yw9B+poy8UnA+8KILUxOfD9x0uVaPC4xJPABfCooexNBts6F34wH1wW42QP1djOF
-# 4B2da5wP+xsOZ+jey7S4YrymdZCWIpzhZrrrAezq2pilTxaZJTOlPHhfqlKT6mzc
-# fwRrT7yELqfj/eWXlrPmns7ARw6IiRifuMdMVf04ail3Kln7q36y9BPG0i2vWBBF
-# 66BYMD5UTK2b+KVAgx4HVk1b2JIZYrxzpNMRc5buhAUDj+44daTbvunEcO1wLsaB
-# tYjdYV4qu0bjK5WimdFL2b1rNdQ82002FWU2O687yjKWkwW6A5xORRct8d6DP3+h
-# +ip11u+adilL5xtoeBFya4OLiKQKWn2PvOGS7n6KWB82ogQqcGmLLghwGVeeTioV
-# Bkp/Y8aTqgdlod2F7TS/7lf1sGBjxixwEO75AQ==
+# SIb3DQEJBTEPFw0yNjEyMDExMjQ2MzVaMC8GCSqGSIb3DQEJBDEiBCBQJNrzSKBa
+# 3f4Vy5qBJA91SEDNX51Mz5zeeKB9lWcodjANBgkqhkiG9w0BAQEFAASCAgCZCb0u
+# AxiB+Oo0Rmq39hfA5Np9CnJeVDf5erazRL29VQk8+oZx0SZ5pj82se8hpjFC8aY3
+# cIwoXD7jzxml8uK1mc4unuwLTRqtplm+JBaM1kw4hPJ8n920ADrLgBxgyxDKzW0p
+# rqdmYtysBPpD9F0ju6Ki3zzA4OmIBMM/WwFv54NwwUOHTi+JptQ3Tmsb8syfD4UG
+# fpb7aqEY7FOZAXrlEvoy3hUonAw3Ilc74EA2i4B3w7Baa76tbh2uU0EA8bTuGKZq
+# eqX90ayUk5shCgOw6I+BCT0WUkoQVkOTJ/CuD6cJzLJfAts9fec5upiaBWfMRFgr
+# Py+6qGIgVZIJZ6PKh7nuejz64Tq8IXkfacmTIkAbgPdi7sg7q/kXsP6ZAf/oOmk/
+# YG6tUJDqnDUHeYD6z0NKWf39p8d4Cti4p2d195MbvhMDIr61xV4us7/wCmfQKTdJ
+# mJIoIf1jXtP3lURCqyopz3MliAgBQcH22Z735yiLdi6C0wjFthJ0TSXjRC9WOqT1
+# w2MAGUP052IwRNj61WBYfc+dm7m8sQQkVOwi/glgkJ1TUMIGbzRh7qVc9wewPAZN
+# siY8Hd8jMA5wibXG3PaaataNS9gS/FHTfujnbQI79/ZuztIFig5oh+YR7pw8+jIn
+# cLcZVsO8z1J+ZUGkvQvAcMRB+DC9R3oAGrJb5w==
 # SIG # End signature block

@@ -158,110 +158,8 @@ function Get-LoadMasterWUGDeviceMatches {
     [CmdletBinding()]
     param([Parameter(Mandatory = $true)][PSCustomObject[]]$DevicePlan)
 
-    if (-not $global:WhatsUpServerBaseURI -or -not (Get-Command -Name 'Get-WUGAPIResponse' -ErrorAction SilentlyContinue)) {
-        throw 'A WUG connection and Get-WUGAPIResponse are required.'
-    }
-    $names = @{}; $markers = @{}
-    foreach ($planned in $DevicePlan) {
-        if ([string]::IsNullOrWhiteSpace([string]$planned.Identity) -or
-            [string]::IsNullOrWhiteSpace([string]$planned.WUGName) -or
-            [string]::IsNullOrWhiteSpace([string]$planned.Address) -or
-            $planned.OwnershipMarker -cnotmatch '^WUGDiscovery\.LoadMaster/v1/[A-Za-z0-9_-]{43}$' -or
-            $names.ContainsKey([string]$planned.WUGName) -or $markers.ContainsKey([string]$planned.OwnershipMarker)) {
-            throw 'The proposed LoadMaster device plan has invalid or duplicate names or markers.'
-        }
-        $names[[string]$planned.WUGName] = $planned
-        $markers[[string]$planned.OwnershipMarker] = $planned
-    }
-
-    function Get-LoadMasterWUGPages {
-        param([string]$Uri, [switch]$DeviceList)
-        $items = [System.Collections.Generic.List[object]]::new()
-        $seen = @{}; $pageId = $null
-        do {
-            $pageUri = $Uri
-            if ($pageId) { $pageUri += '&pageId=' + [uri]::EscapeDataString($pageId) }
-            $response = Get-WUGAPIResponse -Uri $pageUri -Method GET -MaxRetries 0 -ErrorAction Stop
-            if (-not $response -or $response.success -eq $false -or
-                @($response.errors | Where-Object { $_ }).Count -or
-                -not $response.PSObject.Properties['data'] -or $null -eq $response.data -or
-                @($response.data.errors | Where-Object { $_ }).Count -or
-                -not $response.paging -or -not $response.paging.PSObject.Properties['size']) {
-                throw 'WUG returned an invalid or failed device inventory response.'
-            }
-            if ($DeviceList) {
-                if (-not $response.data.PSObject.Properties['devices'] -or $response.data.devices -isnot [array]) {
-                    throw 'WUG returned an incomplete device inventory page.'
-                }
-                $page = @($response.data.devices)
-            }
-            else {
-                if ($response.data -isnot [array]) { throw 'WUG returned an invalid device attribute page.' }
-                $page = @($response.data)
-            }
-            $size = 0
-            if (-not [int]::TryParse([string]$response.paging.size, [ref]$size) -or $size -ne $page.Count -or
-                @($page | Where-Object { $null -eq $_ }).Count) {
-                throw 'WUG returned an inconsistent device inventory page.'
-            }
-            foreach ($item in $page) { $items.Add($item) }
-            $pageId = [string]$response.paging.nextPageId
-            if ($pageId) {
-                if ($seen.ContainsKey($pageId) -or $seen.Count -ge 10000) { throw 'WUG device inventory pagination is incomplete or repeated.' }
-                $seen[$pageId] = $true
-            }
-        } while ($pageId)
-        return $items.ToArray()
-    }
-
-    $devices = @(Get-LoadMasterWUGPages -Uri "$($global:WhatsUpServerBaseURI)/api/v1/device-groups/-1/devices/-?view=basic&returnHierarchy=true&limit=250" -DeviceList)
-    $ids = @{}; $nameMatches = @{}; $markerMatches = @{}
-    foreach ($device in $devices) {
-        $id = 0
-        if (-not [int]::TryParse([string]$device.id, [ref]$id) -or $id -le 0 -or
-            $ids.ContainsKey([string]$id) -or [string]::IsNullOrWhiteSpace([string]$device.name) -or
-            [string]::IsNullOrWhiteSpace([string]$device.networkAddress)) {
-            throw 'WUG returned an invalid or duplicate device in its accessible inventory.'
-        }
-        $ids[[string]$id] = $true
-        if ($names.ContainsKey([string]$device.name)) {
-            if ($nameMatches.ContainsKey([string]$device.name)) { throw "Duplicate WUG device name '$($device.name)'." }
-            $nameMatches[[string]$device.name] = $device
-        }
-        $attrs = @(Get-LoadMasterWUGPages -Uri "$($global:WhatsUpServerBaseURI)/api/v1/devices/$id/attributes/-?names=DiscoveryHelper.LoadMaster.Identity&limit=250")
-        if ($attrs.Count -gt 1) { throw "WUG device $id has multiple LoadMaster ownership attributes." }
-        if ($attrs.Count -eq 1) {
-            if ($attrs[0].name -cne 'DiscoveryHelper.LoadMaster.Identity' -or
-                [string]::IsNullOrWhiteSpace([string]$attrs[0].value)) {
-                throw "WUG device $id has an invalid LoadMaster ownership attribute."
-            }
-            $marker = [string]$attrs[0].value
-            if ($markers.ContainsKey($marker)) {
-                if ($markerMatches.ContainsKey($marker)) { throw 'A LoadMaster ownership marker is present on multiple WUG devices.' }
-                $markerMatches[$marker] = $device
-                if ($marker -cne $markers[$marker].OwnershipMarker) { throw "WUG device $id has a modified LoadMaster ownership marker." }
-            }
-        }
-    }
-
-    $result = [System.Collections.Generic.List[object]]::new()
-    foreach ($planned in $DevicePlan) {
-        $byName = $nameMatches[[string]$planned.WUGName]
-        $byMarker = $markerMatches[[string]$planned.OwnershipMarker]
-        if (($byName -and -not $byMarker) -or ($byMarker -and -not $byName) -or
-            ($byName -and ([string]$byName.id -ne [string]$byMarker.id -or
-                $byName.name -cne $planned.WUGName -or $byName.networkAddress -ine $planned.Address))) {
-            throw "WUG device ownership, name, or address conflicts with '$($planned.Identity)'."
-        }
-        $result.Add([pscustomobject]@{
-            Identity = $planned.Identity; DeviceType = $planned.DeviceType; Address = $planned.Address
-            WUGName = $planned.WUGName; OwnershipMarker = $planned.OwnershipMarker
-            MonitorCount = $planned.Items.Count
-            Match = if ($byName) { 'Existing' } else { 'NotFound' }
-            DeviceId = if ($byName) { [int]$byName.id } else { $null }
-        })
-    }
-    return $result.ToArray()
+    Get-WUGDiscoveryOwnedDeviceMatches -DevicePlan $DevicePlan `
+        -AttributeName 'DiscoveryHelper.LoadMaster.Identity' -MarkerPrefix 'WUGDiscovery.LoadMaster/v1/'
 }
 
 function Assert-LoadMasterWUGProvisionPlan {
@@ -2183,8 +2081,8 @@ $htmlRows
 # SIG # Begin signature block
 # MIImiAYJKoZIhvcNAQcCoIImeTCCJnUCAQExDzANBglghkgBZQMEAgEFADB5Bgor
 # BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCBP7O/GtTsAxyq9
-# 9MV6hXHmFSQCdJzAEGxXkGYIyypDlKCCH5owggWNMIIEdaADAgECAhAOmxiO+dAt
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCCOt8L3QXrfeG6d
+# 3AtdjzwnoOBMBeYNWll+Tz1TGrS8GKCCH5owggWNMIIEdaADAgECAhAOmxiO+dAt
 # 5+/bUOIIQBhaMA0GCSqGSIb3DQEBDAUAMGUxCzAJBgNVBAYTAlVTMRUwEwYDVQQK
 # EwxEaWdpQ2VydCBJbmMxGTAXBgNVBAsTEHd3dy5kaWdpY2VydC5jb20xJDAiBgNV
 # BAMTG0RpZ2lDZXJ0IEFzc3VyZWQgSUQgUm9vdCBDQTAeFw0yMjA4MDEwMDAwMDBa
@@ -2357,34 +2255,34 @@ $htmlRows
 # Z28gTGltaXRlZDErMCkGA1UEAxMiU2VjdGlnbyBQdWJsaWMgQ29kZSBTaWduaW5n
 # IENBIFIzNgIQB5zg5NEUf4XNOXPPdi036zANBglghkgBZQMEAgEFAKCBhDAYBgor
 # BgEEAYI3AgEMMQowCKACgAChAoAAMBkGCSqGSIb3DQEJAzEMBgorBgEEAYI3AgEE
-# MBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCAx
-# KJZcp4uvHvZntH1dmsh2fH501+0gZFY3+1AjwBJmMzANBgkqhkiG9w0BAQEFAASC
-# AgCOLCi4st7IET+PqiVOmuw5WeyhU3ZgFgf+qsu+RFYDz8bGNW5AEAONpynna+1M
-# H5qWP1LeNa30bQPXFCf8nNzb+dbKBXnFc4eylS1PYNAxqyo2x2tty6HkocFD7eC/
-# rP8gHq4I3MWAyA6SBBOP3viRabKFkLFHxP0mPg3SwXf0TGit7PKyvlCudsPfTwJz
-# UMAe3RD3dCSGQd1SyTG/DIcQIdKETuOKBKi3NxbxhzSjCjF0hdmGq9EyV9bgy3al
-# VPTVwR6JpTvab/4V6y7MrH74rF263G/H3ZyHLOXyGKXb5QEVjAvgbfNpARpYKjS6
-# zPA5GcAM7axMCaYbYcRiL2GgyFkarZiT1m7uNAiMUkMWQcEEqgCefO5VllqbIqQL
-# 9cro+6x8QhDhA7gqIbtKjmo0nKCHucGw8QRy6RCF3MOFP4KYuiGBYBxyJCtXoI5g
-# wnhFqttEwXhG1k1BEDzw6B01JMyp1OoOTl9l0R8MxiP6/kf3xAjZ4bLyqYInMC28
-# Ny5t2ya3Lt07+Ha3e/7SoyFlLdgJjPwXmiBcrKIkvgpCerX9SVGzZnW9GkKCQiTx
-# FrAmjZ5HcmEgeH6Hu7O2uumGONjhZJRFgYNolTe68fTk3FnGDmvXHW6TaagHoUoD
-# jnwPDDUZnlaz+1V64LJjouH1jdiima70zHLz5E2IWcEsf6GCAyYwggMiBgkqhkiG
+# MBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCCT
+# edmoZW8wcX3enoXwf3iifODgD+uwgQrOUT/sTVbb+DANBgkqhkiG9w0BAQEFAASC
+# AgDBbTznXaJmnPpI4jeN0vS41ZTqYOfs4qRFCDQJqsPhlJ4x2+Mj75QQT2y7PE+w
+# ggFcFh7WuUn16bOQlb1VOAatZL+fPKXBMztdj2yV58DqcvkRk47h+wtnng0hmvSc
+# xkRIfr0E6xPEQHJ3je0fdyCj3D816zHnozxYGimwuW97LCjLwYKWn5P+GGU+G6su
+# fFbJXGCTPNn8keRSK0HPxPpSHIw8fHO9XN4adeub1A20SptmOQBrr85LLZv1KNvx
+# GD/SaEykMl/vFGjwU1wqB7zkhLc2a8gloWDaH/5DOMpUN2o5pjrCsuTVnERjtD4N
+# X6KbPV00JSoCow/1Oc4Wqx+qwVLm3O/KFtaO30m8hDtjWEi84yzoATzhwqFnTCkS
+# EEy6gCAvESPJTjQ4HpZKbM26LeKtT68WMjQOO9y4DVB5GdsZUrukzoUzKCDJiDs9
+# CmPvoPykghLu2muoMOfH/uHnI2sCAs8whPSSCKb8jhcGPzLrSTC+X8xnTZPyS1h5
+# TrBvLvgOv0lgcBOHStyLdYukpyZwDGRg4Po1RMnWt6xCVvPYuwZev0VZoUrWImrf
+# D71RssztZpk6WLFFsfYcWPR+dcKk4fFJUJ1CIb3+lI0/Zx38TFWeBF54Rd0btZUz
+# PcD/TytlT7WZRT/KggFCtxxa9qMLo8BUfT8ltpsbuUak66GCAyYwggMiBgkqhkiG
 # 9w0BCQYxggMTMIIDDwIBATB9MGkxCzAJBgNVBAYTAlVTMRcwFQYDVQQKEw5EaWdp
 # Q2VydCwgSW5jLjFBMD8GA1UEAxM4RGlnaUNlcnQgVHJ1c3RlZCBHNCBUaW1lU3Rh
 # bXBpbmcgUlNBNDA5NiBTSEEyNTYgMjAyNSBDQTECEAhP3DNPfkVO28MPj/mSGDUw
 # DQYJYIZIAWUDBAIBBQCgaTAYBgkqhkiG9w0BCQMxCwYJKoZIhvcNAQcBMBwGCSqG
-# SIb3DQEJBTEPFw0yNjExMzAyMzE5MTZaMC8GCSqGSIb3DQEJBDEiBCC4jNN/g5eB
-# YhCdoawN1exsHzN6vfd0a2EeEs7CNBj8EzANBgkqhkiG9w0BAQEFAASCAgCGf7NF
-# 6StLTWy8uQFGApIsxrC1zZEjKe4ai3omlfBNza+2eOFh8Rj61XUNTxHx9tzdWDXG
-# TV5S7XAU+bbW5KyMTz7Tamy7sR6RN7D1PpIUJe3tc24kcubvnxkfZQDN13KJ+OWC
-# AVciWxcCR6bUZDu7cIPvC0Zl/WjdplfcaPDvbXGNZ4Kqj9YeaWCUJ7lZFupf3JUi
-# ZKekXw2rtguQ4zkWzx7Ho27qgArO0gEqKh8zEUCQmpv9zvxXFn2gGbLMn8nVnEUU
-# fR+db4PFSqz2VJUjWr+98elfA3YnZHfZMbe4wcHs+tGX/2F3UqNAqljhuVFtn49D
-# +6Skn+Wo+eHTrvE0eKtPI2NXt0m/2/bXNb0EPUKoDV5MKR42IBKeMMrGn7PTi3uY
-# 2LNLnYNiAvCuZp7raRUo+dhGWx7KL0tb72jPi3IO9ymrgZdRLvb6BmOeVnN2fbra
-# 7HDgVQaNjicnauVJsk2yFbXPiMUP+Xxldo8L/bPzwmoqv15QrHaLL+/wFfbk/JV7
-# CwA4idYDZ7Hr66mVM461+4jPY5/3uBgXgUkE0S5nBt/SU09Ny4JlKPI2k+o2fevr
-# HIVEH56VLD39887S3swj69HSP64kecN8bQN+K0E7yJHAEuF5iZocSUrFHxcBqMiB
-# mx+8O1l7E/cpzJHgnTz5KKhb1kQ+BY5+8Xt9mg==
+# SIb3DQEJBTEPFw0yNjEyMDExODM2MTBaMC8GCSqGSIb3DQEJBDEiBCBhVrzNc2T5
+# CdoWQxQFUDtlCLDuPn42AQQs62hcnIvlGzANBgkqhkiG9w0BAQEFAASCAgBNk5uT
+# 5pFZ++R/HaW78Dl/kXu/PnUyPZqT05AZEbjL108iDvE/nwe36hzDGvO+Rp+LO1kx
+# qfZunYzfTMSRVX1loo6CdYfWl/qLmQ9V5u36IJHqjrysIepIejnubMsqcsFkeeMs
+# 7oB4yLTDrHKOLaK5DshIfjoogfSTlJ0hwExieUQB3+Xe7jNRLya4E7x3cpHq7xus
+# YW6l2kH9I+QpDBNqgec2miJUWvM6wDxKptENIdg5aWMRN8hUyutqrpqxvtsj0D/H
+# DMgHCIKkDG19C2zog4f24i2SA49TWxHY26t4q5qj/KPSaMAx0wgMqJWwWWMP0dyM
+# G/PeMPC/nFyYOZkLEA2WwUQgDugds0Pm+2k9THm3Q+da+a48FAkYJj3OTDsZOmDV
+# LqejZ4Z73+9xoVgV0gQIjXXz8ZutunMXvZWlZ9dVygfIie4UjQntW6wdXp+8DCNT
+# 5eNzZXZ16qEH2MXW+eVRarORYrEmIOE6mFkwZiwVvqg/dcrAsJvuNxvscVI0KT7g
+# 3EUgkyCMIzsWVJuvAF/jpeaxrZOaSvIJn2dVe87uB6jEgJrPvu6gHq1exm/kOWjy
+# 3tmUxPnoh58nfPbSqtt/H6ipa0Vp7FfzDPQnxqeTkaImLIeC7865kNk8zTAf+U1n
+# vD2SpOchHKq5Jb6OLoZG3R7oVX1OEoUscq9sCA==
 # SIG # End signature block

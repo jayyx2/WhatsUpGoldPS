@@ -121,7 +121,8 @@ if ($ScriptArgs) {
                 if (-not $key) { throw 'Encoded script argument has no parameter name.' }
                 try {
                     $json = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($val))
-                    $splat[$key] = ConvertFrom-Json -InputObject $json -ErrorAction Stop
+                    $decoded = ConvertFrom-Json -InputObject ('{"value":' + $json + '}') -ErrorAction Stop
+                    $splat[$key] = $decoded.value
                 }
                 catch { throw "Invalid encoded script argument '$key': $($_.Exception.Message)" }
             }
@@ -148,8 +149,17 @@ try {
     if (-not (Test-Path -LiteralPath $Script)) {
         throw "Script not found: $Script"
     }
-    & $Script @splat
+    $script:discoveryTaskErrorCount = 0
+    $global:LASTEXITCODE = 0
+    & $Script @splat 2>&1 | ForEach-Object {
+        if ($_ -is [System.Management.Automation.ErrorRecord]) {
+            $script:discoveryTaskErrorCount++
+            Write-Error -ErrorRecord $_ -ErrorAction Continue
+        }
+        else { $_ }
+    }
     if ($LASTEXITCODE) { $exitCode = $LASTEXITCODE }
+    if ($script:discoveryTaskErrorCount -gt 0 -and $exitCode -eq 0) { $exitCode = 1 }
 }
 catch {
     Write-Host "FATAL: $_" -ForegroundColor Red
@@ -167,8 +177,8 @@ exit $exitCode
 # SIG # Begin signature block
 # MIImiAYJKoZIhvcNAQcCoIImeTCCJnUCAQExDzANBglghkgBZQMEAgEFADB5Bgor
 # BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCCa30PJgabBTQPp
-# mw3d7SeUgDkEULRGViI8ht6MZFObEqCCH5owggWNMIIEdaADAgECAhAOmxiO+dAt
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCAa0jdvzDxGYkEu
+# bupN1aQ2U9E+904eH+Ch7PFMrjCfE6CCH5owggWNMIIEdaADAgECAhAOmxiO+dAt
 # 5+/bUOIIQBhaMA0GCSqGSIb3DQEBDAUAMGUxCzAJBgNVBAYTAlVTMRUwEwYDVQQK
 # EwxEaWdpQ2VydCBJbmMxGTAXBgNVBAsTEHd3dy5kaWdpY2VydC5jb20xJDAiBgNV
 # BAMTG0RpZ2lDZXJ0IEFzc3VyZWQgSUQgUm9vdCBDQTAeFw0yMjA4MDEwMDAwMDBa
@@ -341,34 +351,34 @@ exit $exitCode
 # Z28gTGltaXRlZDErMCkGA1UEAxMiU2VjdGlnbyBQdWJsaWMgQ29kZSBTaWduaW5n
 # IENBIFIzNgIQB5zg5NEUf4XNOXPPdi036zANBglghkgBZQMEAgEFAKCBhDAYBgor
 # BgEEAYI3AgEMMQowCKACgAChAoAAMBkGCSqGSIb3DQEJAzEMBgorBgEEAYI3AgEE
-# MBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCAG
-# 3M2Vu2JJ0ExRw906Je2pfsFXzoDLHwQUpV+jIk8rRzANBgkqhkiG9w0BAQEFAASC
-# AgAeUnOySl/gpgCdAzOP+g2dfz1U4/nBAZI1FVtCHIr7m/r4V3H+C6z0eg29h0sf
-# S9DeJpjVrYFzp8ptteSXkVI0QLQ2o3L7rdEFtbJUtKUH8qbj61GbKsTmuLrHYDdi
-# PsNTw3saNvx0zRPsUJq9YNWJjo4Nd9I3hmxBL6zAkhQ9BvOEFRnuGOraBu7/tbm/
-# RJlBh/USYF0fw8G6Qs/0k/bCfWJD/kVbUnqMttRuS56BLjd+vu0QSpTutHDv2zgV
-# kh5K/ch99r5ahamQeq6xcMTKt3bj9Fswh5H+ZqYmtRpv+n4rDhF1E1Av/3+dw38h
-# C0Xodzk+MRzljifD6qoIuKk0w9LF8HFdnlUbBHbO39hrMgL+0kAsnaR12DpVEVN4
-# eRzvFpy64Qa4yH4arfOMSswEXrRWCiP5FWAn4iQJimJMaKqkvJhTr6/SaRCfMsXS
-# w0hX/rQ3P9nk8XEMyr9g67PLwhuMEKtgo0jIgzp21HywBSfF+403K+vJ0fvnjiOb
-# qYCJIheO/lSMh0SpKD9FJP8f7k31Y5Dl5phz2uRDRG34MXT0mOkuGhx+QXQWKtSo
-# Y/RBsXKTfXM2AlRXLS3B8QhGvfcQ684mOPdrIJCEuPe/UesBuUNetTFbD2+8Jqs4
-# 3g/qo4aOdUwBEs/31OVno/hLDMmUPr55IaBJMDGkPOaozKGCAyYwggMiBgkqhkiG
+# MBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCCc
+# ETGo20ZHHHzGA5M6kkzLPe3qMRbH376WD4yc5y1K4zANBgkqhkiG9w0BAQEFAASC
+# AgC0eh+Zaaeebbd0LnAMIEBeG6JQunGfYhl7mffo4TxJeP2CtoodslphmaJwgBAR
+# fqGIzx71+Xr/e7zDg6fiHFZrKmTl2H8XksCwaIWt/2A4OcpIc1ojdbaQA5OP+UQ4
+# fIcFb3sG+fMQ4h8eE/mbUumlde/5PCiVY6YBZsZ+jEr7Ae3Ptd3Z7gH4oFbvnqrP
+# h16lPxfPEM4fKejkqpzUKVhXenYfcOeFe8zuLRNdWrydgO9GZsn45oTVSjDjtPke
+# sjUMzlXtX1Q5ElT7kkiqq1GlGJSTnAdwmbaU7GBalqgmS48LowDUsIsJ+5nHg8gt
+# J0d4UWKx7K3QqPkm584jSFHtS9RT4+cGqjgl4aN20sgWWLagzAiISLpn+nHvp7t6
+# 2QEoiiuuOCinoeJ/R/np2yn6G0rmUbVEV2L84zaf7BkcW11Ts1k80QQKs5zBeG9U
+# W77+GdiBNgm0wohBWchx9FhEicQoYAgUKovaftjwPp+kZcKmOSavtVhCnSBNx34r
+# 8ACm64gf0NAOkKzklyn1HaEYYqrnTjSELDNp4trK4Xc/QZe1kGGRbi6U7eH24cii
+# G1Mw/VRUpxIHQ8c3H/ZvJQj2M213CyJwU5EDZZ/WE8hYzHHJ/FPdRDTbo2tctDwu
+# KixxNIgZC1tZfrlTlyOK8ATvGjrCUa+9UXMSGw5xK7aN9qGCAyYwggMiBgkqhkiG
 # 9w0BCQYxggMTMIIDDwIBATB9MGkxCzAJBgNVBAYTAlVTMRcwFQYDVQQKEw5EaWdp
 # Q2VydCwgSW5jLjFBMD8GA1UEAxM4RGlnaUNlcnQgVHJ1c3RlZCBHNCBUaW1lU3Rh
 # bXBpbmcgUlNBNDA5NiBTSEEyNTYgMjAyNSBDQTECEAhP3DNPfkVO28MPj/mSGDUw
 # DQYJYIZIAWUDBAIBBQCgaTAYBgkqhkiG9w0BCQMxCwYJKoZIhvcNAQcBMBwGCSqG
-# SIb3DQEJBTEPFw0yNjEyMDEwMTE4MDJaMC8GCSqGSIb3DQEJBDEiBCAWkr0RBWva
-# k95jvntc0VnemMu4/5NeDnlZ1K/wumsY0DANBgkqhkiG9w0BAQEFAASCAgAvw1mp
-# gzvOPfzE6YY/n7z3min05PXYlFC9Y/vBEmm+Bd+Dwr0q2aiz8FT0l9uMTck8HUJq
-# CrFqJJcjjQW1WSjpu29Z1Zm4IRopYiJU3z1gv6m1lMSO2d91ZUJd2v4qUoJU+itd
-# RYkWsMAyeBnO9TRGtyjuswuKTGU1zChMqIB8hSL36Oy3qXEXAu8yoPo6BGvQlQVt
-# GBDs6K/63HPTWBUc/4a8BveZEWEx3eyddemJlDH3n2CN8IW6Xvj0wE7rbAKIU7Dj
-# grfOUQSGn6tiHlcNq4m/yPIJTCnMqLrjbreKeDgR3jXD1ma0ybGoPYPknQdBx38k
-# nHnR0+HtHbde1/Tg5SghNgGRV5C+WLnuWhyrRTYAI7iQqJP67JziJKXTMruLg5M1
-# YlLQHsTYA1Q/ZM7MhfWkOiuy0hA59/DpZ+6IxdFZ1EjV9SBs0SJp19UP0Ela4cti
-# ODBtCr3D6V02kRzTpmEktUudsZ1+49otKhF3XxnXoDpnqD+gybN7HdIGUUMqj3po
-# rliOLxu/evib5r+/eWGgI1yIYyV7bxALE9/z40Stq3//DJ48/Ef9zXINQlnf2DJ1
-# B1mRzzdOX7eh58bTpe0U5JJcnMlSHcD3raLQmk4kx0pdvcchrZMbFyk0kxoK2TMp
-# 0eEsWEvcnybrFI+99XOKGT/lUGsKNvYHcnV6hg==
+# SIb3DQEJBTEPFw0yNjEyMDExMjQ2NDBaMC8GCSqGSIb3DQEJBDEiBCDAS14i+TD3
+# nWcQbzQUF+yZYZDs5q1w4RfiMnlYlHEEgjANBgkqhkiG9w0BAQEFAASCAgCFZuCV
+# 3hZ1OPC2RyTNopy2rbgLqg946L/wmHGv3gCDl10CCd3kYnpVpQEjF+BARSxcc/M6
+# c/LPayxWxPHzTG3oGjWCvhh40E35vK6HePuEiH3Hgy9+tL7eeMZrXdkqeTjNXLwI
+# 23QasJkCkBwGkSo3ZyUexQZIoFh7eAVrffVRPb/NCI7KZfV7+Uq2PynlAAmoo7Q+
+# NBFCZeLGDMN4uPmpBcUgSalkGniF+oOA4035nO8LX5n9lu0hCzQBz/ZUAc2XTsud
+# Rpv4SIjpW7TqOSa+i2NcwGdZL2Slsa7KxAsBV+3aZV5DdCkJ+Z+PEfmf4eghki8x
+# dvlsNEHfKbcGCmxDSWtxwo3Qgm+SuMDdCOv2/pFOQ7MhdDE3EYXMy758j7+5fBan
+# xlWFEfFvCrQhKHbXmGti+JrDutFkzG66a7K5XY3iINpENY0H29KZ8shAxh018RTF
+# 1gq1QsMApI9b0Iw67cW7QIuUTJtHvxLrRjagXMHZFyjL7b74Hp+OJHzpFHL3E8pD
+# bzhKkGJlLifyBLOycAbfYTwnk0ABIWCfDg4bI6tVfKvC1hR77LKPuklYh84jFs1z
+# q7YUQ5i62gp31wfrNvY9M/PwBTjOMZdsMu7++ZUYkLrxCkD3mxczsAcMcMhG91cI
+# Nm/ZbCsLxyzmoWpgFv4Ax0Mapfa+sVlrI0mkKw==
 # SIG # End signature block

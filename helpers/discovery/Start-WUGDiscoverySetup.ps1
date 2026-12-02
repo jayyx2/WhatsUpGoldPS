@@ -154,6 +154,7 @@ $providerDefs = [ordered]@{
         AuthChoices = @(
             @{ Key = '1'; Label = 'SNMP v2c (community string)'; Value = 'SnmpV2' }
             @{ Key = '2'; Label = 'SNMP v3 (user/auth/privacy)'; Value = 'SnmpV3' }
+            @{ Key = '0'; Label = 'SNMP v1 (community string)'; Value = 'SnmpV1' }
         )
         ApiPort     = $null
         Notes       = 'Runs on the WUG server using SharpSnmpLib and generates a phone inventory dashboard plus optional SNMPTable phone status monitors.'
@@ -169,6 +170,7 @@ $providerDefs = [ordered]@{
         AuthChoices = @(
             @{ Key = '1'; Label = 'SNMP v2c (community string)'; Value = 'SnmpV2' }
             @{ Key = '2'; Label = 'SNMP v3 (user/auth/privacy)'; Value = 'SnmpV3' }
+            @{ Key = '0'; Label = 'SNMP v1 (community string)'; Value = 'SnmpV1' }
         )
         ApiPort     = $null
         Notes       = 'Discovers APs, clients, WLANs via SNMP LWAPP MIBs. Generates wireless dashboard and optional WUG monitors.'
@@ -353,9 +355,13 @@ $providerDefs = [ordered]@{
         TargetLabel = 'Router/switch address(es) - IP or FQDN (comma-separated)'
         TargetDefault = ''
         TargetParam = 'Target'
-        CredType    = 'SNMPv2'
+        CredType    = $null
         CredVault   = 'Cisco.Snmp'
-        AuthChoices = $null
+        AuthChoices = @(
+            @{ Key = '1'; Label = 'SNMP v2c (community string)'; Value = 'SnmpV2' }
+            @{ Key = '2'; Label = 'SNMP v3 (user/auth/privacy)'; Value = 'SnmpV3' }
+            @{ Key = '0'; Label = 'SNMP v1 (community string)'; Value = 'SnmpV1' }
+        )
         ApiPort     = $null
         Notes       = 'Walks BGP4, EIGRP, CDP and LLDP MIBs. Creates SNMP table monitors per protocol and a BGP established monitor per peer.'
     }
@@ -644,6 +650,16 @@ foreach ($provKey in $selectedProviders) {
         }
     }
 
+    $snmpProfile = $null
+    if ($provKey -in @('CUCM', 'CiscoWLC', 'NetworkNeighbors')) {
+        $profileInput = Read-Host -Prompt "  SNMP vault profile name [default: $($def.CredVault)]"
+        $snmpProfile = if ([string]::IsNullOrWhiteSpace($profileInput)) { $def.CredVault } else { $profileInput.Trim() }
+        if ($snmpProfile -notmatch '^[\w\-\.]+$') {
+            Write-Host "  Invalid SNMP profile name; skipping $provKey." -ForegroundColor Yellow
+            continue
+        }
+    }
+
     # --- API port ---
     $apiPort = $def.ApiPort
     if ($apiPort) {
@@ -653,13 +669,36 @@ foreach ($provKey in $selectedProviders) {
 
     # --- Credentials ---
     $credResolved = $null
+    if ($provKey -in @('CUCM', 'CiscoWLC', 'NetworkNeighbors')) {
+        try {
+            $snmpVersion = switch ($authMethod) { 'SnmpV1' { 1 } 'SnmpV3' { 3 } default { 2 } }
+            $snmpArgs = @{
+                Target = @($targetValue -split ',' | ForEach-Object { $_.Trim() })
+                SnmpVersion = $snmpVersion
+                SnmpProfile = $snmpProfile
+                Action = 'None'
+                CollectCredentialsOnly = $true
+                ErrorAction = 'Stop'
+            }
+            if ($provKey -eq 'CiscoWLC') { $snmpArgs.Community = '' }
+            & (Join-Path $scriptDir $def.Script) @snmpArgs
+        }
+        catch {
+            Write-Host "  Error resolving credential for ${provKey}: $_" -ForegroundColor Red
+            Write-Host "  Skipping $provKey." -ForegroundColor Yellow
+            continue
+        }
+    }
     if ($credType) {
         # Build vault name
         $vaultName = $def.CredVault
         if (-not $vaultName) {
             # Dynamic vault name based on first target
             $firstTarget = if ($targetValue -match ',') { ($targetValue -split ',')[0].Trim() } else { $targetValue }
-            if ($authMethod -eq 'Token') {
+            if ($provKey -eq 'Fortinet') {
+                $vaultName = "FortiGate.$firstTarget"
+            }
+            elseif ($authMethod -eq 'Token') {
                 $vaultName = "$provKey.$firstTarget.Token"
             }
             elseif ($credType -eq 'BearerToken') {
@@ -698,6 +737,7 @@ foreach ($provKey in $selectedProviders) {
         ApiPort    = $apiPort
         CredType   = $credType
         Credential = $credResolved
+        SnmpProfile = $snmpProfile
         Script     = Join-Path $scriptDir $def.Script
     }
 
@@ -741,7 +781,7 @@ if (-not $SkipTest) {
                 }
                 # SNMP-based providers handle their own credential prompts during first run
                 # and save to vault. Other providers already have creds resolved.
-                $snmpProviders = @('CUCM', 'CiscoWLC')
+                $snmpProviders = @('CUCM', 'CiscoWLC', 'NetworkNeighbors')
                 if ($provKey -notin $snmpProviders) {
                     $runArgs['NonInteractive'] = $true
                 }
@@ -763,7 +803,9 @@ if (-not $SkipTest) {
                         switch ($cfg.AuthMethod) {
                             'SnmpV2' { $runArgs['SnmpVersion'] = 2 }
                             'SnmpV3' { $runArgs['SnmpVersion'] = 3 }
+                            'SnmpV1' { $runArgs['SnmpVersion'] = 1 }
                         }
+                        if ($cfg.SnmpProfile) { $runArgs['SnmpProfile'] = $cfg.SnmpProfile }
                     }
                     else {
                         $runArgs['AuthMethod'] = $cfg.AuthMethod
@@ -926,6 +968,7 @@ if (-not $SkipSchedule) {
                         if ($cfg.AuthMethod) {
                             $regArgs['AuthMethod'] = $cfg.AuthMethod
                         }
+                        if ($cfg.SnmpProfile) { $regArgs['SnmpProfile'] = $cfg.SnmpProfile }
                         if ($cfg.ApiPort) { $regArgs['ApiPort'] = $cfg.ApiPort }
                         if ($wugServer) {
                             $regArgs['WUGServer'] = $wugServer
@@ -993,6 +1036,9 @@ if (-not $SkipSchedule) {
                     }
                     if ($cfg.AuthMethod) {
                         [void]$sl.Add("    `$a['AuthMethod'] = '$($cfg.AuthMethod)'")
+                    }
+                    if ($cfg.SnmpProfile) {
+                        [void]$sl.Add("    `$a['SnmpProfile'] = '$($cfg.SnmpProfile -replace "'","''")'")
                     }
                     if ($cfg.ApiPort) { [void]$sl.Add("    `$a['ApiPort'] = $($cfg.ApiPort)") }
                     if ($wugServer) {
@@ -1199,8 +1245,8 @@ Write-Host ''
 # SIG # Begin signature block
 # MIImiAYJKoZIhvcNAQcCoIImeTCCJnUCAQExDzANBglghkgBZQMEAgEFADB5Bgor
 # BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCAVJo03olAuM8eD
-# BbceWoHHFGZLp2u+PCwaG3Qot7tR+qCCH5owggWNMIIEdaADAgECAhAOmxiO+dAt
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCBUaszMwzsyn9IU
+# HNzaCSk2TUScu+5+oqsrbWBDqjMxsqCCH5owggWNMIIEdaADAgECAhAOmxiO+dAt
 # 5+/bUOIIQBhaMA0GCSqGSIb3DQEBDAUAMGUxCzAJBgNVBAYTAlVTMRUwEwYDVQQK
 # EwxEaWdpQ2VydCBJbmMxGTAXBgNVBAsTEHd3dy5kaWdpY2VydC5jb20xJDAiBgNV
 # BAMTG0RpZ2lDZXJ0IEFzc3VyZWQgSUQgUm9vdCBDQTAeFw0yMjA4MDEwMDAwMDBa
@@ -1373,34 +1419,34 @@ Write-Host ''
 # Z28gTGltaXRlZDErMCkGA1UEAxMiU2VjdGlnbyBQdWJsaWMgQ29kZSBTaWduaW5n
 # IENBIFIzNgIQB5zg5NEUf4XNOXPPdi036zANBglghkgBZQMEAgEFAKCBhDAYBgor
 # BgEEAYI3AgEMMQowCKACgAChAoAAMBkGCSqGSIb3DQEJAzEMBgorBgEEAYI3AgEE
-# MBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCDn
-# rbRtHzFVHMewa77uZl9hjtrNemgJB+OA1Zex9P94EjANBgkqhkiG9w0BAQEFAASC
-# AgCtxPGkkJVApbqMwkxXPZHgLrUZWLoQeRzkzqkUWunRLbZgwhI/DhNeuCGBX0a7
-# htdOJdhaWgKOPBr4bBuSW58xapguEYBIYXh7byzuua/4m2xHQOut+RmLmlT6HRnH
-# vaHBxv9tE94i0pwgD7Fv/pIcJGWVMWq8gQ3rmUXDCeVCu+lW0SEs53x85GH4zn+z
-# G8av5qLfjsOsh7782ENrGHbi4FVGv+pO0LCR+1zsAdrAAOA2QQ4XmwhB5qfPc/ev
-# Cjkkm62FIr+vBD0LD/0/8TNdeZPM2F5B6ZDTIO+bQk5ni4C9JIvFFpfmUElR4ZxR
-# FNq7ngmx444sl2A1rILbxh8J33nclR3zCc38bDxY1Ex/Pi+JGydC7n/ro+LbyCR8
-# Qc0V8ZX2YxWFfQ0X+CCir86b84aLSpzTlW5TO+6imBupBA3AMGmIYC2Xz46gwTLt
-# Y16os4e3FsAGqRi7Uxr+xlJ/IeVTFQYmtbClZwgBk23WcYJRTAeJDCQjbAkLQQcS
-# X7Coq8/PFBjpKGbvLmA8L6W8O21qDCBDnYqHuF0Eu5l0+q5OaDMEcnieB4q0Pg4e
-# xtMIsj9yHybn2aUvuB8kVx5cgM6EK2m+Gxa7/YXhFzACc4psrIQ3pHArmVM3Wf/O
-# CYbiGgzUI3OnEB88ADaWRJ+K6MbSFYuIiPvYRDsRBMkl+6GCAyYwggMiBgkqhkiG
+# MBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCBC
+# GYzEx+g5DIvFLifGTufNadrUKn74JWoh6vP6AB1QSjANBgkqhkiG9w0BAQEFAASC
+# AgDSv4NLx3swyUarN9AyuKbm7L7ry2LJz37UIWGuMYHDKoYqk1jXrCziKGo/3OnU
+# PaZKGgNXPgV9j6cvUB9S0ls3gSnb+hAtm4O/ZcgREzeO45nzFR0bKI4ygIM55h7Y
+# Tm/vsu0WPSr8dDAiePsU3n9GVKnWZPMVQPkff7DyeT775tXHxm/snxwUL8tHj9s9
+# MGVBIOy5rVzZ/kwji4yVktDPAV6nvksJCsFqAN8jH7GPsrQvaZIZNbAYUJ3iQaO1
+# xDO4PNqa+Zo+rYbwob7GS4yHBHtkDFg/gla9E3zAsTDbG7VX36yOe/Yu7ngjXIbv
+# CYx2LPY3wSUi+LxZM9EcdXx76wkQhwivN2LWzVlL1pe+sEb5OT3L6DDE/5YCwNrN
+# sS+ybJ5vFw2285qWMYYfBggSO9YnrxZyrzsDd9CS7mSe/HUsCCc00qLvVaqZBzni
+# NUVxfBOa6UAshs8MSGJS6LVx6EUfW8MP4jxnmnc0l6BGZNUNggN57X5x+ZLv3JLQ
+# YP15keRwSSVeNWDvaJvd5fvkCwxSgjHunDzEf2kKbpiSHkEZzSqjnj4WcbqxhklW
+# 2kWhh9kAnVp/8H+1IgDl0xUpQJNLw0w4dGgp9/M8iRTvimfS2yZIjpcp4eFask2a
+# q4lT4kGYiAV8n8aYCl/0V0WPskCWOGyTAn5r5R9Sz8oIYqGCAyYwggMiBgkqhkiG
 # 9w0BCQYxggMTMIIDDwIBATB9MGkxCzAJBgNVBAYTAlVTMRcwFQYDVQQKEw5EaWdp
 # Q2VydCwgSW5jLjFBMD8GA1UEAxM4RGlnaUNlcnQgVHJ1c3RlZCBHNCBUaW1lU3Rh
 # bXBpbmcgUlNBNDA5NiBTSEEyNTYgMjAyNSBDQTECEAhP3DNPfkVO28MPj/mSGDUw
 # DQYJYIZIAWUDBAIBBQCgaTAYBgkqhkiG9w0BCQMxCwYJKoZIhvcNAQcBMBwGCSqG
-# SIb3DQEJBTEPFw0yNjEyMDEwMTQ1NTZaMC8GCSqGSIb3DQEJBDEiBCCIO2WrKqzf
-# 9ERCT9UzYck1DVXV2ksHhmeJbPLfIx9dlDANBgkqhkiG9w0BAQEFAASCAgAA6i9l
-# BJ+5+oVxJ7SuyiGFl+j4hYSn1CRrqzfG41jg10+EYgjOGEBZmSy9i0WypvqgrcXR
-# 3HqVn7fHJgpOu3GYAc67alcwNc47QT9Pxh7137jDJmaR3kXLJF3lwZakH6QWTS2i
-# B6A2P69njBXdJVjt+zIq96UWoPAaC1pDnSPvsgKm9TFsUbLWUU8LkQuOc0cLNhgf
-# ExY3R9UsqpZeHuFASDl8Uxscmi96VmVGVm13inI06qgp4HQ4jauR0oYplFfdqQ15
-# K1cL0JmHTDLwPnUzYG8ktrDtqviGXfVZmcv8YhQgAOautZiCsOFCjRG+QJNOG622
-# 57o1KGVE8+y8Yuj7p4pbo5V3/68gjFipznTbm2LQgT6yPLUaEHLmb3IKifcBOmA6
-# hVHML8cz5xzLRJbP9tDn7WQtPJMWvADmVqEwZBzUct53hwHQn4BCkSgLlKNUpYtk
-# EkPNfVFevw6jAYGmSqCPi/iAj0AofTTpE4cKjPUCt0ALtExLAAQehz9guqs6DA+a
-# WuWMrDj5RpFWqAEFBuWbr0vCwHhG5MoBbs0qB9cKF5y3xSl1soK9qyRXAVQIbP4k
-# 3TWqhzseMJrQQ6iflf1+V/SM/s5KU9kqlbN6nlUVdJFcopde33jWwRk8sasg2Knm
-# 5cW4HomaqU3wSn5k8smHuA/91weXdDC5cFgpfw==
+# SIb3DQEJBTEPFw0yNjEyMDExMjQ2NTRaMC8GCSqGSIb3DQEJBDEiBCAW4Qm8yVqt
+# 2LSS+MC2ijRufofgylYUlsYfYx0BgDJyVjANBgkqhkiG9w0BAQEFAASCAgAwnbQu
+# aYwr4GellsAmRC85Qm8BIXGcRFMr2aJGxn4uGBxRnh3Ll5ybVrSE4KVnB1WGlSiz
+# qSxCUGaQ6MP1EQXoaBM869cBZ/j6WRlAjGnKmQGs+4exdKYnAv0XiUIlJkKlkXOs
+# xLD5XcFoRfd26MW5e0elx3QdiFj2IeWtyaR6QDsfBaI8tJ95PUVhX6WZpjvbO3ia
+# o6NTLNQRqMyylWd27S/4/KCkvi8hfPNXpytubC45ln79Xf/VNyf4FaikLV4S9ogQ
+# pEn4LK8Mx6RsZrfzCzAz6PeSB+MA7IXpZLR9OHTObOv1LzD5VlE484bhMVj71exJ
+# DJAa2BTowOrJYtxn1eje+wqJgr0wxuEL8UzYnoMX7PnaQ44DTf/2EDGEYpfUrqGd
+# AdefocInZPmXv0tepmjMeqe3tXfPz7JBA758V95WcKwp6TVu/kaIAIxRJMYoVq4S
+# uXmD8qqjsYhfNMKNpGc17ZtDEwiQJEUUzvapckH8XJDBOCGOIMz5C0YFSIiwohoB
+# xe524D1oSgWuAxWtSly2Ah6Yu9QpfdByHbajFNvnBSfU9EyzrVs1vr1ftMUzUvIV
+# hAYdDFFYLIjfEOAff5ClqOr7OZuzvxv2NqSOXJPVWrvS9iKyFli18PQuJ/ZKG084
+# UFzum5m+kBHs0IuRAc1hSuvfHuRexJu14TcRuA==
 # SIG # End signature block

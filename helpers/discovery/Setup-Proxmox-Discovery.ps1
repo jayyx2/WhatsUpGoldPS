@@ -4,26 +4,19 @@
 
 .DESCRIPTION
     Interactive script that discovers Proxmox cluster status, node health,
-    VM metrics via the Proxmox VE REST API, then lets you choose what to
-    do with the results:
+    VM metrics via the Proxmox VE REST API, then lets you export or display
+    the results. Explicit strict pushes use pinned TLS, persistent guest
+    identities, owned logical devices, and credential-backed PowerShell monitors.
+    Legacy interactive push remains disabled because it exposes API tokens.
 
-      [1] Push monitors to WhatsUp Gold (creates devices + REST API monitors)
+      [1] Push monitors to WhatsUp Gold (currently disabled)
       [2] Export discovery plan to JSON
       [3] Export discovery plan to CSV
       [4] Show full plan table in console
       [5] Exit
 
-    Architecture (when pushed to WUG):
-      [Proxmox Device in WUG]
-          |-- "Proxmox Cluster Status"         (REST API Active Monitor)
-          |-- "Proxmox Node List"              (REST API Active Monitor)
-          |-- "Proxmox Node pve1 Status"       (REST API Active Monitor)
-          |-- "Proxmox Node pve1 CPU"          (REST API Perf Monitor)
-          |-- "Proxmox Node pve1 Memory Used"  (REST API Perf Monitor)
-          |-- "Proxmox VM webserver Status"    (REST API Active Monitor)
-          |-- "Proxmox VM webserver CPU"       (REST API Perf Monitor)
-          |-- "Proxmox VM webserver Memory"    (REST API Perf Monitor)
-          '-- ... (Net In/Out, Disk Read/Write per VM)
+    Strict pushes keep cluster, nodes and guests on separate owned WUG devices.
+    Guest checks resolve the current node and verify identity on every poll.
 
     First Run:
       1. Prompts for Proxmox host, port, API token (masked input)
@@ -55,16 +48,24 @@
     Authentication method: 'Token' (default) or 'Password'.
     Token is required for WUG monitor push.
 
+.PARAMETER PinnedCertificateSha256
+    SHA-256 fingerprint of the Proxmox HTTPS leaf certificate. Requires token
+    authentication; host name and certificate validity are still verified.
+
 .PARAMETER Action
     What to do with discovery results. When specified, skips the interactive menu.
     Valid values: PushToWUG, ExportJSON, ExportCSV, ShowTable, Dashboard, None.
+    PushToWUG and DashboardAndPush require RequireCompletePush, pinned TLS,
+    a single explicit target and an existing WUG REST credential ID.
 
 .PARAMETER PlanOutputPath
     Export the discovery plan as secret-redacted CLIXML for the runner.
 .PARAMETER SkipDashboardDeployment
     Do not copy the generated dashboard to a local WUG installation.
 .PARAMETER RequireCompletePush
-    Require a complete runner push. Currently rejected before WUG changes.
+    Require complete inventory, persistent guest identities, pinned TLS, and owned-device provisioning.
+.PARAMETER WUGRestCredentialId
+    Existing WUG Basic REST credential whose password contains the full Proxmox API token.
 .PARAMETER WUGServer
     WhatsUp Gold server address. Default: 192.168.74.74.
 
@@ -87,9 +88,6 @@
     .\Setup-Proxmox-Discovery.ps1 -Target '192.168.1.30' -Action ExportJSON -NonInteractive
     # Scheduled mode — uses vault credentials, exports JSON, no prompts.
 
-.EXAMPLE
-    .\Setup-Proxmox-Discovery.ps1 -Target 'pve1.lab','pve2.lab' -Action PushToWUG -WUGServer '10.0.0.1' -WUGCredential $cred -NonInteractive
-    # Scheduled mode — discovers and pushes to WUG automatically.
 #>
 [CmdletBinding()]
 param(
@@ -99,6 +97,9 @@ param(
 
     [ValidateSet('Token', 'Password')]
     [string]$AuthMethod = 'Token',
+
+    [ValidatePattern('^[0-9a-fA-F]{64}$')]
+    [string]$PinnedCertificateSha256,
 
     [ValidateSet('PushToWUG', 'ExportJSON', 'ExportCSV', 'ShowTable', 'Dashboard', 'DashboardAndPush', 'None')]
     [string]$Action,
@@ -115,11 +116,23 @@ param(
 
     [switch]$RequireCompletePush,
 
+    [ValidateRange(1, 2147483647)]
+    [int]$WUGRestCredentialId,
+
     [switch]$NonInteractive
 )
 
-if ($RequireCompletePush -and (-not $Action -or $Action -in @('PushToWUG', 'DashboardAndPush'))) {
-    throw 'Proxmox strict runner push is unavailable: inventory completeness and safe monitor credentials or device identities cannot yet be verified. WUG was not changed.'
+if ($Action -in @('PushToWUG', 'DashboardAndPush') -and -not $RequireCompletePush) {
+    throw 'Proxmox WUG push is disabled for legacy monitors. Use RequireCompletePush with a pinned endpoint and an existing WUG REST credential ID. WUG was not changed.'
+}
+if ($RequireCompletePush -and ($Action -notin @('PushToWUG', 'DashboardAndPush') -or
+    @($Target).Count -ne 1 -or $Target[0] -notmatch '^[A-Za-z0-9._-]+$' -or
+    -not $PinnedCertificateSha256 -or $AuthMethod -ne 'Token' -or -not $WUGRestCredentialId -or $WUGCredential)) {
+    throw 'Proxmox strict push requires one explicit target, pinned TLS, token authentication, an existing WUG REST credential ID, and the selected vault WUG connection.'
+}
+if ($WUGRestCredentialId -and -not $RequireCompletePush) { throw 'WUGRestCredentialId requires a strict Proxmox push.' }
+if ($PinnedCertificateSha256 -and $AuthMethod -ne 'Token') {
+    throw 'Proxmox certificate pinning requires token authentication.'
 }
 
 # --- Output directory (persistent default for scheduled runs) -----------------
@@ -187,7 +200,7 @@ $ProxmoxToken = $null
 
 # Resolve auth method
 $authChoice = if ($AuthMethod -eq 'Password') { '2' } else { '1' }
-if (-not $PSBoundParameters.ContainsKey('AuthMethod') -and -not $NonInteractive) {
+if (-not $PSBoundParameters.ContainsKey('AuthMethod') -and -not $NonInteractive -and -not $PinnedCertificateSha256) {
     Write-Host ""
     Write-Host "Authentication method:" -ForegroundColor Cyan
     Write-Host "  [1] API Token (recommended for WUG monitoring)" -ForegroundColor White
@@ -234,16 +247,69 @@ else {
 Write-Host ""
 Write-Host "Querying Proxmox at $($ProxmoxHosts -join ', ')..." -ForegroundColor Cyan
 
-$plan = Invoke-Discovery -ProviderName 'Proxmox' `
-    -Target $ProxmoxHosts `
-    -ApiPort $ProxmoxPort `
-    -Credential $ProxmoxCredential
+$discoveryArgs = @{
+    ProviderName = 'Proxmox'
+    Target = $ProxmoxHosts
+    ApiPort = $ProxmoxPort
+    Credential = $ProxmoxCredential
+}
+if ($NonInteractive -or $PinnedCertificateSha256 -or $RequireCompletePush) {
+    $discoveryArgs.Options = @{}
+    if ($NonInteractive) { $discoveryArgs.Options.RequireCompleteInventory = $true }
+    if ($PinnedCertificateSha256) {
+        $discoveryArgs.IgnoreCertErrors = $false
+        $discoveryArgs.Options.PinnedCertificateSha256 = $PinnedCertificateSha256
+    }
+    if ($RequireCompletePush) {
+        $discoveryArgs.Options.RequireCompletePush = $true
+        $discoveryArgs.Options.RequireCompleteInventory = $true
+    }
+}
+$discoveryWarnings = @()
+$plan = Invoke-Discovery @discoveryArgs -WarningVariable +discoveryWarnings
+
+if (($NonInteractive -or $RequireCompletePush) -and @($discoveryWarnings | Where-Object { "$_" -like "Discovery failed for '*" }).Count -gt 0) {
+    throw 'Proxmox discovery failed for one or more targets; incomplete inventory was not exported or pushed.'
+}
+if ($NonInteractive -or $RequireCompletePush) {
+    foreach ($proxmoxHost in $ProxmoxHosts) {
+        if (@($plan | Where-Object { $_ -and $_.DeviceIP -eq $proxmoxHost }).Count -eq 0) {
+            throw "Proxmox discovery produced no plan for '$proxmoxHost'; incomplete inventory was not exported or pushed."
+        }
+    }
+}
 
 if ($PlanOutputPath) { Export-DiscoveryRunnerPlan -Plan @($plan | Where-Object { $null -ne $_ }) -Path $PlanOutputPath -ErrorAction Stop }
 
 if (-not $plan -or $plan.Count -eq 0) {
+    if ($RequireCompletePush) { throw 'Proxmox strict discovery returned no plan; WUG was not changed.' }
     Write-Warning "No items discovered. Check Proxmox connectivity and API token."
     return
+}
+
+if ($RequireCompletePush) {
+    $strictArgs = @{
+        Plan = @($plan); ApiBase = "https://$($ProxmoxHosts[0]):$ProxmoxPort/api2/json"
+        PinnedCertificateSha256 = $PinnedCertificateSha256
+    }
+    $proposals = @(Get-ProxmoxWUGDevicePlan @strictArgs)
+    if (-not $proposals.Count) { throw 'Proxmox strict discovery returned no device proposals.' }
+    $wugConnection = Resolve-DiscoveryCredential -Name 'WUG.Server' -CredType WUGServer -NonInteractive
+    if (-not $wugConnection -or -not $wugConnection.Server -or -not $wugConnection.Credential -or
+        ($PSBoundParameters.ContainsKey('WUGServer') -and $WUGServer -ine $wugConnection.Server)) {
+        throw 'The selected vault WUG.Server is missing or does not match -WUGServer; WUG was not changed.'
+    }
+    $repoRoot = Split-Path (Split-Path $PSScriptRoot -Parent) -Parent
+    Import-Module (Join-Path $repoRoot 'WhatsUpGoldPS.psd1') -Force -ErrorAction Stop
+    . (Join-Path $repoRoot 'functions\Get-WUGAPIResponse.ps1')
+    Connect-WUGServer -serverUri $wugConnection.Server -Port $wugConnection.Port `
+        -Protocol $wugConnection.Protocol -Credential $wugConnection.Credential `
+        -IgnoreSSLErrors:$wugConnection.IgnoreSSL -DoNotSave -ErrorAction Stop
+    $result = Invoke-ProxmoxWUGProvision @strictArgs -WUGRestCredentialId $WUGRestCredentialId -Confirm:$false -ErrorAction Stop
+    Write-Verbose ("Proxmox strict push verified: {0} new devices, {1} monitors, {2} assignments." -f
+        $result.DevicesCreated, $result.MonitorsCreated, $result.AssignmentsCreated)
+    if ($Action -eq 'PushToWUG') { return }
+    $Action = 'Dashboard'
 }
 
 # ==============================================================================
@@ -395,20 +461,19 @@ if (-not $choice -and $NonInteractive) { $choice = '5' }
 
 if (-not $choice) {
     Write-Host "What would you like to do?" -ForegroundColor Cyan
-    if ($ProxmoxToken) {
-        Write-Host "  [1] Push monitors to WhatsUp Gold (creates devices + credential + monitors)"
-    }
-    else {
-        Write-Host "  [1] Push monitors to WhatsUp Gold (requires API token auth)" -ForegroundColor DarkGray
-    }
+    Write-Host "  [1] Push monitors to WhatsUp Gold (currently disabled)" -ForegroundColor DarkGray
     Write-Host "  [2] Export plan to JSON file"
     Write-Host "  [3] Export plan to CSV file"
     Write-Host "  [4] Show full plan table"
     Write-Host "  [5] Generate Proxmox HTML dashboard (live metrics)"
     Write-Host "  [6] Exit (do nothing)"
-    Write-Host "  [7] Dashboard + Push to WUG"
+    Write-Host "  [7] Dashboard + Push to WUG (currently disabled)" -ForegroundColor DarkGray
     Write-Host ""
     $choice = Read-Host -Prompt "Choice [1-7]"
+}
+
+if ($choice -in @('1', '7')) {
+    throw 'Proxmox WUG push is disabled for legacy monitors. Use RequireCompletePush with a pinned endpoint and an existing WUG REST credential ID. WUG was not changed.'
 }
 
 # Handle DashboardAndPush: run Dashboard then PushToWUG sequentially
@@ -451,6 +516,9 @@ switch ($currentChoice) {
         else {
             Connect-WUGServer -AutoConnect -IgnoreSSLErrors
         }
+        $activeLibrary = Get-WUGMonitorLibraryMap -Type active -AsObject -RejectDuplicateNames
+        $performanceLibrary = Get-WUGMonitorLibraryMap -Type performance -AsObject -RejectDuplicateNames
+        Assert-ProxmoxWUGMonitorPlan -Plan @($plan) -ActiveMonitors $activeLibrary -PerformanceMonitors $performanceLibrary
 
         # ================================================================
         # PushToWUG — Azure-style flow:
@@ -1149,7 +1217,12 @@ switch ($currentChoice) {
         # Cross-version API helper -- handles Cookie properly on PS 5.1
         $dashInvokeApi = {
             param([string]$Url, [string]$HdrName, [string]$HdrVal, [string]$SkipSsl)
-            if ($PSVersionTable.PSEdition -eq 'Core') {
+            if ($PinnedCertificateSha256) {
+                if ($HdrName -ne 'Authorization') { throw 'Proxmox pinned dashboard requires API token authentication.' }
+                Invoke-ProxmoxPinnedApi -Url $Url -ApiBase "${dashBaseUri}/api2/json" `
+                    -Authorization $HdrVal -PinnedCertificateSha256 $PinnedCertificateSha256
+            }
+            elseif ($PSVersionTable.PSEdition -eq 'Core') {
                 $p = @{
                     Uri                  = $Url
                     Method               = 'GET'
@@ -1476,8 +1549,8 @@ Write-Host "Re-run anytime to discover new Proxmox nodes/VMs." -ForegroundColor 
 # SIG # Begin signature block
 # MIImiAYJKoZIhvcNAQcCoIImeTCCJnUCAQExDzANBglghkgBZQMEAgEFADB5Bgor
 # BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCDgsVlqvxauV9TI
-# yeVd9FiI/bqQ9Y8V7XF693WEIyXdh6CCH5owggWNMIIEdaADAgECAhAOmxiO+dAt
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCD5Xz6Eq23ZdPK+
+# QTpNqz40bCs/5hFjriW2y9B8hO/6haCCH5owggWNMIIEdaADAgECAhAOmxiO+dAt
 # 5+/bUOIIQBhaMA0GCSqGSIb3DQEBDAUAMGUxCzAJBgNVBAYTAlVTMRUwEwYDVQQK
 # EwxEaWdpQ2VydCBJbmMxGTAXBgNVBAsTEHd3dy5kaWdpY2VydC5jb20xJDAiBgNV
 # BAMTG0RpZ2lDZXJ0IEFzc3VyZWQgSUQgUm9vdCBDQTAeFw0yMjA4MDEwMDAwMDBa
@@ -1650,34 +1723,34 @@ Write-Host "Re-run anytime to discover new Proxmox nodes/VMs." -ForegroundColor 
 # Z28gTGltaXRlZDErMCkGA1UEAxMiU2VjdGlnbyBQdWJsaWMgQ29kZSBTaWduaW5n
 # IENBIFIzNgIQB5zg5NEUf4XNOXPPdi036zANBglghkgBZQMEAgEFAKCBhDAYBgor
 # BgEEAYI3AgEMMQowCKACgAChAoAAMBkGCSqGSIb3DQEJAzEMBgorBgEEAYI3AgEE
-# MBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCDU
-# 4Ggx9rlI1EtnoP4s5PI/nQCLm8PWREwCokXz6plpmzANBgkqhkiG9w0BAQEFAASC
-# AgCUFDCVBYzSq2sp0YaJ67hfyAcyOGJcMBYk9I/PFHM6s8uePCCnlE2b9BP0rgBM
-# 0oIYEpursP3ZDSPdPNuDifB22PODkicO/TA/OLDY9OTQQSlwFJAd4pIb2H5WmdQn
-# +xyL6eSPhQjt8PObATKCSBXEPLw1uzFsegtQcoskIWmTn/vNnd2qO51D0gfoNyoS
-# ivhOSj4x3QM7MyLmnesqRMBRblxMz0qjqaIbcbKFtwwbrvws1GGyy0FJMsrrS0+t
-# eU2od1DVdDNv7HBu3IIcEwtgAgyVTAYYDB1Gk/wsaYRlShEVuLMirs56vQZaSbr+
-# yeUxPMHq7LQrZdfQJ4i8DIUX3fQpDs7M3kLcedmnhXqfN1g03/n6R5cST/0huZyO
-# VJbD0smXBOv6eyy80dcfhPfTBdyrjVu8iRGPNL0Y9tsoEThSv9cCwLeEj0HP3eyu
-# uofnQ1IZeDRPt2emomT1MKQUcytIXZ6tV+tsSTQL7UcPQaPdtcsDpAaPAsFo9ZfS
-# mswL0tAXjLzdj7Bki4KUyeRFG9++H4QG0QVuIMolRrcbwJZbLWgn5hClM7Ffp8qo
-# I+0hE2LtrqiiZ1n6GAdTuep4APGTr3Eq3XaD0JZENwIlFQKSWI+TgYPQRfwZEExl
-# o3S/dM87QL/bVxu9oLQLtZhv36Ar4UWO8wb0aGi2Zq41jqGCAyYwggMiBgkqhkiG
+# MBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCAE
+# aQQ/5Nv0CdlTsSAcyO5w8Nfyzm5jNuD2xSnsKXrLwzANBgkqhkiG9w0BAQEFAASC
+# AgA+SjarP1Qgynz0BXDDIW1cvH308vbH9AxrH32vKxGQKj2S6ku9Dspm1rilf2+E
+# RUIN3txLvYQZQfGfs/BGAP8u3JkizJKYlY52OQxSUmjtM2T9DfWIAZ5A3quJ4V79
+# EfGbVrJmGgny6BSepM8jSYIHAzXI/vS/TNht6MycOEXHcFPxdu9YaRRj2H1JQkYV
+# 9nB+pklLagE22gUxTDRXOAhC+p+jvKVuUBfUfK5HRBoEI0R6Ss1rhMJRT/ZAn+3F
+# z0+jOm82wG/Q3x/PC1z08NHhm3oQxDVYjjDwonvmyszjBI3VDDChXdNzmz9mm4tv
+# pC76l+qRjnW0RDL2y0s1rua6mphgk7jSE3REw6mlAxMH+ThZiGILB2GyCV4Yu2En
+# 1EhJ2O+1CVwJ2fMIEwFlh8y32oMytA+oVTvBkr6LTLBMysj034g+UlXhYlWYi2fF
+# +roYI+7MI9JtksmslIoW+n2i1k77oiwC8wq+fEvgUToPdn6Qx4Tl+aY72WtZv4SO
+# ne7Bua9C5JPiqwmgicPyKQvFG4BOflyXFPgHFKy8hpCVSDPRR1tG6/GOBJfB1JJm
+# kLRuBF8Ed6L0LJsGrt/zSWg8BGzVzwefmKn1lamQUT8WxESGu/HblDp/DMQkyFs0
+# srEyk6yRC2mR7SiSVhnXBDCGcrxgLMYXk88rFMsTkFEr/6GCAyYwggMiBgkqhkiG
 # 9w0BCQYxggMTMIIDDwIBATB9MGkxCzAJBgNVBAYTAlVTMRcwFQYDVQQKEw5EaWdp
 # Q2VydCwgSW5jLjFBMD8GA1UEAxM4RGlnaUNlcnQgVHJ1c3RlZCBHNCBUaW1lU3Rh
 # bXBpbmcgUlNBNDA5NiBTSEEyNTYgMjAyNSBDQTECEAhP3DNPfkVO28MPj/mSGDUw
 # DQYJYIZIAWUDBAIBBQCgaTAYBgkqhkiG9w0BCQMxCwYJKoZIhvcNAQcBMBwGCSqG
-# SIb3DQEJBTEPFw0yNjEyMDEwMDMzMTZaMC8GCSqGSIb3DQEJBDEiBCCq8OBl6x0i
-# Kl30f7MEwGV9Ba8kfn1jdKMFCcUDUI1VLDANBgkqhkiG9w0BAQEFAASCAgAPNDuT
-# iSjb1TvhXVQQAzmkyVTiZ5FdE8k8PWj1q4ebrn7wPctpTYzEfc15ZuN1NbFEzjHH
-# sTU1oviV96UiIwSCMXmglUL5j9w8mS/VZ+gMT1M3SPC4F3NLqjpjFW4AsqoB0Vxe
-# /0fUsHzBXfhgBaLiFy6lgfgzkGXHO3Utw7SBYVntGfZqY549ENfY99NiM/0mSE1l
-# B80YTVeUhxekqCo+6kaqurY1UafCHG8/AIDoSh4EL+kx+IgImwMaPZtsem8tlMz7
-# w6OKVHmO+Fupr+NGw0i51Uin079KfGqtgULD6s059ZTekf0nzi270dqRoQa/I1yH
-# MZ9iwbLYR+kXkeqyXQcjPCx/0b0sCOWwJ0a56VdJBjxZT1B2NS735AqX54yVhu9N
-# Od+aHKbz1zM90gvyQQSfMlhWwEee81bXMPk9R64KQU3CXgSC6OJmM20vRGmEOOEs
-# 4nDpHDKPMZ7lvJ00Cj/nFmY0Lj3pP9g1Ghz7bjj1iqYiTAJcEqPjOPZ2lUxHZ5Fs
-# wRmbeTXTwnQEgbPFx7KAhu63NUq91SNnVr4sVR/MRVhcVjqbCZM+ZLFu6JyeljdE
-# s95+bqxPlgFpDFavZ20eYbkjzacDarxACyktjNGEORcBd23PhehWfsEP1yWQV5LO
-# qzgF+4OQMP8dvsUMRoRPyOUq1yGpOEJVSjycgQ==
+# SIb3DQEJBTEPFw0yNjEyMDIxOTAxMjNaMC8GCSqGSIb3DQEJBDEiBCBvrZq/YNX2
+# CwkQQwzsy5LsbyvKkCBVrtn/phGc7Ikt1DANBgkqhkiG9w0BAQEFAASCAgBguG8U
+# qssI1I4XYZK3+5B46subIxp1TZDA0Kn/XpHlNQeeBQybioqt+ajDKzA+mf47CzvH
+# Yq5rfN7hyfm/6kd4WJCRg06Exr2FFxUFUoPQ/FAGAoysVzAkL7iSuz/xy3hbjJbh
+# 4UWq+xf1g6A82kIboEtDZSPnY2yWJnUFeOOrvOz1n62YIdyVsbfltId1+JSPGfpH
+# aprRdxhzjpo3ahmlzYT6aruc0JY7Wz/Psd1KmAgdrEpn/qNCf0pYukWip9TzizHa
+# 1RYiRzJ3e6N9eE8/Mx6UMFEW2HZ2tZSS4phXR+mNduh07clf/4ePzPF2Z8ZRk3yW
+# Pc2MVV2Elt4N7THKCfGwbEdKQvTgXs5lKcCuiX31aoHSGJlrY3BuiAeAgawL5u+V
+# 1wriYLlSiAM+ZtgS7PDWbe02UwrLCzaFzgbWpcVIZdxzWgqTHwd9S/5mRL48RAbf
+# bNtrT/3Zd+yQcflkNRS4uGE/hqHjUboyvmLu2dD1Mu2FNydnoT1MHxAwwqbL/63t
+# HSSDq+UZCkOnB7RI3spe6RWVI2fBPWLw3yGhNQ2Aj7ykGfsFE7ZBcPFkoR5DJB23
+# 6GQq0bpbcbkc6Ridfhlh0rX9+LYsCUEAIJ03Ksb4DMkQ6xbPWCIsqcCViRn2U0cG
+# EtzpUJ1iFr43KqRdkHyn+vnGNu3FDTosZ1SThQ==
 # SIG # End signature block

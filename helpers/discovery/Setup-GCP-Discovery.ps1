@@ -67,6 +67,10 @@
     Require complete inventory of this provider's supported project resources (Compute
     instances, Cloud SQL instances, and forwarding rules) before any WUG changes.
 
+.PARAMETER WUGRestCredentialId
+    Existing WUG OAuth2 REST credential ID for a strict push. The credential is
+    assigned to newly created devices and is never replaced or rotated.
+
 .PARAMETER NonInteractive
     Suppress all prompts. Uses cached vault credentials and parameter defaults.
 
@@ -107,8 +111,27 @@ param(
 
     [switch]$RequireCompletePush,
 
+    [ValidateRange(1, 2147483647)]
+    [int]$WUGRestCredentialId,
+
     [switch]$NonInteractive
 )
+
+if ($RequireCompletePush) {
+    if ($Action -notin @('PushToWUG', 'DashboardAndPush') -or -not $Target -or -not $WUGRestCredentialId -or $WUGCredential) {
+        throw 'GCP strict push requires explicit projects, an existing WUG OAuth2 REST credential ID, and the selected vault WUG.Server connection.'
+    }
+    $seenProjects = @{}
+    foreach ($project in $Target) {
+        if ($project -cnotmatch '^[a-z][a-z0-9-]{4,28}[a-z0-9]$' -or $seenProjects.ContainsKey($project)) {
+            throw 'GCP strict push requires unique, valid project IDs.'
+        }
+        $seenProjects[$project] = $true
+    }
+}
+elseif ($PSBoundParameters.ContainsKey('WUGRestCredentialId')) {
+    throw 'WUGRestCredentialId requires a strict GCP push.'
+}
 
 # --- Output directory ---------------------------------------------------------
 if (-not $OutputPath) {
@@ -208,8 +231,12 @@ catch {
 # Get access token
 $gcpToken = $null
 try {
-    $gcpToken = & gcloud auth print-access-token 2>$null
-    if (-not $gcpToken) { throw "No token returned" }
+    $tokenOutput = @(& gcloud auth print-access-token 2>$null)
+    if ($LASTEXITCODE -ne 0) { throw "gcloud token request failed with exit code $LASTEXITCODE" }
+    if ($tokenOutput.Count -ne 1 -or [string]::IsNullOrWhiteSpace([string]$tokenOutput[0]) -or [string]$tokenOutput[0] -match '\s') {
+        throw 'gcloud returned an invalid access token.'
+    }
+    $gcpToken = [string]$tokenOutput[0]
 }
 catch {
     Write-Error "Could not obtain GCP access token: $_"
@@ -233,7 +260,7 @@ foreach ($proj in $GCPProjects) {
         Project     = $proj
     }
 
-    if ($RequireCompletePush) {
+    if ($RequireCompletePush -or $NonInteractive) {
         $provider = Get-DiscoveryProvider -Name 'GCP'
         if (-not $provider) { throw 'GCP strict discovery provider is not registered.' }
         $ctx = @{
@@ -270,51 +297,47 @@ $plan = $allPlan
 
 if ($PlanOutputPath) {
     $exportPlan = @()
-    if ($plan) { $exportPlan = @($plan) }
+    if ($plan) {
+        if ($RequireCompletePush) {
+            $exportPlan = @(foreach ($device in (Get-GCPWUGDevicePlan -Plan @($plan))) { $device.Items })
+        }
+        else { $exportPlan = @($plan) }
+    }
     Export-DiscoveryRunnerPlan -Plan $exportPlan -Path $PlanOutputPath -ErrorAction Stop
 }
 
 if (-not $plan -or $plan.Count -eq 0) {
+    if ($RequireCompletePush) { throw 'No GCP resources were discovered; no WUG push was started.' }
     Write-Warning "No items discovered. Check GCP permissions and project access."
     return
+}
+
+if ($RequireCompletePush) {
+    $wugConnection = Resolve-DiscoveryCredential -Name 'WUG.Server' -CredType WUGServer -NonInteractive
+    if (-not $wugConnection -or -not $wugConnection.Server -or -not $wugConnection.Credential) {
+        throw 'A WUG.Server connection is required in the selected discovery vault.'
+    }
+    if ($PSBoundParameters.ContainsKey('WUGServer') -and $WUGServer -ine $wugConnection.Server) {
+        throw 'The selected vault WUG.Server does not match -WUGServer. WUG was not changed.'
+    }
+    $repoRoot = Split-Path (Split-Path $PSScriptRoot -Parent) -Parent
+    $repoPsd1 = Join-Path $repoRoot 'WhatsUpGoldPS.psd1'
+    if (Test-Path $repoPsd1) { Import-Module $repoPsd1 -Force -ErrorAction Stop }
+    else { Import-Module WhatsUpGoldPS -ErrorAction Stop }
+    $apiResponsePath = Join-Path $PSScriptRoot '..\..\functions\Get-WUGAPIResponse.ps1'
+    if (Test-Path $apiResponsePath) { . $apiResponsePath }
+    Connect-WUGServer -serverUri $wugConnection.Server -Port $wugConnection.Port `
+        -Protocol $wugConnection.Protocol -Credential $wugConnection.Credential `
+        -IgnoreSSLErrors:$wugConnection.IgnoreSSL -DoNotSave -ErrorAction Stop
+    Invoke-GCPWUGProvision -Plan @($plan) -WUGRestCredentialId $WUGRestCredentialId -Confirm:$false -ErrorAction Stop
+    if ($Action -ne 'DashboardAndPush') { return }
+    $Action = 'Dashboard'
 }
 
 # ==============================================================================
 # STEP 4: Show the plan
 # ==============================================================================
-$devicePlan = [ordered]@{}
-
-foreach ($item in $plan) {
-    $devType = $item.Attributes['GCP.DeviceType']
-    switch ($devType) {
-        'VM' {
-            $key  = "vm:$($item.Attributes['GCP.VMId'])"
-            $name = $item.Attributes['GCP.VMName']
-            $ip   = $item.Attributes['GCP.IPAddress']
-        }
-        'CloudSQL' {
-            $key  = "sql:$($item.Attributes['GCP.SQLName'])"
-            $name = $item.Attributes['GCP.SQLName']
-            $ip   = $item.Attributes['GCP.IPAddress']
-        }
-        'ForwardingRule' {
-            $key  = "fwd:$($item.Attributes['GCP.FwdRuleName'])"
-            $name = $item.Attributes['GCP.FwdRuleName']
-            $ip   = $item.Attributes['GCP.IPAddress']
-        }
-        default { continue }
-    }
-    if (-not $devicePlan.Contains($key)) {
-        $devicePlan[$key] = @{
-            Name  = $name
-            IP    = $ip
-            Type  = $devType
-            Attrs = $item.Attributes
-            Items = [System.Collections.ArrayList]@()
-        }
-    }
-    [void]$devicePlan[$key].Items.Add($item)
-}
+$devicePlan = Get-GCPDiscoveryDevicePlan -Plan @($plan)
 
 $vmDevices  = @($devicePlan.Values | Where-Object { $_.Type -eq 'VM' })
 $sqlDevices = @($devicePlan.Values | Where-Object { $_.Type -eq 'CloudSQL' })
@@ -374,6 +397,8 @@ if (-not $choice) {
     Write-Host ""
     $choice = Read-Host -Prompt "Choice [1-7]"
 }
+
+if ($choice -in @('1', '7')) { Assert-GCPDiscoveryMonitorNames -Plan @($plan) }
 
 # Handle DashboardAndPush: run Dashboard then PushToWUG sequentially
 if ($choice -eq '7') {
@@ -707,7 +732,9 @@ switch ($currentChoice) {
 
             foreach ($item in ($activeItems + $perfItems)) {
                 $dashboardRows += [PSCustomObject]@{
-                    Device        = $dev.Name
+                    Device        = if ($dev.Type -eq 'ForwardingRule') {
+                        "$($dev.Name) ($($dev.Attrs['GCP.Project'])/$($dev.Attrs['GCP.FwdRegion']))"
+                    } else { "$($dev.Name) ($($dev.Attrs['GCP.Project']))" }
                     IP            = if ($dev.IP) { $dev.IP } else { '(cloud)' }
                     Monitor       = $item.Name -replace '\s*\[.*\]$', ''
                     Type          = $item.ItemType
@@ -778,8 +805,8 @@ Write-Host "Re-run anytime to discover new GCP resources." -ForegroundColor Cyan
 # SIG # Begin signature block
 # MIImiAYJKoZIhvcNAQcCoIImeTCCJnUCAQExDzANBglghkgBZQMEAgEFADB5Bgor
 # BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCDXThvVIcUc5blS
-# vdaQrpkwByrZbjSmHhnxR8ut51zAYaCCH5owggWNMIIEdaADAgECAhAOmxiO+dAt
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCDTqhUjEe+NSpHd
+# 6qkdJiWchrj/LGBVsI7gHDvO3A00AKCCH5owggWNMIIEdaADAgECAhAOmxiO+dAt
 # 5+/bUOIIQBhaMA0GCSqGSIb3DQEBDAUAMGUxCzAJBgNVBAYTAlVTMRUwEwYDVQQK
 # EwxEaWdpQ2VydCBJbmMxGTAXBgNVBAsTEHd3dy5kaWdpY2VydC5jb20xJDAiBgNV
 # BAMTG0RpZ2lDZXJ0IEFzc3VyZWQgSUQgUm9vdCBDQTAeFw0yMjA4MDEwMDAwMDBa
@@ -952,34 +979,34 @@ Write-Host "Re-run anytime to discover new GCP resources." -ForegroundColor Cyan
 # Z28gTGltaXRlZDErMCkGA1UEAxMiU2VjdGlnbyBQdWJsaWMgQ29kZSBTaWduaW5n
 # IENBIFIzNgIQB5zg5NEUf4XNOXPPdi036zANBglghkgBZQMEAgEFAKCBhDAYBgor
 # BgEEAYI3AgEMMQowCKACgAChAoAAMBkGCSqGSIb3DQEJAzEMBgorBgEEAYI3AgEE
-# MBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCC3
-# zxPDxtJwjw1MhW4bRWBSZpaMdlfO7VfwGwj2B6MGYDANBgkqhkiG9w0BAQEFAASC
-# AgBnCuSP0OpoAuLkB1rybAiCjzn3cleqxI305mSbANGWBNv/JFNBQDWKuuVCtveV
-# wK2x2nEW3IB0wvRj/x0O+WHd/Rg6ILSto6x8rdHvWMFDvVotlPbtU4BjNdBohRec
-# 9UCxWEizENZuYt6M1Bxk86TZxW4OGdHz5xVMLSbbOofwUPZ2Jdf2cT7F7X2riJSW
-# mYR00IiV0TLpnoZEw4DqFBSPEUu0Zx9KHmq4pnGMOKDvuyIU1fUu5CR28JOZToDz
-# 7LWPw+wLF8MBy9cBJ7yC2crHwlAmqC6FnjbOxDXJGiHmdDtMPG9edDhS0uCI4+xP
-# 71eiFl8fpyFSas6UskmBm7wiMtSCgwO5s5LosgbUF1eV8gnHI/iv0DfFXxaixAXh
-# o2Wx4oa1rEwWE+zyOp75qxaqKejOla18aPmilHkLMidNtVtexLfPJcRQts+dxfm9
-# Z8A2Cd2AxJIvBldCt0gcomREjlkZ+4PGHa9hp7pD1ZdYBPcHdU3otSF3QDcWdYWR
-# 20V5D4xwERUPdu7C2EshxU9LeaAa5lNczW2UaBtuhpQ20kDCZ5t1Z9mcAwBhFk8c
-# Y9AtL8ZJoJomJUnZuq03Ku//uZ+1caSClQBg509y6A3BCm+nXWR/rIbuqdyR0o3S
-# hybzOLNieM0mnYOtnZA3rmGAhZpj290XOtZTajajtkUTQKGCAyYwggMiBgkqhkiG
+# MBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCCK
+# fmsiqbe515tM8Cfj9Ik3ILK+nmWK1zSH6mcCeblHJzANBgkqhkiG9w0BAQEFAASC
+# AgA/auRoKSHcPqR0GAipA7P0LA+rcbPWCOKZnI0N8MmF+/up/t88tUeN3A5tHL3f
+# TQcCoQ8F5pFf7o7UW2In07LJVDQi4HJvGT+IwG8ZdotV8Y+LIVVaeZfPLazv0z/E
+# RwernmUrXeg1cTtmxc27bhuyn/OPQWCXxZnxRBlxUKnyIe2U8AYy9FwH/SpoNx3P
+# A+eKyBlDsR4CGx1UjIb6xIBxm1rJwxw2KsNHaHHFVTDawtc3l8QLTZXWqrXUTp5Z
+# rU1CTiTHHhaMfNZJul17tzDpvHqGU7W+ABI0rz+ClA3Mjja2XuNYHQZjvGVBZwo6
+# kNHUaoN6Sq5ZV0/Uuh/x4W+h2ELHOwk6x564OOa7tfJ3Om3sWlXWwBI+MYZ+ygKX
+# zR/l0nALu+hqkfsBdCK0zV+S+ZwFUnbk/cygBvu8TEep0tVey3PPMkYK65CPR7sq
+# htgMqxSZLkJvCug0YwECmFjCBduyx5TNOrcQU00WaMvYDl7653W0gBTaYmevIiqX
+# ZTtcb66m3WHVh8geudUG4iR/0XdDjxhF/Dg5R8GEYGgSoAO4GZhNM8SrJWPAev1/
+# TD8vR9ggyz/ZEreNjtHRsc3wTDLS76JWc52L2NwtjyB69OPvAZVkj9KhG6gSP2B5
+# saJxScui4++6kRipyeKX9w8cp6zgBtSDpvBofyhziFSphaGCAyYwggMiBgkqhkiG
 # 9w0BCQYxggMTMIIDDwIBATB9MGkxCzAJBgNVBAYTAlVTMRcwFQYDVQQKEw5EaWdp
 # Q2VydCwgSW5jLjFBMD8GA1UEAxM4RGlnaUNlcnQgVHJ1c3RlZCBHNCBUaW1lU3Rh
 # bXBpbmcgUlNBNDA5NiBTSEEyNTYgMjAyNSBDQTECEAhP3DNPfkVO28MPj/mSGDUw
 # DQYJYIZIAWUDBAIBBQCgaTAYBgkqhkiG9w0BCQMxCwYJKoZIhvcNAQcBMBwGCSqG
-# SIb3DQEJBTEPFw0yNjEyMDEwMDQwMTJaMC8GCSqGSIb3DQEJBDEiBCCxWG2H3cDp
-# xppNyxWb2e9yXXABzpIFVWIgR3qb/Fp9DTANBgkqhkiG9w0BAQEFAASCAgCXlrCm
-# Y9eQmbzUmqaF6PXRbPzwyS1pzXGDvXxPGLWlWE7g7T0q195jg+cRdMzFpdVCdACG
-# LdSR1BBYGz4fqZ8xMBWZHrg1SaWxrox6kANKJQ/z70LRJlApA0UOMETvL4+Hftrt
-# 3oEvwna6DXaQq7RP9KlkCwOs+xEPkYrU0smK7MDqqxhHG8r9iuK05NHg0EiCBV7n
-# 7Kn+0Z3ncHRCOPqNp4w4D+RTcmNZ/EfmVocdMPienpJ2kqIp16KNomUCrBuWvGqr
-# yXSEJ1ImmFeSg2hk1jbL/PHUZgtScH9OJejvGlJXENDNM6hjpyAUZ4/RnoqbwbRM
-# 25HGE8jkC+S+WD2BqOAz63YvxcuqOLpmz1oJsuAN+dvrl6VByqSMkP+an1yp+QeI
-# zlOlLK9tW1TNibBtQalwS+IvaIWo2Cc4CkTlLYe4ZiKevBwM4fbb5aWuNPSS1o/t
-# OXII8JRcprb4tDnBEN/3aYB9fFwb75ACUMVv9KoPZ9JtI/cATlMuh+KszGo7R3Vh
-# 9yPAguNRBZRZ4EsCOax0Kg0RtBTGkAWq/yGbnRvHe434gsRVKu6LtMph6v+ajQYV
-# G1KLgGmjXQ+uCQeLGVCCJGQCRBv5o7mgMkoWqtyY7KBz/2ACxR6lfwQAVpHmCWsh
-# goA862dUrrukiCbOrqbMjPSr6ADBySxtHcqpLQ==
+# SIb3DQEJBTEPFw0yNjEyMDExODM2MTNaMC8GCSqGSIb3DQEJBDEiBCBIdMaX5C3d
+# +selM133fK0/fy+T+07aQoTdf35nbzpznjANBgkqhkiG9w0BAQEFAASCAgCJKzya
+# okmPBvYyZci33lAbn1PLG8vCPs0E3weeUaENeRaCg4CsTWkC7rGia4fl2dz2SJ99
+# K7TlhGFzjtD3Xo1B+HgaIfyWO8wxLHivBxfaQvfl1Z4RUZu5VZVFTT4HpuGHTC0I
+# KXjLoW2dHDLR7QZD1w7BFGiMBRlXvW0Qy7EmSo2q52WMVP0HirygmvBKZoKoLQYC
+# z13ipePlw0hidn9QaG8adKW7H2hklGfXUA6DTB5Zbfu4xZ72xt9bksbttusnMxhp
+# GRoHYP7QoSLslFgFMWp6TG6Xvkt248yyrbXhsv0zHe6zi+LoYuIgl6yw1aYVdida
+# YDpbZU/wenRdAcOdPnmm6mEYxEV3FL5jaW7rUomCtnnfhLWcrcQczWU0Y8anKL2L
+# /8dmn9xYOH3MMCjxcPN5D0/Ce/uY5x3lqZ21uQnJghxiSIV6UzJONFnaNrEYKAIW
+# doSrtwvwxJpk3vhtPYtjIQFXlUeMIRX1yM6fVwDrQZD8OjwLNX4SqM4OE6JYI6M6
+# 7yzvWXaLZTpkdxNQNLtpQSAl69jeDl22oHrpr3YNtei8lYyiJ7fDPIIHuOGiGh0G
+# c8DnJaFrxINJMSVINhKeNQQ1ZPwApJJnEnPkOz3pyxF99OrkqXlLaKb0nIy92iht
+# UhUNf92VvVdzNiIu0/4JArB15kL7QlHKfVpjrQ==
 # SIG # End signature block

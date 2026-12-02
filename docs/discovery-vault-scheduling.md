@@ -73,6 +73,45 @@ vault scope as the registered task and restores the caller's scope afterward.
 Scheduled provider pushes use strict completeness checks where supported;
 some providers intentionally reject a strict push until their safety gaps are
 resolved. Dashboard and export schedules remain available.
+The wizard collects Cisco WLC and CUCM SNMP credentials even when testing is
+skipped. A saved credential with a different SNMP version is not removed or
+replaced; choose a different vault entry instead.
+
+### Shared SNMP profiles
+
+Cisco WLC, CUCM and Network Neighbors can use the same named vault entry for
+SNMPv1, v2c or v3. Select the same profile in the wizard or pass
+`-SnmpProfile` to each setup, the runner, or the scheduler. Names contain
+letters, digits, underscores, hyphens or periods. Create a profile interactively
+once, then reuse it:
+
+```powershell
+.\Setup-CiscoWLC-Discovery.ps1 -SnmpProfile 'SNMP.shared' -SnmpVersion 3 -Community '' -Action None -CollectCredentialsOnly
+.\Setup-CUCM-Discovery.ps1 -Target '<cucm>' -SnmpProfile 'SNMP.shared' -Action Dashboard -NonInteractive
+.\Setup-NetworkNeighbors-Discovery.ps1 -Target '<switch>' -SnmpProfile 'SNMP.shared' -Action Dashboard -NonInteractive
+.\Register-DiscoveryScheduledTask.ps1 -Mode Provider -Provider NetworkNeighbors -Target '<switch>' -SnmpProfile 'SNMP.shared' -AuthMethod SnmpV3 -Action Dashboard
+```
+
+Different profile names allow different credentials. Existing defaults
+(`CiscoWLC.Snmp`, `CUCM.Snmp`, and `Cisco.Snmp`) and compatible legacy entries
+remain available; they are not automatically migrated or deleted. Scheduled
+tasks running as SYSTEM need the profile in the LocalMachine vault, which is
+separate from the current-user vault.
+
+Network Neighbors discovery supports SNMPv3 authentication, privacy, context
+and custom SNMP ports. Its WUG push can create v3 credentials only for
+MD5/SHA authentication with DES/AES128 privacy; unsupported combinations
+fail rather than being downgraded. The standalone protocol inventory scripts
+under `helpers\bgp`, `helpers\eigrp`, `helpers\cdp` and `helpers\lldp`
+remain limited to v1/v2c. SNMPv3 discovery has offline test coverage but has
+not been validated against a live device or WUG server.
+
+Runner schedules accept `-DockerApiPort`, `-F5ApiPort`, `-FortinetApiPort`,
+`-LoadMasterApiPort`, `-NutanixApiPort`, `-ProxmoxApiPort`, `-RedfishApiPort`,
+`-UniFiApiPort`, and `-VMwareApiPort`. The same options work when invoking the
+runner directly. Emitted discovery errors fail scheduled runs and `-RunNow`.
+Non-interactive Network Neighbors runs also fail if any requested target or
+protocol walk fails; a successful walk returning no neighbors is not a failure.
 
 ### Multi-provider runner
 
@@ -120,7 +159,8 @@ may reconnect to hosts for detailed VM metrics. Proxmox runner reporting uses
 the target's vaulted API token, fetches live dashboard metrics, redacts monitor
 headers in exported plans, and restores process-wide TLS settings afterwards.
 The runner does not deploy the Proxmox dashboard to a local WUG installation.
-LoadMaster and Proxmox do not yet support runner push.
+Proxmox supports opt-in strict runner push with a pinned API endpoint and an
+existing WUG REST credential; see the Proxmox section below.
 
 Windows attribute and disk reporting use the native setup scripts and require
 explicit `-WindowsAttributesTarget` and `-WindowsDiskIOTarget` host lists.
@@ -135,9 +175,9 @@ checks existing definition property bags, and verifies assignments after sync.
 .\Register-DiscoveryScheduledTask.ps1 -Mode Runner -RunnerProviders HyperV,Proxmox -HyperVTarget '<hyperv>' -ProxmoxTarget '<proxmox>'
 ```
 
-Opt-in `-PushToWUG` currently supports only explicitly selected AWS, Bigleaf, Certificates,
-CiscoWLC, ConfigDrift, CUCM, Docker, F5, Fortinet, HyperV, Linux, MSCluster, MSSQL,
-NetworkNeighbors, NvidiaSmi, Nutanix, Redfish, UniFi, VMware, WindowsAttributes and WindowsDiskIO; other providers are rejected, not
+Opt-in `-PushToWUG` currently supports only explicitly selected AWS, Azure, Bigleaf, Certificates,
+CiscoWLC, ConfigDrift, CUCM, Docker, F5, Fortinet, GCP, HyperV, Linux, LoadMaster, MSCluster, MSSQL,
+NetworkNeighbors, NvidiaSmi, Nutanix, Proxmox, Redfish, UniFi, VMware, WindowsAttributes and WindowsDiskIO; other providers are rejected, not
 silently skipped. UniFi requires
 `-AllowApiKeyInMonitorLibrary` because its WUG REST monitor templates store
 the API key in their custom headers. Existing runner schedules do not push.
@@ -152,6 +192,19 @@ assignments. Mismatched definitions stop the push; update or remove obsolete
 library monitors manually. F5, Fortinet, and Redfish use the saved WUG
 connection by default. If a non-interactive push specifies `-WUGServer` without
 `-WUGCredential`, it must match the host in that saved connection.
+LoadMaster runner push uses the explicit password-based provisioning path.
+Specify one target, `-LoadMasterAuthMethod Password`, and the corresponding
+existing `-LoadMasterWUGRestCredentialId`; the selected vault must contain
+the LoadMaster password and `WUG.Server`. The operator must verify that the
+WUG credential matches the appliance. Provisioning can leave partial
+resources on failure and health reconciliation can lag or fail.
+
+```powershell
+.\Register-DiscoveryScheduledTask.ps1 -Mode Runner -RunnerProviders LoadMaster -LoadMasterTarget '<loadmaster>' -LoadMasterAuthMethod Password -LoadMasterWUGRestCredentialId 101 -PushToWUG
+```
+
+For SYSTEM tasks, populate the LocalMachine vault separately and specify
+`-UseSystemVault -SkipVaultPopulate`.
 Linux runner pushes require every target and monitor command to validate before
 provisioning. A monitor reporting an unhealthy `Down` state is still valid.
 NetworkNeighbors runner pushes require successful SNMP walks for all requested
@@ -251,7 +304,42 @@ Jump to any provider:
 For runner reporting, `-AzureTarget` identifies the tenant vault credential;
 `-AzureSubscriptionFilter` is optional and defaults to all subscriptions visible
 to that service principal. This uses the REST setup helper without Az modules.
-Azure runner push remains blocked because complete visibility cannot be proven.
+Non-interactive discovery rejects failed subscription-wide inventory calls,
+duplicate or out-of-scope resource IDs, subscription-level resources not yet
+handled by the resource-group inventory, and missing or ambiguous subscription
+filters before exporting a plan. REST pagination follows empty pages, rejects
+cross-origin or repeated continuation links, and does not return partial lists
+after a page failure. It cannot detect resources hidden by
+permissions.
+
+### Strict WUG push
+
+Strict pushes require one explicit tenant and subscription ID, an existing WUG
+OAuth2 REST credential matching that service principal, and
+`-ConfirmSubscriptionVisibility` (runner/scheduler:
+`-AzureConfirmSubscriptionVisibility`). The operator must verify complete RBAC
+visibility; the API cannot prove that hidden resources do not exist.
+The selected vault must contain the service principal and `WUG.Server`.
+
+```powershell
+.\Setup-Azure-Discovery.ps1 -TenantId '<tenant-id>' -SubscriptionFilter '<subscription-id>' -Action DashboardAndPush -RequireCompletePush -WUGRestCredentialId 166 -ConfirmSubscriptionVisibility -NonInteractive
+.\Register-DiscoveryScheduledTask.ps1 -Mode Provider -Provider Azure -Target '<tenant-id>' -AzureSubscriptionFilter '<subscription-id>' -Action DashboardAndPush -WUGRestCredentialId 166 -AzureConfirmSubscriptionVisibility -UseSystemVault -SkipVaultPopulate
+.\Register-DiscoveryScheduledTask.ps1 -Mode Runner -RunnerProviders Azure -AzureTarget '<tenant-id>' -AzureSubscriptionFilter '<subscription-id>' -PushToWUG -AzureWUGRestCredentialId 166 -AzureConfirmSubscriptionVisibility -UseSystemVault -SkipVaultPopulate
+```
+
+Populate the LocalMachine vault separately before registering SYSTEM tasks.
+Resource/budget identities determine owned logical devices, not display names
+or IP addresses. Existing devices, credentials, library definitions and
+assignments must match the complete expected plan; conflicts stop rather than
+adopting production devices or overwriting monitors. Required metric discovery
+and WUG-compatible metric probes must succeed before provisioning. Numeric zero
+is a valid performance sample, not a missing value. The isolated WUG poller
+test verified collected Azure metric samples, not just monitor assignment.
+
+Non-strict legacy Azure pushes and generic shared sync remain blocked.
+Failures may leave partially provisioned resources; inspect the reported
+changes before retrying. Ownership checks enumerate accessible WUG devices and
+can take several minutes; avoid concurrent provisioning/cleanup during a scan.
 
 **Dashboard:** `C:\ProgramData\WhatsUpGoldPS\Output\Azure-Dashboard.html`
 
@@ -317,12 +405,105 @@ Token format: `user@realm!tokenname=<uuid>` (e.g., `root@pam!discovery=abc123...
 .\Setup-Proxmox-Discovery.ps1 -Target '192.168.1.30' -AuthMethod Token -Action Dashboard -NonInteractive
 ```
 
+For a certificate that cannot be chained to a trusted CA, the direct setup
+script supports `-PinnedCertificateSha256 <64-hex-leaf-fingerprint>` with token
+authentication. Verify the fingerprint through a trusted channel first; the
+target name and certificate validity are still checked. Runner and scheduled
+tasks accept the same fingerprint as `-ProxmoxPinnedCertificateSha256`.
+
 ### Step 3 — Schedule
 ```powershell
 .\Register-DiscoveryScheduledTask.ps1 -Mode Provider -Provider Proxmox -Target '192.168.1.30' -AuthMethod Token -Action Dashboard -UseSystemVault -SkipVaultPopulate -TriggerType Daily -TimeOfDay '02:00' -RunNow
 ```
 
 **Dashboard:** `C:\ProgramData\WhatsUpGoldPS\Output\Proxmox-Dashboard.html`
+
+Non-interactive discovery stops before exporting or pushing if cluster, node,
+VM, container or storage enumeration fails, returns an invalid list, or contains
+ambiguous identities. Empty VM, container and storage lists are allowed. Optional
+guest-agent and reporting metric probes may still fail without stopping discovery.
+A successful scan does not prove that the account can see every resource; verify
+its Proxmox permissions. Legacy interactive pushes and shared sync still reject
+Proxmox plans. Existing monitors created by older versions may still contain API
+tokens in their custom headers; strict provisioning does not adopt, remove or
+update them.
+
+Strict push inventory requires each VM to have a unique SMBIOS UUID
+and each container to have exactly one unique `wugid-` tag followed by 32
+hexadecimal UUID characters. Keep each container's tag with that container and
+never reuse it, including when cloning or replacing a container. Missing,
+duplicate, or malformed identities stop strict discovery. Required metric-probe
+failures also stop strict discovery, including for stopped guests; only numeric
+metrics actually returned by the probe are proposed.
+
+### Opt-in strict WUG provisioning
+
+Use one explicit API entry point per cluster, a verified leaf-certificate pin,
+and an existing **Basic REST API credential** in WUG whose password is the full
+Proxmox token (`user@realm!tokenname=secret`). No token is stored in generated
+monitor definitions. The selected vault `WUG.Server` connection is used; an
+explicit `-WUGServer` must agree with it.
+
+```powershell
+# Direct setup: dashboard plus verified provisioning
+.\Setup-Proxmox-Discovery.ps1 -Target '<api-host>' -AuthMethod Token `
+    -PinnedCertificateSha256 '<64-hex-fingerprint>' -WUGRestCredentialId 137 `
+    -RequireCompletePush -Action DashboardAndPush -NonInteractive
+
+# Scheduled provider: populate its vault separately first
+.\Register-DiscoveryScheduledTask.ps1 -Mode Provider -Provider Proxmox `
+    -Target '<api-host>' -ProxmoxPinnedCertificateSha256 '<64-hex-fingerprint>' `
+    -WUGRestCredentialId 137 -Action DashboardAndPush `
+    -UseSystemVault -SkipVaultPopulate
+
+# Scheduled runner uses the same strict path
+.\Register-DiscoveryScheduledTask.ps1 -Mode Runner -RunnerProviders Proxmox `
+    -ProxmoxTarget '<api-host>' -ProxmoxPinnedCertificateSha256 '<64-hex-fingerprint>' `
+    -ProxmoxWUGRestCredentialId 137 -PushToWUG -UseSystemVault -SkipVaultPopulate
+```
+
+Owned logical WUG devices have collision-resistant names and an exact
+`DiscoveryHelper.Proxmox.Identity` marker. They use address `0.0.0.0` without
+default network monitors: all checks query the pinned API endpoint. Unowned
+production devices are never matched by guest name, VMID or IP address.
+Credential, monitor-script, assignment and ownership conflicts fail closed;
+successful provisioning is checked by readback and repeat runs create only
+missing resources. Failed writes may leave partial resources and are reported
+explicitly; inspect those resources before retrying.
+
+Guest scripts resolve the current node from cluster inventory on every poll,
+verify the expected SMBIOS UUID or container tag, collect the value, and verify
+location and identity again before reporting a result. A guest moving during a
+poll fails that poll rather than reporting data for the wrong guest; the next
+poll resolves its new node. Missing guests, VMID reuse, changed identities and
+ambiguous inventory fail closed. Migration does not change library definitions
+or owned WUG device names. No live guest migration is performed by discovery.
+
+The API endpoint and certificate pin define the provisioning scope. Retain the
+same entry point and pin for repeat runs. Certificate rotation or changing the
+entry point requires deliberately reviewing/retiring the old owned scope; this
+helper does not silently transfer ownership between scopes.
+
+The Proxmox provider can generate a credential-backed PowerShell monitor plan
+using `Invoke-Discovery -Options @{ CredentialBackedMonitors = $true } -IgnoreCertErrors $false`.
+These monitors read the full Proxmox token from the assigned WUG REST
+credential at poll time. A pinned active monitor was validated on an isolated
+WUG test device; performance monitors and full provisioning remain unverified,
+and the setup script cannot yet push them. Conversion rejects monitor URLs
+outside the selected HTTPS API host and port, non-GET methods, and disabled
+certificate validation. The certificate must be trusted by discovery and the
+WUG poller unless an explicitly verified leaf fingerprint is supplied with
+`PinnedCertificateSha256` in the provider options. Pinning does not enable push.
+
+Preflight also requires an existing PowerShell active monitor to declare REST
+API credential support. An isolated active-monitor test confirmed poller access
+when this type is declared, but the current PowerShell active-monitor creator
+does not include it. Automated creation must be updated before enabling push.
+
+Proxmox can reuse VMIDs after guests are removed, so a VMID alone is not a
+safe long-term device identity. Proxmox VE 9.3 adds a cluster ID to
+`/cluster/status`; older versions and some unhealthy or mixed-version
+clusters may not return one. See the [Proxmox cluster ID documentation](https://pve.proxmox.com/wiki/Cluster_Manager#_cluster_id).
 
 **Multiple Proxmox hosts:**
 ```powershell
@@ -620,7 +801,7 @@ point `OutputPath` at its controller directory.
 
 Walks the `ccmPhoneTable` MIB on the CUCM publisher to inventory registered IP phones.
 
-**What you need:** SNMP v2c or v3 credentials configured on the CUCM.
+**What you need:** SNMP v1/v2c community or v3 credentials configured on the CUCM.
 
 **Important:** If sharing a host with CiscoWLC (e.g., SNMP Spyder), load the CUCM MIB profile before running.
 
@@ -911,7 +1092,21 @@ Discovers Compute Engine instances and cloud resources in Google Cloud Platform.
 Runner reporting requires explicit project IDs via `-GCPTarget` and uses the
 vaulted `GCP.ServiceAccount` key-file path through the GCP setup helper. The
 helper activates that service account in the local gcloud configuration.
-Runner push remains unavailable; GCP bearer tokens expire after one hour.
+Strict opt-in pushes use an explicitly selected existing WUG OAuth2 REST
+credential. They do not create or alter that credential; its token refresh and
+Google API permissions must be configured and verified separately in WUG.
+Non-interactive scans fail before export if a requested project's supported VM,
+Cloud SQL or forwarding-rule enumeration is incomplete. Successful API calls do
+not prove the account can see every resource. Plans and dashboards distinguish
+projects and forwarding-rule regions. Legacy direct pushes reject duplicate
+active-monitor names before contacting WUG, but their saved bearer token does
+not refresh automatically. Use strict push rather than the legacy direct push.
+Strict pushes check owned device identities, existing monitor definitions,
+credential assignments, and monitor assignments before making changes.
+An error during provisioning may leave partial changes. A successful inventory
+scan covers only devices visible to the WUG account; permissions and live
+OAuth refresh behavior are not established by these checks. Resources without
+an IPv4 address use `0.0.0.0` as their WUG device address.
 
 ### Step 1 — Save key file path to vault
 ```powershell
@@ -928,7 +1123,13 @@ Runner push remains unavailable; GCP bearer tokens expire after one hour.
 ```powershell
 .\Register-DiscoveryScheduledTask.ps1 -Mode Provider -Provider GCP -Target 'my-project-id' -Action Dashboard -UseSystemVault -SkipVaultPopulate -TriggerType Daily -TimeOfDay '02:00' -RunNow
 .\Register-DiscoveryScheduledTask.ps1 -Mode Runner -RunnerProviders GCP -GCPTarget 'project-a','project-b' -RunNow
+# After configuring the WUG.Server and GCP.ServiceAccount vault entries and an existing WUG OAuth2 REST credential:
+.\Register-DiscoveryScheduledTask.ps1 -Mode Runner -RunnerProviders GCP -GCPTarget 'project-a','project-b' -PushToWUG -GCPWUGRestCredentialId 77 -UseSystemVault -SkipVaultPopulate -RunNow
+.\Register-DiscoveryScheduledTask.ps1 -Mode Provider -Provider GCP -Target 'project-a' -Action DashboardAndPush -WUGRestCredentialId 77 -UseSystemVault -SkipVaultPopulate -RunNow
 ```
+
+For SYSTEM tasks, populate the LocalMachine vault separately before registering.
+These push paths have been tested offline with mocks, not against a live WUG/GCP deployment.
 
 **Dashboard:** `C:\ProgramData\WhatsUpGoldPS\Output\GCP-Dashboard.html`
 
@@ -944,12 +1145,19 @@ prerequisite is PowerShell Core; they do not support the module's Windows
 PowerShell 5.1 minimum. OCI discovery has not been validated with a live OCI
 account. See [Oracle's prerequisites](https://docs.oracle.com/en-us/iaas/Content/API/SDKDocs/powershell.htm).
 
-Discovery and dashboards request the tenancy's full compartment subtree and
-follow compartment pages, subject to the account's permissions. Compute IP
-resolution follows VNIC attachment pages to find the primary interface. The
-configured or explicitly selected region is scanned; other subscribed regions
-are not included automatically. Strict runner pushes remain blocked because
-regional and permission coverage cannot be proven.
+Non-interactive discovery fails rather than exporting partial results when
+compartment or resource enumeration fails. Discovery and dashboards request
+the tenancy's full compartment subtree and follow resource and compartment
+pages, subject to the account's permissions. Compute IP
+resolution follows VNIC attachment pages to find the primary interface.
+Non-interactive and all-region scans fail rather than treating a failed VNIC
+lookup as an instance without an IP. By
+default the configured or selected region is scanned. Select `-Region all`
+or scheduled `-OCIRegion all` to enumerate and scan every ready subscribed
+region; a failed regional scan prevents plan export. OCI permissions can
+still hide resources. Optional cost queries use the selected OCI config, profile
+and region; their compartment scope is based on discovered resources (or the
+tenancy root if none were discovered). Strict runner pushes remain blocked.
 
 ### Step 1 — Optionally save OCI config to vault
 ```powershell
@@ -969,13 +1177,17 @@ profile's config section.
 
 ### Step 3 — Schedule
 ```powershell
-.\Register-DiscoveryScheduledTask.ps1 -Mode Provider -Provider OCI -Target '<tenancy-ocid>' -Action Dashboard -UseSystemVault -SkipVaultPopulate -TriggerType Daily -TimeOfDay '02:00' -RunNow
-.\Register-DiscoveryScheduledTask.ps1 -Mode Runner -RunnerProviders OCI -OCITarget '<tenancy-ocid>' -OCIRegion 'us-ashburn-1' -RunNow
+.\Register-DiscoveryScheduledTask.ps1 -Mode Provider -Provider OCI -Target '<tenancy-ocid>' -OCIRegion 'us-ashburn-1' -Action Dashboard -UsePowerShellCore -UseSystemVault -SkipVaultPopulate -TriggerType Daily -TimeOfDay '02:00' -RunNow
+.\Register-DiscoveryScheduledTask.ps1 -Mode Runner -RunnerProviders OCI -OCITarget '<tenancy-ocid>' -OCIRegion 'us-ashburn-1' -UsePowerShellCore -RunNow
+# Use -OCIRegion all to scan all ready subscribed regions.
 ```
 
-Runner reporting requires `-OCITarget`; `-OCIRegion` is optional. Scheduled
-tasks use Windows PowerShell, so Oracle's current PowerShell Core-only modules
-remain a compatibility blocker for actual scheduled OCI discovery.
+Runner reporting requires `-OCITarget`; `-OCIRegion` is optional in provider and
+runner modes. `-UsePowerShellCore` selects the installed PowerShell 7 executable
+for an OCI-only scheduled task, including `-RunNow`. Install the Oracle modules
+and configure the OCI profile and key file for the task account; SYSTEM must
+be able to read them. Mixed-provider tasks still use Windows PowerShell by
+default and cannot use this switch. OCI remains unverified against a live account.
 
 **Dashboard:** `C:\ProgramData\WhatsUpGoldPS\Output\OCI-Dashboard.html`
 

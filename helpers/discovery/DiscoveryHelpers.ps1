@@ -1952,6 +1952,48 @@ function Get-OCITenancyFromConfig {
     return $tenancy
 }
 
+function ConvertFrom-DiscoverySnmpCredential {
+    [CmdletBinding()]
+    param([Parameter(Mandatory = $true)]$Stored)
+
+    if ($Stored -is [string]) { $Stored = @{ Community = $Stored } }
+    if ($Stored -isnot [hashtable]) { throw 'SNMP vault entry must contain a community or an SNMP settings bundle.' }
+    $version = if ($Stored.ContainsKey('SnmpVersion')) { [string]$Stored.SnmpVersion }
+        elseif ($Stored.ContainsKey('Version')) { [string]$Stored.Version }
+        elseif ($Stored['Username'] -or $Stored['User']) { '3' } else { '2' }
+    if ($version -notin @('1', '2', '3')) { throw "Unsupported SNMP vault version '$version'." }
+    $result = @{
+        SnmpVersion = [int]$version
+        Community = [string]$Stored['Community']
+        Username = if ($Stored['Username']) { [string]$Stored['Username'] } else { [string]$Stored['User'] }
+        Context = [string]$Stored['Context']
+        AuthProtocol = 'None'; AuthPassword = [string]$Stored['AuthPassword']
+        PrivacyProtocol = 'None'; PrivacyPassword = [string]$Stored['PrivacyPassword']
+    }
+    if ($version -ne '3') {
+        if ([string]::IsNullOrWhiteSpace($result.Community)) { throw 'SNMP community is missing from the vault entry.' }
+        return $result
+    }
+    $authMap = @{ '0'='None'; '1'='MD5'; '2'='SHA'; '3'='SHA256'; '4'='SHA384'; '5'='SHA512' }
+    $privMap = @{ '0'='None'; '1'='DES'; '2'='AES128'; '3'='AES192'; '4'='AES256' }
+    $auth = [string]$Stored['AuthProtocol']
+    $priv = [string]$Stored['PrivacyProtocol']
+    if (-not $auth) { $auth = 'None' }
+    if (-not $priv) { $priv = 'None' }
+    if ($authMap.ContainsKey($auth)) { $auth = $authMap[$auth] }
+    if ($privMap.ContainsKey($priv)) { $priv = $privMap[$priv] }
+    if ($auth -notin @('None','MD5','SHA','SHA1','SHA256','SHA384','SHA512')) { throw "Unsupported SNMP authentication protocol '$auth'." }
+    if ($priv -notin @('None','DES','3DES','TripleDES','AES','AES128','AES192','AES256')) { throw "Unsupported SNMP privacy protocol '$priv'." }
+    if ([string]::IsNullOrWhiteSpace($result.Username)) { throw 'SNMPv3 username is missing from the vault entry.' }
+    if ($auth -ne 'None' -and [string]::IsNullOrWhiteSpace($result.AuthPassword)) { throw 'SNMPv3 authentication password is missing from the vault entry.' }
+    if ($priv -ne 'None' -and ($auth -eq 'None' -or [string]::IsNullOrWhiteSpace($result.PrivacyPassword))) {
+        throw 'SNMPv3 privacy requires authentication and a privacy password.'
+    }
+    $result.AuthProtocol = $auth
+    $result.PrivacyProtocol = $priv
+    return $result
+}
+
 function Resolve-DiscoveryCredential {
     <#
     .SYNOPSIS
@@ -2588,18 +2630,9 @@ function ConvertFrom-VaultStored {
             return $Stored
         }
         'SNMPv2' {
-            # Returns hashtable with Version and Community
-            if ($Stored -is [hashtable]) {
-                return @{
-                    Version   = 2
-                    Community = if ($Stored.Community) { $Stored.Community } else { $Stored.Values | Select-Object -First 1 }
-                }
-            }
-            # Plain string = community string
-            if ($Stored -is [string]) {
-                return @{ Version = 2; Community = $Stored }
-            }
-            return $Stored
+            $snmp = ConvertFrom-DiscoverySnmpCredential -Stored $Stored
+            if ($snmp.SnmpVersion -eq 3) { throw 'An SNMPv3 profile cannot be used as an SNMP community credential.' }
+            return @{ Version = $snmp.SnmpVersion; Community = $snmp.Community }
         }
         'SNMPv3' {
             # Returns hashtable with all SNMPv3 fields
@@ -3082,6 +3115,16 @@ function Assert-WUGDiscoveryPushAllowed {
         ($attributes -is [System.Collections.IDictionary] -and $attributes.Contains('LoadMaster.ApiHost')) -or
         ($attributes -and $attributes.PSObject.Properties['LoadMaster.ApiHost'])) {
         throw 'LoadMaster WUG push is unavailable until monitor credentials, device identity, and health-state handling are verified. WUG was not changed.'
+    }
+    if ($Item.ProviderName -eq 'Proxmox' -or
+        ($attributes -is [System.Collections.IDictionary] -and $attributes.Contains('Proxmox.ApiHost')) -or
+        ($attributes -and $attributes.PSObject.Properties['Proxmox.ApiHost'])) {
+        throw 'Proxmox WUG push is disabled until safe credentials and device matching are verified. WUG was not changed.'
+    }
+    if ($Item.ProviderName -eq 'Azure' -or
+        ($attributes -is [System.Collections.IDictionary] -and $attributes.Contains('Azure Subscription ID')) -or
+        ($attributes -and $attributes.PSObject.Properties['Azure Subscription ID'])) {
+        throw 'Azure WUG push is disabled until safe provisioning and poller behavior are verified. WUG was not changed.'
     }
 }
 
@@ -3622,6 +3665,50 @@ function Assert-WUGDiscoveryRestMonitor {
     }
 }
 
+function Assert-WUGDiscoveryPowerShellMonitor {
+    param(
+        [Parameter(Mandatory = $true)][PSCustomObject]$Item,
+        [Parameter(Mandatory = $true)][PSCustomObject]$Monitor,
+        [switch]$VerifyClass
+    )
+
+    if ($Item.MonitorType -ne 'PowerShell' -or $Item.MonitorParams -isnot [hashtable]) {
+        throw "Monitor '$($Item.Name)' does not have a supported PowerShell monitor plan."
+    }
+    if ($Item.ItemType -eq 'ActiveMonitor') {
+        $baseType = 'active'
+        $classId = 'e4378c13-ba30-43bf-a3aa-8e25d5c8dd87'
+        $fields = @{ PowerShellScriptText = 'PowerShell:ScriptText'; PowerShellScriptTimeout = 'PowerShell:ScriptTimeout'; PowerShellScriptImpersonateFlag = 'PowerShell:ScriptImpersonateFlag' }
+        $scriptTypeBag = 'PowerShell:ScriptType'
+        $scriptKey = 'PowerShellScriptText'
+    }
+    elseif ($Item.ItemType -eq 'PerformanceMonitor') {
+        $baseType = 'performance'
+        $classId = '8ea99cce-805f-4dc6-88a6-e83cd59b2353'
+        $fields = @{ ScriptText = 'Script:ScriptText'; ScriptTimeout = 'Script:ScriptTimeout'; ScriptImpersonateFlag = 'Script:ScriptImpersonateFlag' }
+        $scriptTypeBag = 'Script:ScriptType'
+        $scriptKey = 'ScriptText'
+    }
+    else { throw "Monitor '$($Item.Name)' has an unsupported monitor category." }
+    if ($VerifyClass -and ($Monitor.monitorTypeInfo.baseType -ne $baseType -or $Monitor.monitorTypeInfo.classId -ne $classId)) {
+        throw "Monitor '$($Item.Name)' has a different PowerShell monitor class or category."
+    }
+    if (-not $Item.MonitorParams.ContainsKey($scriptKey) -or [string]::IsNullOrWhiteSpace([string]$Item.MonitorParams[$scriptKey])) {
+        throw "Monitor '$($Item.Name)' is missing required parameter '$scriptKey'."
+    }
+    foreach ($key in $fields.Keys) {
+        if (-not $Item.MonitorParams.ContainsKey($key)) { continue }
+        $bags = @($Monitor.propertyBags | Where-Object { $_.name -ceq $fields[$key] })
+        if ($bags.Count -ne 1 -or $null -eq $bags[0].value -or [string]$bags[0].value -cne [string]$Item.MonitorParams[$key]) {
+            throw "Monitor '$($Item.Name)' has a missing or different $($fields[$key]) property."
+        }
+    }
+    $bags = @($Monitor.propertyBags | Where-Object { $_.name -ceq $scriptTypeBag })
+    if ($bags.Count -ne 1 -or [string]$bags[0].value -ne '2') {
+        throw "Monitor '$($Item.Name)' has a missing or different $scriptTypeBag property."
+    }
+}
+
 function Start-WUGDiscovery {
     <#
     .SYNOPSIS
@@ -3940,34 +4027,10 @@ function Start-WUGDiscovery {
                 continue
             }
             if ($item.MonitorType -eq 'PowerShell') {
-                $fields = if ($item.ItemType -eq 'ActiveMonitor') {
-                    @{ PowerShellScriptText = 'PowerShell:ScriptText'; PowerShellScriptTimeout = 'PowerShell:ScriptTimeout'; PowerShellScriptImpersonateFlag = 'PowerShell:ScriptImpersonateFlag' }
-                } else {
-                    @{ ScriptText = 'Script:ScriptText'; ScriptTimeout = 'Script:ScriptTimeout'; ScriptImpersonateFlag = 'Script:ScriptImpersonateFlag' }
-                }
+                Assert-WUGDiscoveryPowerShellMonitor -Item $item -Monitor $map[$name]
+                continue
             }
             else { throw "Unsupported monitor type '$($item.MonitorType)' for '$name'." }
-            $required = if ($item.ItemType -eq 'ActiveMonitor') { @('PowerShellScriptText') } else { @('ScriptText') }
-            foreach ($key in $required) {
-                if (-not $item.MonitorParams.ContainsKey($key) -or [string]::IsNullOrWhiteSpace([string]$item.MonitorParams[$key])) {
-                    throw "Monitor '$name' is missing required parameter '$key'."
-                }
-            }
-            foreach ($key in $fields.Keys) {
-                if (-not $item.MonitorParams.ContainsKey($key) -and $key -ne 'RestApiCustomHeader') { continue }
-                $expected = if ($item.MonitorParams.ContainsKey($key)) { [string]$item.MonitorParams[$key] } else { '' }
-                $bags = @($map[$name].propertyBags | Where-Object { $_.name -eq $fields[$key] })
-                if ($bags.Count -ne 1 -or [string]$bags[0].value -cne $expected) {
-                    throw "Monitor '$name' has a missing or different $($fields[$key]) property; no devices were created or updated."
-                }
-            }
-            if ($item.MonitorType -eq 'PowerShell') {
-                $scriptTypeBag = if ($item.ItemType -eq 'ActiveMonitor') { 'PowerShell:ScriptType' } else { 'Script:ScriptType' }
-                $bags = @($map[$name].propertyBags | Where-Object { $_.name -eq $scriptTypeBag })
-                if ($bags.Count -ne 1 -or [string]$bags[0].value -ne '2') {
-                    throw "Monitor '$name' has a missing or different $scriptTypeBag property; no devices were created or updated."
-                }
-            }
         }
     }
     foreach ($t in $newTargets) {
@@ -4246,6 +4309,123 @@ function Get-WUGMonitorLibraryMap {
 
     Write-Verbose "Read $($map.Count) $Type monitor(s) from the library in $page page(s)."
     return $map
+}
+
+function Get-WUGDiscoveryOwnedDeviceMatches {
+    <#
+    .SYNOPSIS
+        Matches proposed owned devices against the accessible WUG inventory.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)][PSCustomObject[]]$DevicePlan,
+        [Parameter(Mandatory = $true)][string]$AttributeName,
+        [Parameter(Mandatory = $true)][string]$MarkerPrefix
+    )
+
+    if (-not $global:WhatsUpServerBaseURI -or -not (Get-Command -Name Get-WUGAPIResponse -ErrorAction SilentlyContinue)) {
+        throw 'A WUG connection and Get-WUGAPIResponse are required.'
+    }
+    $names = @{}; $markers = @{}
+    foreach ($planned in $DevicePlan) {
+        $name = [string]$planned.WUGName
+        $marker = [string]$planned.OwnershipMarker
+        if ([string]::IsNullOrWhiteSpace([string]$planned.Identity) -or [string]::IsNullOrWhiteSpace($name) -or
+            [string]::IsNullOrWhiteSpace([string]$planned.Address) -or
+            $marker -cnotmatch ('^' + [regex]::Escape($MarkerPrefix) + '[A-Za-z0-9_-]{43}$') -or
+            $names.ContainsKey($name) -or $markers.ContainsKey($marker)) {
+            throw 'The proposed device plan has invalid or duplicate names or ownership markers.'
+        }
+        $names[$name] = $planned
+        $markers[$marker] = $planned
+    }
+
+    function Get-WUGOwnedInventoryPages {
+        param([string]$Uri, [switch]$DeviceList)
+        $items = [System.Collections.Generic.List[object]]::new()
+        $seen = @{}; $pageId = $null
+        do {
+            $pageUri = $Uri
+            if ($pageId) { $pageUri += '&pageId=' + [uri]::EscapeDataString($pageId) }
+            $response = Get-WUGAPIResponse -Uri $pageUri -Method GET -MaxRetries 0 -ErrorAction Stop
+            if (-not $response -or $response.success -eq $false -or
+                @($response.errors | Where-Object { $_ }).Count -or
+                -not $response.PSObject.Properties['data'] -or $null -eq $response.data -or
+                @($response.data.errors | Where-Object { $_ }).Count -or
+                -not $response.paging -or -not $response.paging.PSObject.Properties['size']) {
+                throw 'WUG returned an invalid or failed device inventory response.'
+            }
+            if ($DeviceList) {
+                if (-not $response.data.PSObject.Properties['devices'] -or $response.data.devices -isnot [array]) {
+                    throw 'WUG returned an incomplete device inventory page.'
+                }
+                $page = @($response.data.devices)
+            }
+            else {
+                if ($response.data -isnot [array]) { throw 'WUG returned an invalid device attribute page.' }
+                $page = @($response.data)
+            }
+            $size = 0
+            if (-not [int]::TryParse([string]$response.paging.size, [ref]$size) -or $size -ne $page.Count -or
+                @($page | Where-Object { $null -eq $_ }).Count) {
+                throw 'WUG returned an inconsistent device inventory page.'
+            }
+            foreach ($item in $page) { $items.Add($item) }
+            $pageId = [string]$response.paging.nextPageId
+            if ($pageId) {
+                if ($seen.ContainsKey($pageId) -or $seen.Count -ge 10000) { throw 'WUG device inventory pagination is incomplete or repeated.' }
+                $seen[$pageId] = $true
+            }
+        } while ($pageId)
+        return $items.ToArray()
+    }
+
+    $devices = @(Get-WUGOwnedInventoryPages -Uri "$($global:WhatsUpServerBaseURI)/api/v1/device-groups/-1/devices/-?view=basic&returnHierarchy=true&limit=250" -DeviceList)
+    $ids = @{}; $nameMatches = @{}; $markerMatches = @{}
+    foreach ($device in $devices) {
+        $id = 0
+        if (-not [int]::TryParse([string]$device.id, [ref]$id) -or $id -le 0 -or
+            $ids.ContainsKey([string]$id) -or [string]::IsNullOrWhiteSpace([string]$device.name) -or
+            [string]::IsNullOrWhiteSpace([string]$device.networkAddress)) {
+            throw 'WUG returned an invalid or duplicate device in its accessible inventory.'
+        }
+        $ids[[string]$id] = $true
+        if ($names.ContainsKey([string]$device.name)) {
+            if ($nameMatches.ContainsKey([string]$device.name)) { throw "Duplicate WUG device name '$($device.name)'." }
+            $nameMatches[[string]$device.name] = $device
+        }
+        $attributePath = [uri]::EscapeDataString($AttributeName)
+        $attrs = @(Get-WUGOwnedInventoryPages -Uri "$($global:WhatsUpServerBaseURI)/api/v1/devices/$id/attributes/-?names=$attributePath&limit=250")
+        if ($attrs.Count -gt 1) { throw "WUG device $id has multiple ownership attributes." }
+        if ($attrs.Count -eq 1) {
+            if ($attrs[0].name -cne $AttributeName -or [string]::IsNullOrWhiteSpace([string]$attrs[0].value)) {
+                throw "WUG device $id has an invalid ownership attribute."
+            }
+            $marker = [string]$attrs[0].value
+            if ($markers.ContainsKey($marker)) {
+                if ($markerMatches.ContainsKey($marker)) { throw 'An ownership marker is present on multiple WUG devices.' }
+                if ($marker -cne $markers[$marker].OwnershipMarker) { throw "WUG device $id has a modified ownership marker." }
+                $markerMatches[$marker] = $device
+            }
+        }
+    }
+    $result = [System.Collections.Generic.List[object]]::new()
+    foreach ($planned in $DevicePlan) {
+        $byName = $nameMatches[[string]$planned.WUGName]
+        $byMarker = $markerMatches[[string]$planned.OwnershipMarker]
+        if (($byName -and -not $byMarker) -or ($byMarker -and -not $byName) -or
+            ($byName -and ([string]$byName.id -ne [string]$byMarker.id -or
+                $byName.name -cne $planned.WUGName -or $byName.networkAddress -ine $planned.Address))) {
+            throw "WUG device ownership, name, or address conflicts with '$($planned.Identity)'."
+        }
+        $result.Add([pscustomobject]@{
+            Identity = $planned.Identity; DeviceType = $planned.DeviceType; Address = $planned.Address
+            WUGName = $planned.WUGName; OwnershipMarker = $planned.OwnershipMarker
+            MonitorCount = $planned.Items.Count; Match = if ($byName) { 'Existing' } else { 'NotFound' }
+            DeviceId = if ($byName) { [int]$byName.id } else { $null }
+        })
+    }
+    return $result.ToArray()
 }
 
 function Find-WUGDiscoveryDeviceMatch {
@@ -4619,8 +4799,8 @@ function Write-DiscoveryStats {
 # SIG # Begin signature block
 # MIImiAYJKoZIhvcNAQcCoIImeTCCJnUCAQExDzANBglghkgBZQMEAgEFADB5Bgor
 # BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCAWV1ufdLSH3Xaz
-# /RrNmF4doHA+jH4Jz62sBmMDooWUUqCCH5owggWNMIIEdaADAgECAhAOmxiO+dAt
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCCKJLd9PVU8XhF6
+# d/zDnEaTN1WRW0YfRe9AdKXuZF6qkKCCH5owggWNMIIEdaADAgECAhAOmxiO+dAt
 # 5+/bUOIIQBhaMA0GCSqGSIb3DQEBDAUAMGUxCzAJBgNVBAYTAlVTMRUwEwYDVQQK
 # EwxEaWdpQ2VydCBJbmMxGTAXBgNVBAsTEHd3dy5kaWdpY2VydC5jb20xJDAiBgNV
 # BAMTG0RpZ2lDZXJ0IEFzc3VyZWQgSUQgUm9vdCBDQTAeFw0yMjA4MDEwMDAwMDBa
@@ -4793,34 +4973,34 @@ function Write-DiscoveryStats {
 # Z28gTGltaXRlZDErMCkGA1UEAxMiU2VjdGlnbyBQdWJsaWMgQ29kZSBTaWduaW5n
 # IENBIFIzNgIQB5zg5NEUf4XNOXPPdi036zANBglghkgBZQMEAgEFAKCBhDAYBgor
 # BgEEAYI3AgEMMQowCKACgAChAoAAMBkGCSqGSIb3DQEJAzEMBgorBgEEAYI3AgEE
-# MBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCDl
-# 8D9HxiEZ9zE7gJjD6dizQC3fJ9F3KlCphgH8H0xKKzANBgkqhkiG9w0BAQEFAASC
-# AgA1cdEMvhn14wVXMDY5+UJ0sEqTwRiohTM2NZvfSCDDikAZk0JNPPmopOQMFiix
-# BEjG5JxX5qPtd7jniO3ea38OfQbfPo4GCxf7LtIN5IB/KVvjAHpnTYyNOk4ZhHCC
-# 96mwlubLF2Yk+qa5bZzQOgSGiHOPn/HMCuLUzZmi466nJPJsMW3mAyxBvcjDY7Bw
-# QoPAs5wMmVu/5QHjUnbqg8DsotsgEOZGvwEN296qE7C7XLxFRZ+5WtairUZNk2ys
-# HKZUAUXT0gS8kz0Sh4x1ZMuaWyWpdvYYFrsOMPVDZPbGRff8SrzevCSvQgqUbiG8
-# /WMmeBIiLMzJfnQOns+sqFpOtlCppIPKQEH/NrL6C/VwGgjCti39Jj4i6FEqqPOM
-# wd+bZEQgGLoqGDbi3dHPp0j2cljHnKX1cxbWzboOG1YiT4yu7CPrjQibMjC9HHAP
-# 7ew2mEN7uMy/ofSFQ9dnoHUEzZw7+K5fG9sFGnqdfAl6VXdfpSGDktJUj73zwvg4
-# iFUB1Tau0lhK8aNHOdaiZ0dCPk/cINik68ll98cvORdi2lKPaTJVeRpWWFZQ7kX2
-# /4KsLLLO0tqnUM+eaLt1O9Q5rwgSu7agMdLSwz/khNXgwU8DBhE6Iq2KBRS3XaQu
-# FLUH6kqY9709T6y8CZawMp1X2w7b9vey/JDCpUEN8AuCS6GCAyYwggMiBgkqhkiG
+# MBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCCR
+# VOfinB28piflFFWqglQrsHPPXOCQrDDtMMmfWqFw+TANBgkqhkiG9w0BAQEFAASC
+# AgA5bP6Gqqq5Mrm5k82gH88KevtMAeK3bF5VFrdGVXW4cr41SJptEXhIa2Oq5Dwh
+# +vX290inNMob7WVgCKEQnwqiIQ8eJRr0OKByTK7EogWptGeMnmYvb3chpIpW7g6T
+# 1ELBT5j07vuSAabYylP57Wn4O+7/WPWn4dxjse+cZAzpuKF5RW9WAqX2anR/wBwA
+# xS99JJdq1GvWYlKDJLZ2tQUk6AFMA7SnejsnOZvA9tD1ARi0uBEl0ya0yMr3z4Vr
+# 155oZvif6pPGhsBFXYCjx7IVDFn/fpSwDjYTRvoyDMDytb7ZuWc5bcUeq9ijdVo2
+# 9Jeeyg2IFGAH+2ByFAn8SgXtsHL8YSx7dXSiQK/gFTgqORpd28O9vlaCbTiWjI2i
+# Iuj7aEKeBLlU/vUTpaaD69rYJv2AnYQCFTAQu2v0JRLYcglHWCc0kMCFCLBwbnQ3
+# kmovIgnR74rrUtqok0yXwbA78OLoOutw90Epwb+GP6FYQafaKs/fF62gXWdh6OMz
+# 1lmA/mNGBjW/FtpN9EgKtOL2Z2uAzjfZdyBATpKUzgnl4FZvsBTIbZLvMJoL62jC
+# fllxuKrMmXvLRzQOLWhKj6AgVAd03g6CYVVNiG+gxotzY6hB4SBhDY4iRGQyYmlN
+# w6W55OTbia3NJD1E3Tnm/sNsTfUmkI7eK/6JvfU/86oWa6GCAyYwggMiBgkqhkiG
 # 9w0BCQYxggMTMIIDDwIBATB9MGkxCzAJBgNVBAYTAlVTMRcwFQYDVQQKEw5EaWdp
 # Q2VydCwgSW5jLjFBMD8GA1UEAxM4RGlnaUNlcnQgVHJ1c3RlZCBHNCBUaW1lU3Rh
 # bXBpbmcgUlNBNDA5NiBTSEEyNTYgMjAyNSBDQTECEAhP3DNPfkVO28MPj/mSGDUw
 # DQYJYIZIAWUDBAIBBQCgaTAYBgkqhkiG9w0BCQMxCwYJKoZIhvcNAQcBMBwGCSqG
-# SIb3DQEJBTEPFw0yNjEyMDEwMDA1NThaMC8GCSqGSIb3DQEJBDEiBCD0WZOseUgb
-# nhARCT5rFjfWewEsSY9HvwZDVIuNBFczyjANBgkqhkiG9w0BAQEFAASCAgCFT1lp
-# Ytwm9b4j5ZsNOdnWo2k+kKfZlcUCZ8MkONfoeNHyGNMYuPtom4xT4DRegTH/bhXA
-# P5IvVzWlJeNuYqmOhkojfYUrNHvmOcJXGyPnVtkVEYFUfIOKNWAiSrr7rnAxUH3H
-# 5GqG51lhuCYLiCKWYw3SDcpYwykgMxYIEpJRw+tPQAXNmcno7u9R0h3QfUgHk4Pe
-# 0I0VxW5xnF8BtnypGyA+D7KyioI7K6Ii5aVj6Y5lZkIwJruh0ElfUYtrgpLWbmYE
-# suk/kTbgFkW3+a73TEG8HAyyWKSWt8jDsJFH4PH0JZHh8pY9xC9p+20gddZmbxhe
-# NXpGptIP3xNMvsbpCP7ebhyeW5nivAMIaOnXW4r67Fra0W9O/rY6LfVRS9o1Heux
-# OfH048pks7xd6VfNmPuRCVULJy2nff2FvHJVoWhamDN85f592IsLmSGPN7NFt6QN
-# PjL6uml9oefW6O3Z6unAcLre+PZGbDP+7SY4dsiOssO5BIMnJmu+fCXRCz5jf2vx
-# OSnmrCiLzsftCc9ZqyBfvsyJZBpZ/iMqphLZ6I30x84RE9/44W3p2sk5dLmj6L+y
-# khy1Ubc+ymbQSLzb+SMtQJmnL3CEhQii0958a43ZVA+L0u1ZtsR3GsqBxpHivs1H
-# T3thex5NRKaoYNFTlULY9VsqBq3RDX8sVquGag==
+# SIb3DQEJBTEPFw0yNjEyMDEyMzIxMjZaMC8GCSqGSIb3DQEJBDEiBCBE3Zr0T8j0
+# S8Vy3LBjq4fmw+51KezU+Ax5tMYrGdS16DANBgkqhkiG9w0BAQEFAASCAgAXP6kT
+# hnE3nFk0Gxc/pv9N99UWxHs4My0/yVwAdjOBlxVRJXKwNNIV9z2SsQ4RMUiEj7iM
+# O64laK39I9kaa/HNMhcvn4aDGw3iwUtAcAA3bnUJWWfuSfFK87QJ/qTQ6MnRbkG+
+# vHYvT5FPVTOEqluKR8QTlzOtbysU2NIq/nU5eA7Fp4Q/t2zIezPUH4FgV6BVsjs7
+# ekjbQ2MT5MIKA3V1C8yYdoB4IcfQpI7MQltxh0xJvcetDsq3vJ/EXPL5rvi/QG2e
+# d3JD4Yfw6Cr3GzQS70bPx9//IhFv9NfcZNbHnQkMoW2fVWTRJS8VlpI+KG5Sd1VB
+# PLoA3z9kyvO2SD1COdwNQF9NL9fXqFWPU3L0z2+VyXRonaUYt57Hh3BeYg/cZ+yg
+# R7ESEogGNvuDu7SUkyljf1cFZSCv/63nIc8F5XrqSRZwWR9ffF3R7GcX/yR4xLBd
+# IMTxjFpzAFW8cfESfCXbGkwUvTmhlFss6glYLvQWRx9HMgvseDUe9OaIyUCmFQb4
+# Vg2TJLypjSsOsCyXCnOwVJ3Rn9d+ex8UXQH29FeqZ38EZPm7/wjOhk7E0yhsuQDK
+# 185BOwku2dmUvuK5HjuRZmAzf7Li6K9MGg/dzaCUhkklRf1S8QZvQl8IBA9prUzy
+# o1jnrvBtRomMhPS//lZt8vfwNWK4fxrk1uoExQ==
 # SIG # End signature block

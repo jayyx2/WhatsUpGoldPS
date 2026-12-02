@@ -58,6 +58,36 @@ function Connect-OCIProfile {
     }
 }
 
+function Get-OCISubscribedRegions {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$TenancyId,
+        [string]$ConfigFile,
+        [string]$Profile
+    )
+
+    $splat = @{ TenancyId = $TenancyId; FullResponse = $true; ErrorAction = 'Stop' }
+    if ($ConfigFile) { $splat.ConfigFile = $ConfigFile }
+    if ($Profile) { $splat.Profile = $Profile }
+    $response = Get-OCIIdentityRegionSubscriptionsList @splat
+    if (-not $response -or -not $response.PSObject.Properties['Items'] -or $null -eq $response.Items) {
+        throw 'OCI returned an invalid region subscription response.'
+    }
+    $regions = [System.Collections.Generic.List[string]]::new()
+    $seen = @{}
+    foreach ($subscription in $response.Items) {
+        $name = [string]$subscription.RegionName
+        if ($name -cnotmatch '^[a-z0-9]+(?:-[a-z0-9]+)+$' -or
+            [string]$subscription.Status -ne 'READY' -or $seen.ContainsKey($name)) {
+            throw 'OCI returned an invalid, duplicate, or non-ready region subscription.'
+        }
+        $seen[$name] = $true
+        $regions.Add($name)
+    }
+    if (-not $regions.Count) { throw 'OCI returned no ready region subscriptions.' }
+    return $regions.ToArray()
+}
+
 function Get-OCICompartments {
     <#
     .SYNOPSIS
@@ -92,20 +122,7 @@ function Get-OCICompartments {
     if ($Profile) { $splat["Profile"] = $Profile }
     if ($Region) { $splat["Region"] = $Region }
 
-    $allItems = @()
-    $seenPages = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
-    do {
-        $response = Get-OCIIdentityCompartmentsList @splat
-        if (-not $response -or -not $response.PSObject.Properties['Items']) {
-            throw 'OCI returned an invalid compartment page.'
-        }
-        $allItems += $response.Items
-        $nextPage = [string]$response.OpcNextPage
-        if ($nextPage) {
-            if (-not $seenPages.Add($nextPage)) { throw 'OCI compartment pagination repeated a page token.' }
-            $splat["Page"] = $nextPage
-        }
-    } while ($nextPage)
+    $allItems = @(Get-OCIListPages -CommandName 'Get-OCIIdentityCompartmentsList' -Parameters $splat)
 
     foreach ($c in $allItems) {
         if ("$($c.LifecycleState)" -ne "ACTIVE") { continue }
@@ -117,6 +134,29 @@ function Get-OCICompartments {
             TimeCreated    = if ($c.TimeCreated) { "$($c.TimeCreated.ToString('yyyy-MM-dd HH:mm:ss'))" } else { "N/A" }
         }
     }
+}
+
+function Get-OCIListPages {
+    param([string]$CommandName, [hashtable]$Parameters)
+
+    $items = [System.Collections.Generic.List[object]]::new()
+    $seenPages = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    do {
+        $response = & $CommandName @Parameters
+        if (-not $response -or -not $response.PSObject.Properties['Items'] -or $null -eq $response.Items) {
+            throw "OCI returned an invalid page from $CommandName."
+        }
+        foreach ($item in $response.Items) {
+            if ($null -eq $item) { throw "OCI returned a null item from $CommandName." }
+            $items.Add($item)
+        }
+        $nextPage = [string]$response.OpcNextPage
+        if ($nextPage) {
+            if (-not $seenPages.Add($nextPage)) { throw "OCI pagination repeated a page token from $CommandName." }
+            $Parameters['Page'] = $nextPage
+        }
+    } while ($nextPage)
+    return $items.ToArray()
 }
 
 function Get-OCIComputeInstances {
@@ -134,6 +174,8 @@ function Get-OCIComputeInstances {
         Path to the OCI config file.
     .PARAMETER Profile
         The profile name in the config file.
+    .PARAMETER RequireCompleteInventory
+        Reject failed or incomplete VNIC resolution rather than returning unknown addresses.
     .EXAMPLE
         Get-OCIComputeInstances -CompartmentId "ocid1.compartment.oc1..aaaaaaaexample"
         Returns all compute instances in the specified compartment.
@@ -148,7 +190,8 @@ function Get-OCIComputeInstances {
         [Parameter(Mandatory)][string]$CompartmentId,
         [string]$Region,
         [string]$ConfigFile,
-        [string]$Profile
+        [string]$Profile,
+        [switch]$RequireCompleteInventory
     )
 
     $splat = @{ CompartmentId = $CompartmentId; ErrorAction = "Stop"; FullResponse = $true }
@@ -156,15 +199,9 @@ function Get-OCIComputeInstances {
     if ($ConfigFile) { $splat["ConfigFile"] = $ConfigFile }
     if ($Profile) { $splat["Profile"] = $Profile }
 
-    $allItems = @()
-    $response = Get-OCIComputeInstancesList @splat
-    $allItems += $response.Items
-    while ($response.OpcNextPage) {
-        $splat["Page"] = $response.OpcNextPage
-        $response = Get-OCIComputeInstancesList @splat
-        $allItems += $response.Items
-    }
+    $allItems = @(Get-OCIListPages -CommandName 'Get-OCIComputeInstancesList' -Parameters $splat)
 
+    $results = [System.Collections.Generic.List[object]]::new()
     foreach ($inst in $allItems) {
         $publicIP  = "N/A"
         $privateIP = "N/A"
@@ -184,13 +221,19 @@ function Get-OCIComputeInstances {
             $vnicSplat['FullResponse'] = $true
             $seenPages = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
             $foundPrimary = $false
+            $hasAttachedVnic = $false
             do {
                 $vnicAttachments = Get-OCIComputeVnicAttachmentsList @vnicSplat
-                if (-not $vnicAttachments -or -not $vnicAttachments.PSObject.Properties['Items']) {
+                if (-not $vnicAttachments -or -not $vnicAttachments.PSObject.Properties['Items'] -or $null -eq $vnicAttachments.Items) {
                     throw 'OCI returned an invalid VNIC attachment page.'
                 }
                 foreach ($att in $vnicAttachments.Items) {
+                    if ($null -eq $att -or -not $att.PSObject.Properties['LifecycleState'] -or -not $att.LifecycleState) {
+                        throw 'OCI returned an invalid VNIC attachment.'
+                    }
                     if ("$($att.LifecycleState)" -ne "ATTACHED") { continue }
+                    $hasAttachedVnic = $true
+                    if (-not $att.VnicId) { throw 'OCI returned an attached VNIC without an ID.' }
 
                     $vnicGetSplat = @{ VnicId = $att.VnicId; ErrorAction = "Stop" }
                     if ($Region) { $vnicGetSplat["Region"] = $Region }
@@ -198,11 +241,16 @@ function Get-OCIComputeInstances {
                     if ($Profile) { $vnicGetSplat["Profile"] = $Profile }
 
                     $vnic = Get-OCIVirtualNetworkVnic @vnicGetSplat
-                    $publicIP  = if ($vnic.PublicIp) { "$($vnic.PublicIp)" } else { "N/A" }
-                    $privateIP = if ($vnic.PrivateIp) { "$($vnic.PrivateIp)" } else { "N/A" }
-                    $vnicName = if ($vnic.DisplayName) { "$($vnic.DisplayName)" } else { "N/A" }
-
-                    if ($vnic.IsPrimary) { $foundPrimary = $true; break }
+                    if (-not $vnic -or -not $vnic.PSObject.Properties['IsPrimary'] -or $vnic.IsPrimary -isnot [bool]) {
+                        throw 'OCI returned an invalid VNIC.'
+                    }
+                    if ($vnic.IsPrimary) {
+                        $publicIP  = if ($vnic.PublicIp) { "$($vnic.PublicIp)" } else { "N/A" }
+                        $privateIP = if ($vnic.PrivateIp) { "$($vnic.PrivateIp)" } else { "N/A" }
+                        $vnicName = if ($vnic.DisplayName) { "$($vnic.DisplayName)" } else { "N/A" }
+                        $foundPrimary = $true
+                        break
+                    }
                 }
                 $nextPage = [string]$vnicAttachments.OpcNextPage
                 if (-not $foundPrimary -and $nextPage) {
@@ -210,9 +258,11 @@ function Get-OCIComputeInstances {
                     $vnicSplat['Page'] = $nextPage
                 }
             } while (-not $foundPrimary -and $nextPage)
+            if ($hasAttachedVnic -and -not $foundPrimary) { throw 'OCI returned attached VNICs without a primary VNIC.' }
         }
         catch {
             $publicIP = "N/A"; $privateIP = "N/A"; $vnicName = "N/A"
+            if ($RequireCompleteInventory) { throw "Could not resolve VNIC for $($inst.DisplayName): $($_.Exception.Message)" }
             Write-Warning "Could not resolve VNIC for $($inst.DisplayName): $($_.Exception.Message)"
         }
 
@@ -221,7 +271,7 @@ function Get-OCIComputeInstances {
             ($inst.FreeformTags.GetEnumerator() | ForEach-Object { "$($_.Key)=$($_.Value)" }) -join "; "
         } else { "" }
 
-        [PSCustomObject]@{
+        $results.Add([PSCustomObject]@{
             Name               = if ($inst.DisplayName) { "$($inst.DisplayName)" } else { "$($inst.Id)" }
             InstanceId         = "$($inst.Id)"
             Shape              = "$($inst.Shape)"
@@ -236,8 +286,9 @@ function Get-OCIComputeInstances {
             ImageId            = if ($inst.ImageId) { "$($inst.ImageId)" } else { "N/A" }
             TimeCreated        = if ($inst.TimeCreated) { "$($inst.TimeCreated.ToString('yyyy-MM-dd HH:mm:ss'))" } else { "N/A" }
             Tags               = $tags
-        }
+        })
     }
+    return $results.ToArray()
 }
 
 function Get-OCIDBSystems {
@@ -273,14 +324,7 @@ function Get-OCIDBSystems {
     if ($ConfigFile) { $splat["ConfigFile"] = $ConfigFile }
     if ($Profile) { $splat["Profile"] = $Profile }
 
-    $allItems = @()
-    $response = Get-OCIDatabaseDbSystemsList @splat
-    $allItems += $response.Items
-    while ($response.OpcNextPage) {
-        $splat["Page"] = $response.OpcNextPage
-        $response = Get-OCIDatabaseDbSystemsList @splat
-        $allItems += $response.Items
-    }
+    $allItems = @(Get-OCIListPages -CommandName 'Get-OCIDatabaseDbSystemsList' -Parameters $splat)
 
     foreach ($db in $allItems) {
         # Attempt DNS resolution for node IP
@@ -354,14 +398,7 @@ function Get-OCIAutonomousDatabases {
     if ($ConfigFile) { $splat["ConfigFile"] = $ConfigFile }
     if ($Profile) { $splat["Profile"] = $Profile }
 
-    $allItems = @()
-    $response = Get-OCIDatabaseAutonomousDatabasesList @splat
-    $allItems += $response.Items
-    while ($response.OpcNextPage) {
-        $splat["Page"] = $response.OpcNextPage
-        $response = Get-OCIDatabaseAutonomousDatabasesList @splat
-        $allItems += $response.Items
-    }
+    $allItems = @(Get-OCIListPages -CommandName 'Get-OCIDatabaseAutonomousDatabasesList' -Parameters $splat)
 
     foreach ($adb in $allItems) {
         $privateEndpointIp = if ($adb.PrivateEndpointIp) { "$($adb.PrivateEndpointIp)" } else { "N/A" }
@@ -417,14 +454,7 @@ function Get-OCILoadBalancers {
     if ($ConfigFile) { $splat["ConfigFile"] = $ConfigFile }
     if ($Profile) { $splat["Profile"] = $Profile }
 
-    $allItems = @()
-    $response = Get-OCILoadbalancerLoadBalancersList @splat
-    $allItems += $response.Items
-    while ($response.OpcNextPage) {
-        $splat["Page"] = $response.OpcNextPage
-        $response = Get-OCILoadbalancerLoadBalancersList @splat
-        $allItems += $response.Items
-    }
+    $allItems = @(Get-OCIListPages -CommandName 'Get-OCILoadbalancerLoadBalancersList' -Parameters $splat)
 
     foreach ($lb in $allItems) {
         # IP addresses
@@ -910,8 +940,8 @@ function Export-OCIDashboardHtml {
 # SIG # Begin signature block
 # MIImiAYJKoZIhvcNAQcCoIImeTCCJnUCAQExDzANBglghkgBZQMEAgEFADB5Bgor
 # BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCADTs1qtZt3De0k
-# QmSu1u3InrkU68FFvS0d1KBELW5FXqCCH5owggWNMIIEdaADAgECAhAOmxiO+dAt
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCB3Jbneu9QCSDhz
+# GejOopXMsU5MmseSZEmK9EhdkhpewqCCH5owggWNMIIEdaADAgECAhAOmxiO+dAt
 # 5+/bUOIIQBhaMA0GCSqGSIb3DQEBDAUAMGUxCzAJBgNVBAYTAlVTMRUwEwYDVQQK
 # EwxEaWdpQ2VydCBJbmMxGTAXBgNVBAsTEHd3dy5kaWdpY2VydC5jb20xJDAiBgNV
 # BAMTG0RpZ2lDZXJ0IEFzc3VyZWQgSUQgUm9vdCBDQTAeFw0yMjA4MDEwMDAwMDBa
@@ -1084,34 +1114,34 @@ function Export-OCIDashboardHtml {
 # Z28gTGltaXRlZDErMCkGA1UEAxMiU2VjdGlnbyBQdWJsaWMgQ29kZSBTaWduaW5n
 # IENBIFIzNgIQB5zg5NEUf4XNOXPPdi036zANBglghkgBZQMEAgEFAKCBhDAYBgor
 # BgEEAYI3AgEMMQowCKACgAChAoAAMBkGCSqGSIb3DQEJAzEMBgorBgEEAYI3AgEE
-# MBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCBt
-# rjDxZ+4l6oTZcE8qUABRNl/xbrvhMLps/vjQXs/EnjANBgkqhkiG9w0BAQEFAASC
-# AgAtIhvJMP9bIxhpC96ideSv+fpUztOPMJuHZESlSiDVlue2YTVwFdbvUmMFfRu1
-# lGaC7uXhngsiWIhImnH5Gp/X080h6FRnfZyT/WGobeMg3xOxmfwo7xJQp12FYQXX
-# uqkQPfamZ3IaXKfHEFbhlu8s5i0DPDdq3w7f0anwnGx9EH9YGM5v2fYmlIGAt61n
-# 2qwPRb2ipjn0Oz3DDYM/uHMC1mpjm5icOBgQ5Bl6h81KYqEKCMnA+EEtO3OUCwWg
-# mLJqqFp5tuYoponDBunYqFzeglwfapfTluaxgsWfm9htN4biGg+u3eGWri0B+unh
-# kOroPqkhpOMUnOMoHm5u++v9zhRp0vFYovwWMfarsCL0kHoNaL8h3MXuIb1A8E+V
-# hgcDMov23TQZLuT0Ly2oI7zTT6tkmVDbTW9D540dB0iG2kiFg1xWst++IdbvXfQf
-# lhEvDTySMVUri6U7mI0hwoaUfyo1qsP2qm63sR29r7u1SNvN/ct8SKo9mEY6iWcI
-# GHvLMhuNmKwpFWdbEs3yJVvo7p8WXLEhuUWoyyDesm8CEGhfTLHm+BMD/psujnC0
-# hIcSLjLos8pHNarH9++Wk2QYlPOysBGoFpJTcIf8W/g2Latm3tfZyJezoKahbtGh
-# +k6ds+MAicgjmH3Xv13Jjgb7yYAOBedbiyipsvR76MyVLqGCAyYwggMiBgkqhkiG
+# MBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCCZ
+# akTeTjHjzID4sUy5IiDFmpefhvaGM4Y1iEfD8xbZSjANBgkqhkiG9w0BAQEFAASC
+# AgC3Qef3kOaPuPlqwGVcy2tygg8S4oowRkn4EA4f+QANHKJc7N2kAMie6Zt8vbss
+# NNbi+8aROqrNFD27lYVD7pgOTYMDjl44kwb0hVLYygGB9RHIjLzscc4MoTfQqjG/
+# DJM6/xNBfCgGTFI0I7b3q17/4ztEB6P/0ciWHKtVZ4El8JcT4WV0d0kdKHSupZQX
+# kAm2mDR0pU5mHVKFjL56vhG44cDGSlt3/1lIAgZq8xHvf4EXw7wfsF025ShdQJI8
+# +AMu1MBCbefQwN2AZy6hMB7PckFoOByWLXQDpdpq7g+YCqgU9WWcbgiXuCLGAdFN
+# uRQvLhNnC8sdnZnlljOkVf/eLiq+o2VY7w1UVt/g3RPoEstFLtkPIHmHCnBvJzwp
+# UFRBAY6XP67l2iPx8scy07/w6ltp9wpa7PwkXaWrQzlF4Nfupb2ixP9MNa5/EzA1
+# 7dMaUXM/f4BOVwbHoC0K+KtWFrMu+8U0JsP0UhZ8+AniKFPPeFUhXQ61Ee4auZTO
+# N7CchdO5vstnBoWL+0QLHnPVumYCOvPLh9MlnVfdFs0TlSZiMMg3hJuPOUs9hUX0
+# gmuRzlF7MKeqS/4C6WvubOqcDKaKBxRJAgp+EJxjdg4kVZjzNAmxIJgTVJpSY9D+
+# H98VYvCH/78DcWNU0KvWW6pde0piUmT6OvbjmB1M/oEWCqGCAyYwggMiBgkqhkiG
 # 9w0BCQYxggMTMIIDDwIBATB9MGkxCzAJBgNVBAYTAlVTMRcwFQYDVQQKEw5EaWdp
 # Q2VydCwgSW5jLjFBMD8GA1UEAxM4RGlnaUNlcnQgVHJ1c3RlZCBHNCBUaW1lU3Rh
 # bXBpbmcgUlNBNDA5NiBTSEEyNTYgMjAyNSBDQTECEAhP3DNPfkVO28MPj/mSGDUw
 # DQYJYIZIAWUDBAIBBQCgaTAYBgkqhkiG9w0BCQMxCwYJKoZIhvcNAQcBMBwGCSqG
-# SIb3DQEJBTEPFw0yNjExMzAyMzMwNTBaMC8GCSqGSIb3DQEJBDEiBCBpsg0rz4fe
-# T9thhEqOtnJfwyU2zAM9HEY5hElKPOAy4TANBgkqhkiG9w0BAQEFAASCAgCXsO8S
-# 2snxyniD1wDZ0B8mEfEKph+LX1xv4RgyTe9i1M3gmAHb4Ojb4rbGbaHhXxjBw9q9
-# /dkCZ8N3Acdg3CaERLbWlKqqZHbTpzNboh0yzQFKa8qVqxg5HNFvF+tCImyUQi4l
-# rWh7feXwXyGa+ngH7ejgkpf9Tn+G5eA6jNCtxPy2hC1heNnGdZjS6tejGToqdo5u
-# YbURgWug4i6Y+1RUtWlb7+WiZLgSBOsxnF7JvIrxiwsnCINiC2+HKMcS6jcCpMFK
-# LxaBhoAWTgUzW87XMwk3882zsfywd2vZtu8/O++0fYseAHvKkj1RV4OxYC1fg2sJ
-# utQNf3Q5bZq6L0wvDHGG6XesZvfB0bEVHcXsIN5ILNml/01dBvzJxwz54I7EfsOV
-# loNigEsPH/fAczmr9d3JFIc67MqMK1MYJOW8EoMx91rm/DsoGxLWeRaIXL+6nqQQ
-# w6oQ64MMQn2+QtcYbUXEE0OHlHcKFCVt40s8PjCwLAN4VLRmOb7Lkjr5MKExZ4kE
-# WxbC7DO3VTNPEjlzDbJrC7f6Ig+eyFrSDF0lOWoDqJkEGRHCEP5qcRc+Za1HDjy6
-# 7+b+XNCN+/PcF2E9+yy337htVQJReBE97rWGtPYWIv70pCFoFSSKN7FHgDy15FhP
-# ENHLxFH3ND/sPKqf4iOQJpVpctkuGQon59vcMA==
+# SIb3DQEJBTEPFw0yNjEyMDEyMDM1NDBaMC8GCSqGSIb3DQEJBDEiBCApf7XtGyJ4
+# 52Hblm0a1+x0LCnouG+Qzszv568uuCgenDANBgkqhkiG9w0BAQEFAASCAgBj2NPJ
+# VsThr8/RkPFKRe6z53J3CoFcXLwXwn5wnNsPVY0xaNlK4he9cupob2DHB6RXIhcL
+# BJy/no6WxiLdm4+suR0U9jmUtBEuaUoXcqmJwcVLFsDSP8MSjHrN290k3MM0BAA9
+# Ka483IW23++i92M7dCn1n94c1v09pB+JCk7CquE7bwOzKTr8dgSprPMb9SAAZmYq
+# /aBH5w+HkmKrsVtBRCQJRIKGGLPBtCQIciriNFJdPUk9BMuD9kxoDlrQggcpLVf0
+# 1hTJ9zOrixdzlQM6X38xrWPVRArnReMl1n+hEY0khwNeP1OTfHmHo1W4y5cuo1zd
+# 5H5Et6n8b+/TSMn0myAsyzpwGSFyB1FyOwAvqbJaS+HyfjeOid0bFxK7L4aFIXUB
+# 5QJJTfYeCdQGAMHy2drzknoS6jQilcr1U9kEzY86oJhgiD9/dfHa7QlS5m52DuU5
+# JQkr38669FEXB9yyKOQh/egqNdPbX2VDcd/1ig+m5zbFTnNLRCS/qKGcisM8aKyb
+# INu7Iq/EQU3bnXBFibBMPHU9WfVBr1t+uPkcWYIfeooRQHfrERhmhvs18zjdjTJu
+# WLv5KypVj+9ZFMKVDspllbEFwgwlhNeUt7Lf6ifdNurLJVmxwkLzNAjmFsAUFRNu
+# 1cB7F3z9snThcJfNPlq6azId3jyGbNlfOpEQDA==
 # SIG # End signature block

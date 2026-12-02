@@ -82,6 +82,9 @@
 .PARAMETER PlanOutputPath
     Optional CLIXML monitor plan for the discovery runner.
 
+.PARAMETER CollectCredentialsOnly
+    Resolve and save missing SNMP credentials without running discovery.
+
 .PARAMETER NonInteractive
     Suppress prompts. Requires direct SNMP parameters or a saved vault bundle.
 
@@ -128,6 +131,7 @@ param(
 
     [int]$Retries = 1,
 
+    [Alias('SnmpProfile')]
     [string]$VaultName = 'CUCM.Snmp',
 
     [string]$WUGServer,
@@ -142,6 +146,8 @@ param(
     [string]$OutputPath,
 
     [string]$PlanOutputPath,
+
+    [switch]$CollectCredentialsOnly,
 
     [switch]$SkipDashboardDeployment,
 
@@ -286,25 +292,20 @@ function Get-CUCMResolvedSnmpSettings {
     $saved = $null
     if ($VaultName) {
         try {
-            $saved = Get-DiscoveryCredential -Name $VaultName -ErrorAction SilentlyContinue
+            $saved = Get-DiscoveryCredential -Name $VaultName -ErrorAction Stop
         }
         catch {
-            $saved = $null
+            if ($_.Exception.Message -ne "Credential '$VaultName' not found in vault.") { throw }
         }
     }
 
     if ($saved) {
+        $saved = ConvertFrom-DiscoverySnmpCredential -Stored $saved
         $savedVersion = if ($saved.ContainsKey('SnmpVersion')) { [string]$saved['SnmpVersion'] } else { '2' }
         $savedAuth = if ($savedVersion -eq '3') { 'SNMP v3' } else { "SNMP v$savedVersion" }
 
-        # Auto-reset if caller explicitly requested a different SNMP version
         if ($script:InputSnmpVersionSpecified -and [int]$savedVersion -ne [int]$SnmpVersion) {
-            $requestedAuth = if ($SnmpVersion -eq 3) { 'SNMP v3' } else { "SNMP v$SnmpVersion" }
-            Write-Host "  Vault: $VaultName" -ForegroundColor DarkGray
-            Write-Host "  Found: $savedAuth settings (switching to $requestedAuth)" -ForegroundColor Yellow
-            Write-Host '  Removing old credential...' -ForegroundColor Yellow
-            Remove-DiscoveryCredential -Name $VaultName -Confirm:$false -ErrorAction SilentlyContinue
-            $saved = $null
+            throw "Vault credential '$VaultName' contains $savedAuth settings, not SNMP v$SnmpVersion. Select a different vault name; the existing credential was not changed."
         }
         elseif ($NonInteractive -or $Action) {
             Write-Host "  Vault: $VaultName" -ForegroundColor DarkGray
@@ -379,6 +380,7 @@ function Get-CUCMResolvedSnmpSettings {
         }
         $communitySecure = Read-Host -AsSecureString -Prompt 'SNMP read community'
         $resolvedCommunity = ConvertTo-CUCMPlainText $communitySecure
+        if ([string]::IsNullOrWhiteSpace($resolvedCommunity)) { throw 'SNMP community is required.' }
     }
 
     if ($resolvedVersion -eq 3) {
@@ -387,6 +389,7 @@ function Get-CUCMResolvedSnmpSettings {
                 throw 'SNMP v3 username is required for non-interactive discovery.'
             }
             $resolvedUsername = Read-Host -Prompt 'SNMP v3 username'
+            if ([string]::IsNullOrWhiteSpace($resolvedUsername)) { throw 'SNMP v3 username is required.' }
         }
 
         # Prompt for auth protocol if not explicitly specified and no vault value
@@ -408,11 +411,12 @@ function Get-CUCMResolvedSnmpSettings {
             }
         }
 
-        if ($resolvedAuthProtocol -gt 0 -and [string]::IsNullOrWhiteSpace($resolvedAuthPassword)) {
+        if ($resolvedAuthProtocol -notin @('None', '0', '') -and [string]::IsNullOrWhiteSpace($resolvedAuthPassword)) {
             if ($NonInteractive) {
                 throw 'SNMP v3 auth password is required when SnmpAuthProtocol is set.'
             }
             $resolvedAuthPassword = ConvertTo-CUCMPlainText (Read-Host -AsSecureString -Prompt 'SNMP v3 auth password')
+            if ([string]::IsNullOrWhiteSpace($resolvedAuthPassword)) { throw 'SNMP v3 auth password is required.' }
         }
 
         # Prompt for privacy protocol if not explicitly specified and no vault value
@@ -432,11 +436,15 @@ function Get-CUCMResolvedSnmpSettings {
             }
         }
 
-        if ($resolvedPrivacyProtocol -gt 0 -and [string]::IsNullOrWhiteSpace($resolvedPrivacyPassword)) {
+        if ($resolvedPrivacyProtocol -notin @('None', '0', '') -and [string]::IsNullOrWhiteSpace($resolvedPrivacyPassword)) {
             if ($NonInteractive) {
                 throw 'SNMP v3 privacy password is required when SnmpPrivacyProtocol is set.'
             }
             $resolvedPrivacyPassword = ConvertTo-CUCMPlainText (Read-Host -AsSecureString -Prompt 'SNMP v3 privacy password')
+            if ([string]::IsNullOrWhiteSpace($resolvedPrivacyPassword)) { throw 'SNMP v3 privacy password is required.' }
+        }
+        if ($resolvedAuthProtocol -in @('None', '0', '') -and $resolvedPrivacyProtocol -notin @('None', '0', '')) {
+            throw 'SNMPv3 privacy requires authentication.'
         }
     }
     else {
@@ -468,7 +476,7 @@ function Get-CUCMResolvedSnmpSettings {
         Write-Verbose "[SNMP v3] Username: $(if([string]::IsNullOrWhiteSpace($resolvedUsername)) { '(empty)' } else { $resolvedUsername })  Context: $(if([string]::IsNullOrWhiteSpace($resolvedContext)) { '(empty)' } else { $resolvedContext })  AuthProtocol: $resolvedAuthProtocol  PrivacyProtocol: $resolvedPrivacyProtocol"
     }
 
-    if (-not $NonInteractive -and $VaultName) {
+    if (-not $NonInteractive -and $VaultName -and -not $saved) {
         $fields = [ordered]@{
             SnmpVersion = ConvertTo-CUCMSecureString -Value ([string]$settings.SnmpVersion)
         }
@@ -783,6 +791,11 @@ catch {
 $dynDashPath = Join-Path (Split-Path $scriptDir -Parent) 'reports\Export-DynamicDashboardHtml.ps1'
 if (Test-Path $dynDashPath) { . $dynDashPath }
 
+if ($CollectCredentialsOnly) {
+    if (-not (Get-CUCMResolvedSnmpSettings)) { throw 'No CUCM SNMP credentials were supplied.' }
+    return
+}
+
 # Prompt for targets interactively if none provided
 if (-not $Target -and -not $NonInteractive) {
     Write-Host 'Enter CUCM IP address(es) or hostname(s) to discover.' -ForegroundColor Yellow
@@ -1026,8 +1039,8 @@ foreach ($currentChoice in $actionsToRun) {
 # SIG # Begin signature block
 # MIImiAYJKoZIhvcNAQcCoIImeTCCJnUCAQExDzANBglghkgBZQMEAgEFADB5Bgor
 # BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCC2EtBahQsu2C1I
-# aeYhxicr1J1F8TfmLgilB/MFKVNQAKCCH5owggWNMIIEdaADAgECAhAOmxiO+dAt
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCD6aPoawJkzITkV
+# 0p8YigDo05O6P/zDC2efSl8ejXihKKCCH5owggWNMIIEdaADAgECAhAOmxiO+dAt
 # 5+/bUOIIQBhaMA0GCSqGSIb3DQEBDAUAMGUxCzAJBgNVBAYTAlVTMRUwEwYDVQQK
 # EwxEaWdpQ2VydCBJbmMxGTAXBgNVBAsTEHd3dy5kaWdpY2VydC5jb20xJDAiBgNV
 # BAMTG0RpZ2lDZXJ0IEFzc3VyZWQgSUQgUm9vdCBDQTAeFw0yMjA4MDEwMDAwMDBa
@@ -1200,34 +1213,34 @@ foreach ($currentChoice in $actionsToRun) {
 # Z28gTGltaXRlZDErMCkGA1UEAxMiU2VjdGlnbyBQdWJsaWMgQ29kZSBTaWduaW5n
 # IENBIFIzNgIQB5zg5NEUf4XNOXPPdi036zANBglghkgBZQMEAgEFAKCBhDAYBgor
 # BgEEAYI3AgEMMQowCKACgAChAoAAMBkGCSqGSIb3DQEJAzEMBgorBgEEAYI3AgEE
-# MBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCC4
-# u3CUmNklni/25mmDLPVN3ZpbMfbtPlBv8N5+hbwRYjANBgkqhkiG9w0BAQEFAASC
-# AgBNIMMsutWe8v57/JBV3rFzutR8mZ6b5+gVagyX62S9KIz+G4o7qsmxBLjObzui
-# flbtcfLmHstrKZTLmYm6Dg6Ajo+NrgN5d0jptBjuKsnyY4MxDYrn7dKdmo/+LW8F
-# Z5UVS6/DzOpBnlpWdTfrOixE5SXB0Flpxz5PEjdXqhosbkohgMb1zmjFDEUQL6PD
-# bKNXnm9zXWoHRpMaBJJLfyVauQ8FGAqsL+951y1Nt1Y0hqcfSW9HSkWLEgpn5NNu
-# vOENqa+m8xRV0nGq6ovahf+AD9uuwPRG4gnzPRjVo09gMO2N7rCJsQXbL/3irAeI
-# mI7YAOkXdrPhiH9ROiORHILsVbtSvGJL6UIR4f2geFBO0xa6NRNKuS0/0Ccnhgdj
-# hL13Zkh+fKhbNEMfsrIw/GmDSAXjhOAvBU7kxJ5pQpC/9RMzTK4p+4vhki2hoscd
-# /y4G7Wepplqrjkley8cWkFDpl2W75N1m37ZB8cez47R1yrscFpQ2glI82rq4Ere/
-# 0U3ofIyaGlslFjrsOIFHTln+8TBJVo3YC0oloKxfXTbUH7Ttc4SGxvMrQpjhOP9X
-# QEDM/1o+FmsuU89Q+oJE4kWW8kWYIxjzAQKfeFiWoTJj5xWVIHnt9O1H5c51SqnN
-# TjCBHJo4f1fwXbjE4l2KFBHsULSwMhkQW4ks9uUnfjl1R6GCAyYwggMiBgkqhkiG
+# MBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCDC
+# Re+E3RinqtBWXpSExGAyQ/gt3yuUBHflJzqW82FfqjANBgkqhkiG9w0BAQEFAASC
+# AgBVX4a98nrLuQXZjjXfpe0JHN+s6MqyD9NU3ZOSfZsE1xQppeN4gqCp1AJqyiDk
+# v2gXX4bhr9xPbG6aKe7TDDJ5MAl5R1ROILLbr7VSh+uYtMt1pAA7mY4bKkogCA+L
+# E2VCj2Yju8CYIPi6hKG5j++zEUIjJAPUdsleTUtz/OCOFe/IspB9YNg0hObtzTy1
+# bmgUDQ11j2qLpHSdVc0xOY1t/rj2xj0MbnGNnzdZ0IllhLiF2PdXtKhRdwcY6rbJ
+# Ym4srGEyzFAhpJ5HZ8KWokZj4MTLu6k4M/LwxG7t2ur+K5NOGR+sXiQBU6MqujC1
+# 3EwcZx+P9AtDJG72kBjdpxuCTv/ViDwdAVll6hN/w6gaYgmVrSgp3hAywKACfVMJ
+# gDoL4pI40HJzo1BkXeLZd4jQ0Os6t8+Cswbz/GYQSgPVOWIVFFWXYJ+0Xo9IlPhW
+# vbYrHYpTV2nGsocrEGVAC/S5LoO3t2gp1dtMS3SHCpH4XyhXMbTrrVOYZ5ez9x9v
+# 9LDyeb2Cx6sls65vJaL/SvguXXFne/1Enu68u/Dn5sU7hgGq8TGgjZZLNMwsZ2uK
+# /7jzGWcnHSTlg7uQ1TOkxgll8s/YVq2QZNo/pPKxV4ICwtgtFfIbN+feypYRG9+Y
+# kjErX4AFVNzPRIsC4WlLWLa+qo8zg+xMbFxn0YjadfA4y6GCAyYwggMiBgkqhkiG
 # 9w0BCQYxggMTMIIDDwIBATB9MGkxCzAJBgNVBAYTAlVTMRcwFQYDVQQKEw5EaWdp
 # Q2VydCwgSW5jLjFBMD8GA1UEAxM4RGlnaUNlcnQgVHJ1c3RlZCBHNCBUaW1lU3Rh
 # bXBpbmcgUlNBNDA5NiBTSEEyNTYgMjAyNSBDQTECEAhP3DNPfkVO28MPj/mSGDUw
 # DQYJYIZIAWUDBAIBBQCgaTAYBgkqhkiG9w0BCQMxCwYJKoZIhvcNAQcBMBwGCSqG
-# SIb3DQEJBTEPFw0yNjEyMDEwMDM5NTlaMC8GCSqGSIb3DQEJBDEiBCCmWnQaJ+jA
-# IFjEWmilnPXEhuBqsTNkrmRfBh2lWCFW6jANBgkqhkiG9w0BAQEFAASCAgCI6jLp
-# NCyjN1YVbo2EcHh3WIO1vfJGA3474gLFaYQHmlZjkcZbuJgcWXsZOuHsWuOZKVm/
-# pqRWzz2eJcwLihW0gdbIy6bgIMwdMvqV8XfRg6ExkNvLQFz9MzcwV6dalzn9XNXk
-# VC4Y4TDWjiHws3eNPZTb9Jo2w0M8HbuZxHTPh05OoaF9BRcCGf8Be3siNiHFTABP
-# 7qJf6cXiMZGUY/rDkZa/FXefRvatD2Jyuy4n+tgTnMBqRB8+qEyYWRWHn9zscnEE
-# C2Bjg77iAFAMCo3O6zKefZ6dfViuIy8pifclU+ZHladmLbH9eKplQM8Y+WLcL2xE
-# wVE7X0px8lJ9FdG/dFul5LJQVvFX8Q/AXKupRujc6OvsSluc/BrqU/8fqbaYDFGV
-# Gs9oDRQvqibuOfa7iTjY4Iauo0y04CPgjNKSFtL1ySncgQG/lGJYe8wkxwsqn1Et
-# +HbhmZ0W8ok8of7kjBpYheV5+ekLbfJXoWqRL+lZ5tUfjDfMbDSajvpzvte4mpJU
-# 36R+nZrRLJ0XnW3sC695Zcf3gPxI29nhkrRAxuVa1li1LkdWdSMgSa+glOkaWnzZ
-# 5KdXMVo4IPb812Od/8xNoRJVAUbeg+1lQ2zB0vCKKxQPNWVWviItMKlzg1Q63u+c
-# jqJtdNmv7wfSAyWX9ENFrVrvZ0CUdptTgvJAkA==
+# SIb3DQEJBTEPFw0yNjEyMDExMjQ2NDZaMC8GCSqGSIb3DQEJBDEiBCAeDcjhOw/E
+# HjButJwrrvalWnsuL/rkh0q/37F7sNLDMTANBgkqhkiG9w0BAQEFAASCAgCdyZOn
+# v33dpVnl/rey7cO7dLoUO6LiRfpLCYONQqkhrDw4/5TWcIhm52QjoZRk+B55yUq8
+# LWA1XKoSOe6hGXd0KyNJZCDyPd2zEOHRZDFJYrrbuKsQSZIdCRVZkAT4YJUNGZh1
+# ZhHD1edqUTimgC4fn92WpqpU+XmLQpXLNo91FYK+j7BKcwYhCTM26e9Lanw4H2fl
+# vL91yPCzILlDX9X2G/uoj0gm1Hq9VeZLN2o8Iqc1CFLAaSZMf36F4oFJR1AatlKR
+# sBz8qGc72FC54ThNgkqayUnvX8+MJ27WbJYUjlVhK44uQ4q8My+XothUBKShziPb
+# g0VwhwZZ3HOZUFLV4UbQFhxcYteIbazu1sG3Uk3S8UZj07Y/T/iNpUf0loCWNGwN
+# ddl/z187+Ac4fPMR0jlkTGKQS5ta9f6X65gFkcDrPz7Zk05HT3qg8fyewkn/2YTF
+# TdHP99etk+HCIy3+XF0BFwaltXA00aGWYJxLtFboS6hPvq0XugXepsUnHE+63SpR
+# qdIrw2QBYn1ZA3ixgiQPFIjWK/E1D4WSZ5fKWbO/Ge39XSK9aajun5jNHpmheDrq
+# AJLAb8VrtR1nfrsVQ0H3w6jkD1Ap5WvJeu0vAD6cXdqPrNcSIXdCXFNgDo9jP19T
+# HVYiQjkBuN/kXsSgE5SWVjJvyWIpPbJ7fcgqCA==
 # SIG # End signature block

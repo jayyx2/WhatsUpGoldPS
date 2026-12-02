@@ -10,6 +10,7 @@
 param()
 
 $ErrorActionPreference = 'Stop'
+[void](Get-Command ConvertTo-SecureString -ErrorAction Stop)
 $root = Split-Path (Split-Path $PSScriptRoot -Parent) -Parent
 $discovery = Join-Path $root 'helpers\discovery'
 $fixture = Join-Path $env:TEMP ('wug-discovery-integration-' + [guid]::NewGuid().ToString('N'))
@@ -49,6 +50,7 @@ function New-ScheduledTaskTrigger { [CmdletBinding()] param([switch]$Daily, [dat
 function New-ScheduledTaskAction {
     [CmdletBinding()]
     param($Execute, $Argument, $WorkingDirectory)
+    $global:WUGDiscoveryTestTaskExecutable = $Execute
     $global:WUGDiscoveryTestTaskArguments = $Argument
     return 'action'
 }
@@ -69,6 +71,747 @@ try {
     $null = New-Item -ItemType Directory -Path $fixture
     $output = Join-Path $fixture 'output'
     $null = New-Item -ItemType Directory -Path $output, (Join-Path $output 'logs')
+
+    & {
+        function Invoke-RestMethod {
+            param($Uri, $Method, $Headers, $ErrorAction, $SkipCertificateCheck, $SkipHeaderValidation)
+            if ($Uri -notlike 'https://offline.invalid:8006/api2/json/*') { throw 'Unexpected network request' }
+            if ($Uri -like '*/cluster/status') {
+                if ($script:proxmoxCase -eq 'cluster-error') { throw 'fixture failure' }
+                if ($script:proxmoxCase -eq 'cluster-malformed') { return [pscustomobject]@{ data = 'invalid' } }
+                return [pscustomobject]@{ data = @(
+                    [pscustomobject]@{ type = 'cluster'; quorate = 1; nodes = 2 },
+                    [pscustomobject]@{ type = 'node'; name = 'node1'; ip = '192.0.2.1' },
+                    [pscustomobject]@{ type = 'node'; name = 'node2'; ip = '192.0.2.2' }
+                ) }
+            }
+            if ($Uri -like '*/nodes') {
+                if ($script:proxmoxCase -eq 'missing-node') { return [pscustomobject]@{ data = @([pscustomobject]@{ node = 'node1' }) } }
+                if ($script:proxmoxCase -eq 'duplicate-node') {
+                    return [pscustomobject]@{ data = @([pscustomobject]@{ node = 'node1' }, [pscustomobject]@{ node = 'node1' }) }
+                }
+                return [pscustomobject]@{ data = @([pscustomobject]@{ node = 'node1' }, [pscustomobject]@{ node = 'node2' }) }
+            }
+            if ($Uri -like '*/storage') {
+                if ($script:proxmoxCase -eq 'storage-error') { throw 'fixture failure' }
+                return [pscustomobject]@{ data = @() }
+            }
+            if ($Uri -like '*/qemu') {
+                if ($script:proxmoxCase -eq 'vm-error') { throw 'fixture failure' }
+                if ($script:proxmoxCase -eq 'vm-malformed') { return [pscustomobject]@{ data = $null } }
+                if ($Uri -like '*/node1/*' -or $script:proxmoxCase -eq 'duplicate-vm') {
+                    $id = if ($script:proxmoxCase -eq 'invalid-vm') { '0100' } else { 100 }
+                    return [pscustomobject]@{ data = @([pscustomobject]@{ vmid = $id; name = 'guest'; status = 'stopped' }) }
+                }
+                return [pscustomobject]@{ data = @() }
+            }
+            if ($Uri -like '*/qemu/*/config') {
+                if ($script:proxmoxCase -eq 'identity-config-error') { throw 'fixture configuration failure' }
+                $uuid = if ($script:proxmoxCase -eq 'identity-invalid-vm') { 'invalid' } else { 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee' }
+                return [pscustomobject]@{ data = [pscustomobject]@{ smbios1 = "uuid=$uuid" } }
+            }
+            if ($Uri -like '*/lxc') {
+                if ($script:proxmoxCase -eq 'ct-error') { throw 'fixture failure' }
+                if ($script:proxmoxCase -eq 'duplicate-guest') {
+                    return [pscustomobject]@{ data = @([pscustomobject]@{ vmid = 100; name = 'container'; status = 'stopped' }) }
+                }
+                if ($script:proxmoxCase -like 'identity-*' -and $Uri -like '*/node1/*') {
+                    return [pscustomobject]@{ data = @([pscustomobject]@{ vmid = 101; name = 'container'; status = 'stopped' }) }
+                }
+                return [pscustomobject]@{ data = @() }
+            }
+            if ($Uri -like '*/lxc/*/config') {
+                $tag = switch ($script:proxmoxCase) {
+                    'identity-missing-tag' { 'production' }
+                    'identity-duplicate' { 'wugid-aaaaaaaabbbbccccddddeeeeeeeeeeee' }
+                    'identity-ambiguous' { 'wugid-11111111222233334444555555555555;wugid-22222222333344445555666666666666' }
+                    default { 'production;wugid-11111111222233334444555555555555' }
+                }
+                return [pscustomobject]@{ data = [pscustomobject]@{ tags = $tag } }
+            }
+            return [pscustomobject]@{ data = @() }
+        }
+        . (Join-Path $discovery 'DiscoveryHelpers.ps1')
+        . (Join-Path $discovery 'DiscoveryProvider-Proxmox.ps1')
+        $provider = Get-DiscoveryProvider -Name Proxmox
+        $ctx = @{
+            BaseUri = 'https://offline.invalid:8006'; DeviceIP = 'offline.invalid'; Port = 8006; IgnoreCertErrors = $false
+            Credential = @{ ApiToken = 'fixture' }; AttributeValue = ''; Options = @{ RequireCompleteInventory = $true }
+        }
+        $script:proxmoxCase = 'valid'
+        $items = @(& $provider.DiscoverScript $ctx)
+        Assert-True ($items.Count -gt 0) 'Complete Proxmox inventory produced no plan.'
+        $ctx.Options.RequireCompletePush = $true
+        $script:proxmoxCase = 'identity-valid'
+        $identified = @(& $provider.DiscoverScript $ctx)
+        $guestItems = @($identified | Where-Object { $_.Attributes['Proxmox.DeviceType'] -in @('VM', 'CT') })
+        Assert-True ($guestItems.Count -gt 1 -and
+            @($guestItems | Where-Object { -not $_.Attributes['Proxmox.GuestIdentity'] }).Count -eq 0) 'Strict Proxmox discovery must preserve persistent guest identities.'
+        foreach ($item in $identified) { $item | Add-Member NoteProperty ProviderName Proxmox -Force }
+        $strictDevices = @(Get-ProxmoxWUGDevicePlan -Plan $identified -ApiBase 'https://offline.invalid:8006/api2/json' -PinnedCertificateSha256 ('A' * 64))
+        Assert-True ($strictDevices.Count -eq 5) 'Strict Proxmox push must keep cluster, nodes and guests separate.'
+        $vmDevice = @($strictDevices | Where-Object { $_.DeviceType -eq 'VM' })[0]
+        $vmMonitor = @($vmDevice.Items | Where-Object { $_.ItemType -eq 'ActiveMonitor' })[0]
+        $migrationScript = $vmMonitor.MonitorParams.PowerShellScriptText
+        Assert-True (-not $migrationScript.Contains('/nodes/node1/')) 'Strict guest scripts must not embed the discovery node.'
+        $moved = @($identified | ForEach-Object {
+            $copy = $_.PSObject.Copy()
+            $copy.MonitorParams = $_.MonitorParams.Clone()
+            if ($copy.Attributes['Proxmox.DeviceType'] -in @('VM', 'CT')) {
+                $copy.MonitorParams.RestApiUrl = $copy.MonitorParams.RestApiUrl.Replace('/nodes/node1/', '/nodes/node2/')
+            }
+            $copy
+        })
+        $movedDevices = @(Get-ProxmoxWUGDevicePlan -Plan $moved -ApiBase 'https://offline.invalid:8006/api2/json' -PinnedCertificateSha256 ('A' * 64))
+        $movedVm = @($movedDevices | Where-Object { $_.DeviceType -eq 'VM' })[0]
+        Assert-True ($movedVm.WUGName -ceq $vmDevice.WUGName -and
+            $movedVm.Items[0].Name -ceq $vmDevice.Items[0].Name -and
+            $movedVm.Items[0].MonitorParams.PowerShellScriptText -ceq $migrationScript) 'Migration must not change owned device or monitor definitions.'
+        & {
+            $script:guestNode = 'node2'; $script:guestCase = 'valid'; $script:guestReads = 0
+            $script:guestKind='qemu'; $script:guestVmId=100
+            function New-ProxmoxFixtureRequest {
+                param([string]$Url)
+                $request = [pscustomobject]@{ Url=$Url; Method=''; Timeout=0; ReadWriteTimeout=0; AllowAutoRedirect=$true; ConnectionGroupName=''; KeepAlive=$true; ServerCertificateValidationCallback=$null; Headers=@{} }
+                $request | Add-Member ScriptMethod GetResponse {
+                    if ($this.Url -like '*/cluster/resources?type=vm') {
+                        $script:guestReads++
+                        $data = @([pscustomobject]@{ vmid=$script:guestVmId; type=$script:guestKind; node=$script:guestNode })
+                        if ($script:guestCase -eq 'missing') { $data = @() }
+                        if ($script:guestCase -eq 'duplicate') { $data += $data[0] }
+                        if ($script:guestCase -eq 'migrating' -and $script:guestReads -gt 1) { $data[0].node = 'node3' }
+                        $payload = @{ data=$data }
+                    }
+                    elseif ($this.Url -like '*/config') {
+                        $uuid = if ($script:guestCase -eq 'reused') { 'ffffffff-bbbb-cccc-dddd-eeeeeeeeeeee' } else { 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee' }
+                        if ($script:guestKind -eq 'lxc') {
+                            $tag = if ($script:guestCase -eq 'reused') { 'ffffffff222233334444555555555555' } else { '11111111222233334444555555555555' }
+                            $payload = @{ data=@{ tags="production;wugid-$tag" } }
+                        }
+                        else { $payload = @{ data=@{ smbios1="uuid=$uuid" } } }
+                    }
+                    elseif ($this.Url -like "*/nodes/$script:guestNode/$script:guestKind/$script:guestVmId/status/current") { $payload = @{ data=@{ status='running'; cpu=0.25 } } }
+                    else { throw 'Unexpected polling endpoint.' }
+                    $response = [pscustomobject]@{ StatusCode=200; Payload=(ConvertTo-Json -InputObject $payload -Depth 6 -Compress) }
+                    $response | Add-Member ScriptMethod GetResponseStream { [IO.MemoryStream]::new([Text.Encoding]::UTF8.GetBytes($this.Payload)) }
+                    $response | Add-Member ScriptMethod Dispose {}
+                    return $response
+                }
+                return $request
+            }
+            $Context = [pscustomobject]@{ Code=$null; Value=$null }
+            $Context | Add-Member ScriptMethod GetProperty { param($name) return 'fixture-token' }
+            $Context | Add-Member ScriptMethod SetResult { param($code,$message) $this.Code=$code }
+            $Context | Add-Member ScriptMethod SetValue { param($value) $this.Value=$value }
+            $metricSource = @($identified | Where-Object { $_.Attributes['Proxmox.DeviceType'] -eq 'VM' -and $_.ItemType -eq 'ActiveMonitor' })[0].PSObject.Copy()
+            $metricSource.ItemType='PerformanceMonitor'
+            $metricSource.MonitorParams=@{ RestApiUrl='https://offline.invalid:8006/api2/json/nodes/node1/qemu/100/status/current'; RestApiIgnoreCertErrors='0'; RestApiHttpMethod='GET'; RestApiJsonPath='$.data.cpu' }
+            $metricScript = @(ConvertTo-ProxmoxCredentialMonitorPlan -Plan @($metricSource) -ApiBase 'https://offline.invalid:8006/api2/json' -RequireGuestIdentity)[0].MonitorParams.ScriptText
+            $ctDevice = @($strictDevices | Where-Object { $_.DeviceType -eq 'CT' })[0]
+            $ctScript = @($ctDevice.Items | Where-Object { $_.ItemType -eq 'ActiveMonitor' })[0].MonitorParams.PowerShellScriptText
+            foreach ($pollCase in @(
+                @{ Text=$migrationScript; Kind='qemu'; Id=100; Metric=$false }
+                @{ Text=$metricScript; Kind='qemu'; Id=100; Metric=$true }
+                @{ Text=$ctScript; Kind='lxc'; Id=101; Metric=$false }
+            )) {
+                $script:guestKind=$pollCase.Kind; $script:guestVmId=$pollCase.Id
+                $executable = $pollCase.Text.Replace('[System.Net.HttpWebRequest]::Create($Url)', '(New-ProxmoxFixtureRequest $Url)').
+                    Replace('[System.Net.HttpWebRequest]::Create($pollUrl)', '(New-ProxmoxFixtureRequest $pollUrl)')
+                foreach ($script:guestCase in @('valid', 'reused', 'missing', 'duplicate', 'migrating')) {
+                    $Context.Code=$null; $Context.Value=$null; $script:guestReads=0; $threw=$false
+                    try { & ([scriptblock]::Create($executable)) }
+                    catch { if (-not $pollCase.Metric) { throw }; $threw=$true }
+                    if ($pollCase.Metric) {
+                        if ($script:guestCase -eq 'valid') { Assert-True (-not $threw -and $Context.Value -eq 0.25) 'Migration-safe performance poll did not report the numeric sample.' }
+                        else { Assert-True ($threw -and $null -eq $Context.Value) 'Invalid guest identity must not produce a performance sample.' }
+                    }
+                    else {
+                        $expected = if ($script:guestCase -eq 'valid') { 0 } else { 1 }
+                        Assert-True ($Context.Code -eq $expected) "Migration-safe $script:guestKind polling failed case '$script:guestCase'."
+                    }
+                }
+            }
+        }
+        & {
+            $source = @($identified | Where-Object { $_.Attributes['Proxmox.DeviceType'] -eq 'VM' -and $_.ItemType -eq 'ActiveMonitor' })[0]
+            $metric = $source.PSObject.Copy()
+            $metric.ItemType = 'PerformanceMonitor'; $metric.UniqueKey = 'Proxmox:vm:100:perf:cpu'
+            $metric.MonitorParams = @{
+                RestApiUrl=$source.MonitorParams.RestApiUrl; RestApiIgnoreCertErrors='0'
+                RestApiHttpMethod='GET'; RestApiJsonPath='$.data.cpu'
+            }
+            $provisionArgs = @{ Plan=@($source,$metric); ApiBase='https://offline.invalid:8006/api2/json'; PinnedCertificateSha256=('A' * 64); WUGRestCredentialId=137 }
+            $script:ownedDevice = $null; $script:restAssigned = $false; $script:writes = 0; $script:failure = ''
+            $script:monitors = @{ ActiveMonitor=@{}; PerformanceMonitor=@{} }
+            $script:assigned = [System.Collections.Generic.List[object]]::new()
+            function Get-WUGMonitorLibraryMap { param($Type,[switch]$AsObject,[switch]$RejectDuplicateNames)
+                if ($Type -eq 'active') { return $script:monitors.ActiveMonitor }
+                return $script:monitors.PerformanceMonitor
+            }
+            function Get-WUGDiscoveryOwnedDeviceMatches { param($DevicePlan,$AttributeName,$MarkerPrefix)
+                foreach ($device in $DevicePlan) {
+                    [pscustomobject]@{ Identity=$device.Identity; Match=$(if ($script:ownedDevice) { 'Existing' } else { 'NotFound' }); DeviceId=51 }
+                }
+            }
+            function Add-WUGDeviceTemplate {
+                [CmdletBinding(SupportsShouldProcess=$true)]
+                param($displayName,$DeviceAddress,$Hostname,$Attributes,[switch]$NoDefaultActiveMonitor)
+                Assert-True ($NoDefaultActiveMonitor -and $DeviceAddress -eq '0.0.0.0' -and
+                    @($Attributes | Where-Object { $_.name -eq 'DiscoveryHelper.Proxmox.Identity' }).Count -eq 1) 'Proxmox device must be owned and have no default network monitors.'
+                $script:ownedDevice = [pscustomobject]@{ id=51; name=$displayName; networkAddress=$DeviceAddress }
+                $script:ownedMarker = @($Attributes | Where-Object { $_.name -eq 'DiscoveryHelper.Proxmox.Identity' })[0].value
+                $script:writes++
+                return [pscustomobject]@{ idMap=@([pscustomobject]@{ resultId=51 }) }
+            }
+            function Get-WUGAPIResponse {
+                [CmdletBinding()]
+                param($Uri,$Method,$Body,$MaxRetries)
+                if ($Method -ne 'GET') { $script:writes++ }
+                if ($Uri -like '*/credentials/137?view=details') {
+                    $auth = if ($script:failure -eq 'credential') { '1' } else { '0' }
+                    return [pscustomobject]@{ data=[pscustomobject]@{ id=137; type='rest api'; propertyBags=@([pscustomobject]@{ name='CredRestAPI:Authtype'; value=$auth }) } }
+                }
+                if ($Uri -like '*/api/v1/monitors/-' -and $Method -eq 'POST') {
+                    $payload = ConvertFrom-Json -InputObject $Body
+                    $id = 70 + $script:monitors.ActiveMonitor.Count + $script:monitors.PerformanceMonitor.Count
+                    $payload | Add-Member NoteProperty id $id
+                    $key = if ($payload.monitorTypeInfo.baseType -eq 'active') { 'ActiveMonitor' } else { 'PerformanceMonitor' }
+                    $script:monitors[$key][$payload.name] = $payload
+                    return [pscustomobject]@{ data=[pscustomobject]@{ successful=1; idMap=[pscustomobject]@{ resultId=$id } } }
+                }
+                if ($Uri -like '*/devices/51?view=basic') { return [pscustomobject]@{ data=$script:ownedDevice } }
+                if ($Uri -like '*/devices/51/attributes/-*') {
+                    return [pscustomobject]@{ data=@([pscustomobject]@{ name='DiscoveryHelper.Proxmox.Identity'; value=$script:ownedMarker }); paging=[pscustomobject]@{ size=1 } }
+                }
+                if ($Uri -like '*/devices/51/credentials/-*') {
+                    if ($Method -eq 'PUT') { $script:restAssigned=$true; return [pscustomobject]@{ data=[pscustomobject]@{ success=$true } } }
+                    return [pscustomobject]@{ data=@([pscustomobject]@{ id=137 }) }
+                }
+                if ($Uri -like '*/devices/51/monitors/-*') {
+                    if ($Method -eq 'POST') {
+                        $payload = ConvertFrom-Json -InputObject $Body
+                        $key = if ($payload.type -eq 'active') { 'ActiveMonitor' } else { 'PerformanceMonitor' }
+                        $known = @($script:monitors[$key].Values | Where-Object { [string]$_.id -eq $payload.monitorTypeId })[0]
+                        $payload | Add-Member NoteProperty id (100 + $script:assigned.Count)
+                        $payload | Add-Member NoteProperty monitorTypeName $known.name
+                        $script:assigned.Add($payload)
+                        return [pscustomobject]@{ data=[pscustomobject]@{ successful=1 } }
+                    }
+                    $size = if ($script:failure -eq 'pagination') { 999 } else { $script:assigned.Count }
+                    return [pscustomobject]@{ data=@($script:assigned.ToArray()); paging=[pscustomobject]@{ size=$size } }
+                }
+                throw "Unexpected fixture API request: $Method $Uri"
+            }
+            $first = Invoke-ProxmoxWUGProvision @provisionArgs -Confirm:$false
+            Assert-True ($first.DevicesCreated -eq 1 -and $first.MonitorsCreated -eq 2 -and $first.AssignmentsCreated -eq 2 -and $script:restAssigned) 'Proxmox provisioning did not verify all resource categories.'
+            $writesAfterFirst = $script:writes
+            $second = Invoke-ProxmoxWUGProvision @provisionArgs -Confirm:$false
+            Assert-True ($second.DevicesCreated -eq 0 -and $second.MonitorsCreated -eq 0 -and $second.AssignmentsCreated -eq 0 -and $script:writes -eq $writesAfterFirst) 'Proxmox rerun must not write or duplicate resources.'
+            foreach ($script:failure in @('credential','pagination','disabled','script')) {
+                if ($script:failure -eq 'disabled') { $script:assigned[0].enabled = $false }
+                if ($script:failure -eq 'script') {
+                    $entry = @($script:monitors.ActiveMonitor.Values)[0]
+                    @($entry.propertyBags | Where-Object { $_.name -eq 'PowerShell:ScriptText' })[0].value = 'conflicting script'
+                }
+                $failed = $false
+                try { $null = Invoke-ProxmoxWUGProvision @provisionArgs -Confirm:$false } catch { $failed=$true }
+                Assert-True ($failed -and $script:writes -eq $writesAfterFirst) "Proxmox '$script:failure' conflict must fail before writes."
+                $script:assigned[0].enabled = $true
+            }
+        }
+        foreach ($script:proxmoxCase in @('identity-invalid-vm', 'identity-config-error', 'identity-missing-tag', 'identity-duplicate', 'identity-ambiguous')) {
+            $failed = $false; $partial = @()
+            try { $partial = @(& $provider.DiscoverScript $ctx) }
+            catch { $failed = $true }
+            Assert-True ($failed -and $partial.Count -eq 0) "Strict Proxmox discovery must reject $script:proxmoxCase without a partial plan."
+        }
+        $ctx.Options.Remove('RequireCompletePush')
+        $script:proxmoxCase = 'valid'
+        Assert-ProxmoxWUGMonitorPlan -Plan $items
+        $blocked = $false
+        try { Assert-ProxmoxWUGMonitorPlan -Plan @($items[0], $items[0]) } catch { $blocked = $_.Exception.Message -match 'ambiguous' }
+        Assert-True $blocked 'Proxmox push must reject duplicate monitor names before WUG changes.'
+        $active = @($items | Where-Object { $_.ItemType -eq 'ActiveMonitor' })[0]
+        $conflict = [pscustomobject]@{ name = $active.Name; monitorTypeInfo = [pscustomobject]@{ baseType = 'active'; classId = 'wrong' } }
+        $blocked = $false
+        try { Assert-ProxmoxWUGMonitorPlan -Plan @($active) -ActiveMonitors @{ $active.Name = $conflict } }
+        catch { $blocked = $_.Exception.Message -match 'different REST monitor class' -and $_.Exception.Message -notmatch 'fixture' }
+        Assert-True $blocked 'Proxmox push must reject a conflicting existing library definition without exposing its token.'
+        $ctx.Options.CredentialBackedMonitors = $true
+        $safeItems = @(& $provider.DiscoverScript $ctx)
+        Assert-True ($safeItems.Count -eq $items.Count -and @($safeItems | Where-Object { $_.MonitorType -ne 'PowerShell' }).Count -eq 0) 'Credential-backed Proxmox conversion lost monitors.'
+        if (-not ([System.Management.Automation.PSTypeName]'WugProxmoxCertificatePinV1').Type) {
+            Add-Type -TypeDefinition (Get-ProxmoxCertificatePinValidatorSource) -ErrorAction Stop
+        }
+        $rsa = [Security.Cryptography.RSA]::Create(2048)
+        $request = [Security.Cryptography.X509Certificates.CertificateRequest]::new(
+            'CN=fixture', $rsa, [Security.Cryptography.HashAlgorithmName]::SHA256, [Security.Cryptography.RSASignaturePadding]::Pkcs1)
+        $certificate = $request.CreateSelfSigned([DateTimeOffset]::UtcNow.AddDays(-1), [DateTimeOffset]::UtcNow.AddDays(1))
+        $expired = $request.CreateSelfSigned([DateTimeOffset]::UtcNow.AddDays(-3), [DateTimeOffset]::UtcNow.AddDays(-1))
+        $sha = [Security.Cryptography.SHA256]::Create()
+        try {
+            $pin = [BitConverter]::ToString($sha.ComputeHash($certificate.RawData)).Replace('-', '')
+            $expiredPin = [BitConverter]::ToString($sha.ComputeHash($expired.RawData)).Replace('-', '')
+            $callback = [WugProxmoxCertificatePinV1]::Create($pin)
+            Assert-True ($callback.Invoke($null, $certificate, $null, [Net.Security.SslPolicyErrors]::RemoteCertificateChainErrors)) 'A matching, valid certificate pin must allow an untrusted chain.'
+            Assert-True (-not $callback.Invoke($null, $certificate, $null, [Net.Security.SslPolicyErrors]::RemoteCertificateNameMismatch)) 'Certificate pinning must reject a hostname mismatch.'
+            Assert-True (-not ([WugProxmoxCertificatePinV1]::Create(('0' * 64))).Invoke($null, $certificate, $null, [Net.Security.SslPolicyErrors]::None)) 'Certificate pinning must reject a different certificate.'
+            Assert-True (-not ([WugProxmoxCertificatePinV1]::Create($expiredPin)).Invoke($null, $expired, $null, [Net.Security.SslPolicyErrors]::RemoteCertificateChainErrors)) 'Certificate pinning must reject expired certificates.'
+            $pinned = @(ConvertTo-ProxmoxCredentialMonitorPlan -Plan $items -ApiBase 'https://offline.invalid:8006/api2/json' -PinnedCertificateSha256 $pin)
+            foreach ($monitor in $pinned) {
+                $pinnedText = if ($monitor.ItemType -eq 'ActiveMonitor') { $monitor.MonitorParams.PowerShellScriptText } else { $monitor.MonitorParams.ScriptText }
+                $tokens = $null; $errors = $null
+                [void][Management.Automation.Language.Parser]::ParseInput($pinnedText, [ref]$tokens, [ref]$errors)
+                Assert-True ($errors.Count -eq 0 -and $pinnedText.Contains($pin) -and $pinnedText.Contains('ServerCertificateValidationCallback') -and $pinnedText.Contains('ConnectionGroupName') -and -not $pinnedText.Contains('ServicePointManager')) 'Pinned Proxmox monitors must use isolated per-request TLS validation.'
+            }
+            $blocked = $false
+            try { $null = @(ConvertTo-ProxmoxCredentialMonitorPlan -Plan @($active) -ApiBase 'https://offline.invalid:8006/api2/json' -PinnedCertificateSha256 'invalid') }
+            catch { $blocked = $_.Exception.Message -match 'SHA-256 fingerprint' }
+            Assert-True $blocked 'Proxmox monitor conversion must reject invalid certificate pins.'
+        }
+        finally { $sha.Dispose(); $certificate.Dispose(); $expired.Dispose(); $rsa.Dispose() }
+        foreach ($safeItem in @(@($safeItems | Where-Object { $_.ItemType -eq 'ActiveMonitor' })[0],
+                @($safeItems | Where-Object { $_.ItemType -eq 'PerformanceMonitor' })[0])) {
+            $isActive = $safeItem.ItemType -eq 'ActiveMonitor'
+            $fields = if ($isActive) {
+                @{ PowerShellScriptText='PowerShell:ScriptText'; PowerShellScriptTimeout='PowerShell:ScriptTimeout'; PowerShellScriptImpersonateFlag='PowerShell:ScriptImpersonateFlag' }
+            } else {
+                @{ ScriptText='Script:ScriptText'; ScriptTimeout='Script:ScriptTimeout'; ScriptImpersonateFlag='Script:ScriptImpersonateFlag' }
+            }
+            $bags = @($fields.Keys | ForEach-Object { [pscustomobject]@{ name=$fields[$_]; value=[string]$safeItem.MonitorParams[$_] } })
+            $typeBag = if ($isActive) { 'PowerShell:ScriptType' } else { 'Script:ScriptType' }
+            $bags += [pscustomobject]@{ name=$typeBag; value='2' }
+            $bags += [pscustomobject]@{ name='Cred:Type'; value='1,8192' }
+            $monitor = [pscustomobject]@{
+                id=42; name=$safeItem.Name; propertyBags=$bags
+                monitorTypeInfo=[pscustomobject]@{
+                    baseType=if ($isActive) { 'active' } else { 'performance' }
+                    classId=if ($isActive) { 'e4378c13-ba30-43bf-a3aa-8e25d5c8dd87' } else { '8ea99cce-805f-4dc6-88a6-e83cd59b2353' }
+                }
+            }
+            $libraryArgs = if ($isActive) { @{ ActiveMonitors=@{ $safeItem.Name=$monitor } } } else { @{ PerformanceMonitors=@{ $safeItem.Name=$monitor } } }
+            Assert-ProxmoxWUGMonitorPlan -Plan @($safeItem) @libraryArgs
+            $monitor.monitorTypeInfo.classId = 'wrong'
+            $blocked = $false
+            try { Assert-ProxmoxWUGMonitorPlan -Plan @($safeItem) @libraryArgs }
+            catch { $blocked = $_.Exception.Message -match 'different PowerShell monitor class' }
+            Assert-True $blocked 'Proxmox must reject a monitor with a conflicting library class.'
+            $monitor.monitorTypeInfo.classId = if ($isActive) { 'e4378c13-ba30-43bf-a3aa-8e25d5c8dd87' } else { '8ea99cce-805f-4dc6-88a6-e83cd59b2353' }
+            if ($isActive) {
+                ($monitor.propertyBags | Where-Object { $_.name -eq 'Cred:Type' }).value = '1,2,4'
+                $blocked = $false
+                try { Assert-ProxmoxWUGMonitorPlan -Plan @($safeItem) @libraryArgs }
+                catch { $blocked = $_.Exception.Message -match 'does not declare REST API credential support' }
+                Assert-True $blocked 'Proxmox must reject active monitors that do not declare REST API credential support.'
+                ($monitor.propertyBags | Where-Object { $_.name -eq 'Cred:Type' }).value = '1,8192'
+            }
+            $scriptField = if ($isActive) { 'PowerShell:ScriptText' } else { 'Script:ScriptText' }
+            ($monitor.propertyBags | Where-Object { $_.name -eq $scriptField }).value = 'wrong'
+            $blocked = $false
+            try { Assert-ProxmoxWUGMonitorPlan -Plan @($safeItem) @libraryArgs }
+            catch { $blocked = $_.Exception.Message -match 'missing or different' }
+            Assert-True $blocked 'Proxmox must reject a conflicting credential-backed monitor definition.'
+        }
+        $ctx.Port = 8007
+        $blocked = $false; $partial = @()
+        try { $partial = @(& $provider.DiscoverScript $ctx) }
+        catch { $blocked = $_.Exception.Message -match 'invalid URL' }
+        Assert-True ($blocked -and $partial.Count -eq 0) 'Proxmox monitor endpoints must match the endpoint used for discovery.'
+        $ctx.Port = 8006
+        & {
+            function Add-WUGActiveMonitor { throw 'Unexpected WUG write.' }
+            function Get-WUGAPIResponse { throw 'Unexpected WUG request.' }
+            function Get-WUGMonitorLibraryMap { throw 'Unexpected WUG library read.' }
+            foreach ($planItem in @($items[0], $safeItems[0])) {
+                $blocked = $false
+                try { Invoke-WUGDiscoverySync -Plan @($planItem) -LibraryOnly -Confirm:$false }
+                catch { $blocked = $_.Exception.Message -match 'Proxmox WUG push is disabled' }
+                Assert-True $blocked 'Shared sync must reject both legacy and credential-backed Proxmox monitors before WUG calls.'
+            }
+            $markerOnly = $items[0].PSObject.Copy()
+            $markerOnly | Add-Member -NotePropertyName ProviderName -NotePropertyValue 'Other' -Force
+            $blocked = $false
+            try { Invoke-WUGDiscoverySync -Plan @($markerOnly) -LibraryOnly -Confirm:$false }
+            catch { $blocked = $_.Exception.Message -match 'Proxmox WUG push is disabled' }
+            Assert-True $blocked 'Shared sync must reject a Proxmox ownership marker even if the provider name changes.'
+            $providerOnly = $items[0].PSObject.Copy()
+            $providerOnly | Add-Member -NotePropertyName ProviderName -NotePropertyValue 'Proxmox' -Force
+            $providerOnly.Attributes = @{}
+            $blocked = $false
+            try { Invoke-WUGDiscoverySync -Plan @($providerOnly) -LibraryOnly -Confirm:$false }
+            catch { $blocked = $_.Exception.Message -match 'Proxmox WUG push is disabled' }
+            Assert-True $blocked 'Shared sync must reject a Proxmox provider even if the marker is missing.'
+            $unrelated = $items[0].PSObject.Copy()
+            $unrelated | Add-Member -NotePropertyName ProviderName -NotePropertyValue 'Other' -Force
+            $unrelated.Attributes = @{}
+            $markerOnly.Attributes = [pscustomobject]@{ 'Proxmox.ApiHost' = 'offline.invalid' }
+            $blocked = $false
+            try { Invoke-WUGDiscoverySync -Plan @($unrelated, $markerOnly) -LibraryOnly -Confirm:$false }
+            catch { $blocked = $_.Exception.Message -match 'Proxmox WUG push is disabled' }
+            Assert-True $blocked 'Shared sync must reject a mixed plan before reading or writing WUG.'
+            $azure = $unrelated.PSObject.Copy()
+            $azure.ProviderName = 'Azure'
+            $blocked = $false
+            try { Invoke-WUGDiscoverySync -Plan @($azure) -LibraryOnly -Confirm:$false }
+            catch { $blocked = $_.Exception.Message -match 'Azure WUG push is disabled' }
+            Assert-True $blocked 'Shared sync must reject Azure providers before WUG calls.'
+            foreach ($attrs in @(@{ 'Azure Subscription ID' = 'subscription' }, [pscustomobject]@{ 'Azure Subscription ID' = 'subscription' })) {
+                $azure.ProviderName = 'Other'
+                $azure.Attributes = $attrs
+                $blocked = $false
+                try { Invoke-WUGDiscoverySync -Plan @($unrelated, $azure) -LibraryOnly -Confirm:$false }
+                catch { $blocked = $_.Exception.Message -match 'Azure WUG push is disabled' }
+                Assert-True $blocked 'Shared sync must reject Azure attribute markers in mixed plans before WUG calls.'
+            }
+        }
+        foreach ($safeItem in $safeItems) {
+            $text = if ($safeItem.ItemType -eq 'ActiveMonitor') { $safeItem.MonitorParams.PowerShellScriptText } else { $safeItem.MonitorParams.ScriptText }
+            $tokens = $null; $errors = $null
+            [void][Management.Automation.Language.Parser]::ParseInput($text, [ref]$tokens, [ref]$errors)
+            Assert-True ($errors.Count -eq 0 -and $text.Contains("GetProperty('CredRestAPI:Password')") -and -not $text.Contains('PVEAPIToken=fixture')) 'Proxmox monitor must parse and obtain its token only at poll time.'
+        }
+        $safeCluster = @($safeItems | Where-Object { $_.UniqueKey -eq 'Proxmox:cluster:active:status' })[0]
+        $safeVm = @($safeItems | Where-Object { $_.UniqueKey -eq 'Proxmox:vm:100:active:status' })[0]
+        $safeMetric = @($safeItems | Where-Object { $_.UniqueKey -eq 'Proxmox:cluster:perf:quorate' })[0]
+        $global:ProxmoxMonitorPayload = ''
+        $global:ProxmoxMonitorRequest = [pscustomobject]@{ Method=''; Timeout=0; ReadWriteTimeout=0; AllowAutoRedirect=$true; ServerCertificateValidationCallback=$null; Headers=@{} }
+        $global:ProxmoxMonitorRequest | Add-Member ScriptMethod GetResponse {
+            $response = [pscustomobject]@{ StatusCode=200 }
+            $response | Add-Member ScriptMethod GetResponseStream { return [IO.MemoryStream]::new([Text.Encoding]::UTF8.GetBytes($global:ProxmoxMonitorPayload)) }
+            $response | Add-Member ScriptMethod Dispose {}
+            return $response
+        }
+        $Context = [pscustomobject]@{ ResultCode=$null; Value=$null; Token='fixture-token' }
+        $Context | Add-Member ScriptMethod GetProperty { param($name) if ($name -ne 'CredRestAPI:Password') { throw 'Incorrect credential property.' }; return $this.Token }
+        $Context | Add-Member ScriptMethod SetResult { param($code, $message) $this.ResultCode = $code }
+        $Context | Add-Member ScriptMethod SetValue { param($value) $this.Value = $value }
+        foreach ($case in @(
+            @{ Item=$safeCluster; Payload='{"data":[{"type":"cluster"}]}'; Code=0 },
+            @{ Item=$safeCluster; Payload='{"data":[]}'; Code=1 },
+            @{ Item=$safeVm; Payload='{"data":{"status":"running"}}'; Code=0 },
+            @{ Item=$safeVm; Payload='{"data":{"status":"stopped"}}'; Code=1 },
+            @{ Item=$safeMetric; Payload='{"data":[{"quorate":1}]}'; Value=1 }
+        )) {
+            Assert-True ($null -ne $case.Item) 'Expected Proxmox monitor is missing.'
+            $global:ProxmoxMonitorPayload = $case.Payload
+            $Context.ResultCode = $null; $Context.Value = $null
+            $text = if ($case.Item.ItemType -eq 'ActiveMonitor') { $case.Item.MonitorParams.PowerShellScriptText } else { $case.Item.MonitorParams.ScriptText }
+            $requestLine = @($text -split "`r?`n" | Where-Object { $_.Contains('[System.Net.HttpWebRequest]::Create(') })[0]
+            Assert-True ([bool]$requestLine) 'Generated Proxmox monitor has no request.'
+            $testScript = $text.Replace($requestLine, '    $request = $global:ProxmoxMonitorRequest')
+            & ([scriptblock]::Create($testScript))
+            if ($case.ContainsKey('Code')) { Assert-True ($Context.ResultCode -eq $case.Code) 'Proxmox active monitor returned the wrong state.' }
+            else { Assert-True ($Context.Value -eq $case.Value) 'Proxmox performance monitor returned the wrong metric.' }
+            Assert-True ($global:ProxmoxMonitorRequest.Headers[[Net.HttpRequestHeader]::Authorization] -eq 'PVEAPIToken=fixture-token') 'Proxmox monitor did not use the device credential.'
+            Assert-True ($null -eq $global:ProxmoxMonitorRequest.ServerCertificateValidationCallback) 'Proxmox monitor must not override certificate validation.'
+        }
+        $global:ProxmoxMonitorPayload = '{"data":[{}]}'
+        $metricText = $safeMetric.MonitorParams.ScriptText
+        $requestLine = @($metricText -split "`r?`n" | Where-Object { $_.Contains('[System.Net.HttpWebRequest]::Create(') })[0]
+        $testScript = $metricText.Replace($requestLine, '    $request = $global:ProxmoxMonitorRequest')
+        $blocked = $false
+        try { & ([scriptblock]::Create($testScript)) } catch { $blocked = $_.Exception.Message -eq 'Proxmox performance monitor failed.' }
+        Assert-True $blocked 'Proxmox performance monitor must fail for a missing metric without revealing the token.'
+        $Context.Token = ''
+        $clusterText = $safeCluster.MonitorParams.PowerShellScriptText
+        $requestLine = @($clusterText -split "`r?`n" | Where-Object { $_.Contains('[System.Net.HttpWebRequest]::Create(') })[0]
+        $Context.ResultCode = $null
+        & ([scriptblock]::Create($clusterText.Replace($requestLine, '    $request = $global:ProxmoxMonitorRequest')))
+        Assert-True ($Context.ResultCode -eq 1) 'Proxmox active monitor must fail when the credential is missing.'
+        $badItem = $active.PSObject.Copy()
+        $badItem.MonitorParams = $active.MonitorParams.Clone()
+        $badItem.MonitorParams.RestApiComparisonList = '[{"JsonPathQuery":"$..*","AttributeType":3,"ComparisonType":14}]'
+        $blocked = $false; $partial = @()
+        try { $partial = @(ConvertTo-ProxmoxCredentialMonitorPlan -Plan @($active, $badItem) -ApiBase 'https://offline.invalid:8006/api2/json') }
+        catch { $blocked = $_.Exception.Message -match 'unsupported JSON path' }
+        Assert-True ($blocked -and $partial.Count -eq 0) 'Unsupported Proxmox monitor paths must fail without a partial plan.'
+        foreach ($url in @('https://other.invalid:8006/api2/json/cluster/status',
+                'https://offline.invalid:8007/api2/json/cluster/status',
+                'https://offline.invalid:8006/other/cluster/status')) {
+            $badItem = $active.PSObject.Copy()
+            $badItem.MonitorParams = $active.MonitorParams.Clone()
+            $badItem.MonitorParams.RestApiUrl = $url
+            $blocked = $false; $partial = @()
+            try { $partial = @(ConvertTo-ProxmoxCredentialMonitorPlan -Plan @($active, $badItem) -ApiBase 'https://offline.invalid:8006/api2/json') }
+            catch { $blocked = $_.Exception.Message -match 'invalid URL' }
+            Assert-True ($blocked -and $partial.Count -eq 0) 'Proxmox monitors must not send credentials outside the selected API base.'
+        }
+        foreach ($sourceItem in @($active, @($items | Where-Object { $_.ItemType -eq 'PerformanceMonitor' })[0])) {
+            $badItem = $sourceItem.PSObject.Copy()
+            $badItem.MonitorParams = $sourceItem.MonitorParams.Clone()
+            if ($sourceItem.ItemType -eq 'ActiveMonitor') { $badItem.MonitorParams.RestApiMethod = 'POST' }
+            else { $badItem.MonitorParams.RestApiHttpMethod = 'POST' }
+            $blocked = $false
+            try { $null = ConvertTo-ProxmoxCredentialMonitorPlan -Plan @($badItem) -ApiBase 'https://offline.invalid:8006/api2/json' }
+            catch { $blocked = $_.Exception.Message -match 'requires GET' }
+            Assert-True $blocked 'Proxmox conversion must reject non-GET monitors.'
+        }
+        $badItem = $active.PSObject.Copy()
+        $badItem.MonitorParams = $active.MonitorParams.Clone()
+        $badItem.MonitorParams.RestApiIgnoreCertErrors = '1'
+        $blocked = $false
+        try { $null = ConvertTo-ProxmoxCredentialMonitorPlan -Plan @($badItem) -ApiBase 'https://offline.invalid:8006/api2/json' }
+        catch { $blocked = $_.Exception.Message -match 'requires TLS certificate validation' }
+        Assert-True $blocked 'Proxmox credential-backed monitors must reject disabled certificate validation.'
+        Remove-Variable -Name ProxmoxMonitorPayload, ProxmoxMonitorRequest -Scope Global
+        $ctx.Options.Remove('CredentialBackedMonitors')
+        foreach ($script:proxmoxCase in @('cluster-error', 'cluster-malformed', 'missing-node', 'duplicate-node',
+                'storage-error', 'vm-error', 'vm-malformed', 'duplicate-vm', 'invalid-vm', 'ct-error', 'duplicate-guest')) {
+            $failed = $false
+            try { $null = & $provider.DiscoverScript $ctx } catch { $failed = $true }
+            Assert-True $failed "Proxmox strict inventory accepted $script:proxmoxCase."
+        }
+        $ctx.Credential = @{}
+        $failed = $false
+        try { $null = & $provider.DiscoverScript $ctx } catch { $failed = $true }
+        Assert-True $failed 'Proxmox strict inventory accepted missing credentials.'
+    }
+
+    $proxmoxSetupDir = Join-Path $fixture 'proxmox-setup'
+    $null = New-Item -ItemType Directory -Path $proxmoxSetupDir
+    Microsoft.PowerShell.Management\Copy-Item -LiteralPath (Join-Path $discovery 'Setup-Proxmox-Discovery.ps1') -Destination $proxmoxSetupDir
+    foreach ($pushAction in @('PushToWUG', 'DashboardAndPush')) {
+        $blocked = $false
+        try { & (Join-Path $proxmoxSetupDir 'Setup-Proxmox-Discovery.ps1') -Action $pushAction -NonInteractive }
+        catch { $blocked = $_.Exception.Message -match 'Proxmox WUG push is disabled' }
+        Assert-True $blocked "Proxmox $pushAction must be rejected before discovery or WUG changes."
+    }
+    [IO.File]::WriteAllText((Join-Path $proxmoxSetupDir 'DiscoveryProvider-Proxmox.ps1'), '# fixture provider')
+    [IO.File]::WriteAllText((Join-Path $proxmoxSetupDir 'DiscoveryHelpers.ps1'), @'
+function Resolve-DiscoveryCredential { param($Name, $CredType, $ProviderLabel, $NonInteractive) return 'fixture' }
+function Invoke-Discovery {
+    [CmdletBinding()]
+    param($ProviderName, $Target, $ApiPort, $Credential, $Options, $IgnoreCertErrors)
+    if (-not $Options.RequireCompleteInventory) { throw 'Strict discovery was not requested.' }
+    if ($Target -contains 'pinned' -and ($IgnoreCertErrors -ne $false -or $Options.PinnedCertificateSha256 -cne ('A' * 64))) {
+        throw 'Proxmox setup did not forward the certificate pin safely.'
+    }
+    if ($Target -contains 'failed') { Write-Warning "Discovery failed for 'failed' (failed): fixture failure" }
+    return [pscustomobject]@{
+        Name = 'partial plan'; ItemType = 'ActiveMonitor'; DeviceIP = $Target[0]
+        Attributes = @{ 'Proxmox.DeviceType' = 'Cluster'; 'Proxmox.ApiHost' = $Target[0] }
+    }
+}
+function Export-DiscoveryRunnerPlan { throw 'Partial plan must not be exported.' }
+'@)
+    foreach ($missingTarget in @('failed', 'missing')) {
+        $blocked = $false
+        try {
+            & (Join-Path $proxmoxSetupDir 'Setup-Proxmox-Discovery.ps1') -Target 'valid',$missingTarget -Action Dashboard `
+                -NonInteractive -OutputPath $output -PlanOutputPath (Join-Path $output 'partial.clixml')
+        }
+        catch { $blocked = $_.Exception.Message -match 'incomplete inventory was not exported or pushed' }
+        Assert-True $blocked "Proxmox setup accepted a partial multi-target plan with target $missingTarget."
+    }
+    & (Join-Path $proxmoxSetupDir 'Setup-Proxmox-Discovery.ps1') -Target 'pinned' -Action None `
+        -NonInteractive -OutputPath $output -PinnedCertificateSha256 ('A' * 64)
+    $blocked = $false
+    try { & (Join-Path $proxmoxSetupDir 'Setup-Proxmox-Discovery.ps1') -AuthMethod Password -PinnedCertificateSha256 ('A' * 64) }
+    catch { $blocked = $_.Exception.Message -match 'requires token authentication' }
+    Assert-True $blocked 'Proxmox pinning must reject password authentication before discovery.'
+    Write-Output 'PASS: Proxmox scheduled inventory rejects required enumeration failures and partial plans'
+
+    $gcpSetupDir = Join-Path $fixture 'gcp-setup'
+    $null = New-Item -ItemType Directory -Path $gcpSetupDir
+    Microsoft.PowerShell.Management\Copy-Item -LiteralPath (Join-Path $discovery 'Setup-GCP-Discovery.ps1') -Destination $gcpSetupDir
+    Microsoft.PowerShell.Management\Copy-Item -LiteralPath (Join-Path $discovery 'DiscoveryProvider-GCP.ps1') -Destination $gcpSetupDir
+    [IO.File]::WriteAllText((Join-Path $gcpSetupDir 'DiscoveryHelpers.ps1'), @'
+function Register-DiscoveryProvider {
+    param($Name, $MatchAttribute, $AuthType, $DefaultPort, $DefaultProtocol, $IgnoreCertErrors, $DiscoverScript)
+}
+function Get-DiscoveryProvider {
+    param($Name)
+    return [pscustomobject]@{
+        DiscoverScript = {
+            param($ctx)
+            if (-not $ctx.Options.RequireCompletePush) { throw 'Strict discovery was not requested.' }
+            if ($ctx.DeviceIP -eq 'project-bad') { throw 'fixture pagination failure' }
+            return [pscustomobject]@{
+                Name = 'duplicate monitor'; ItemType = 'ActiveMonitor'; UniqueKey = $ctx.DeviceIP
+                Attributes = @{ 'GCP.Project' = $ctx.DeviceIP; 'GCP.DeviceType' = 'VM'; 'GCP.VMId' = '100'; 'GCP.VMName' = 'guest' }
+            }
+        }
+    }
+}
+function Export-DiscoveryRunnerPlan { throw 'Partial plan must not be exported.' }
+'@)
+    $gcpKey = Join-Path $gcpSetupDir 'fixture-key.json'
+    [IO.File]::WriteAllText($gcpKey, '{}')
+    & {
+        function gcloud {
+            $global:LASTEXITCODE = 0
+            if ($args[1] -eq 'print-access-token') {
+                if ($global:WUGTestGCPTokenCase -eq 'failed') { $global:LASTEXITCODE = 7; return 'fixture-token' }
+                if ($global:WUGTestGCPTokenCase -eq 'invalid') { return 'invalid token' }
+                return 'fixture-token'
+            }
+        }
+        $global:WUGTestGCPTokenCase = 'valid'
+        $blocked = $false
+        try {
+            & (Join-Path $gcpSetupDir 'Setup-GCP-Discovery.ps1') -Target 'project-good','project-bad' `
+                -KeyFilePath $gcpKey -Action Dashboard -NonInteractive -OutputPath $output `
+                -PlanOutputPath (Join-Path $output 'gcp-partial.clixml')
+        }
+        catch { $blocked = $_.Exception.Message -match 'fixture pagination failure' }
+        Assert-True $blocked 'GCP scheduled setup accepted a partial multi-project plan.'
+        $blocked = $false
+        try {
+            & (Join-Path $gcpSetupDir 'Setup-GCP-Discovery.ps1') -Target 'project-good','project-other' `
+                -KeyFilePath $gcpKey -Action DashboardAndPush -NonInteractive -OutputPath $output
+        }
+        catch { $blocked = $_.Exception.Message -match 'ambiguous across discovery resources' }
+        Assert-True $blocked 'GCP setup did not reject duplicate monitor names before dashboard and WUG actions.'
+        foreach ($global:WUGTestGCPTokenCase in @('failed', 'invalid')) {
+            $blocked = $false
+            try {
+                & (Join-Path $gcpSetupDir 'Setup-GCP-Discovery.ps1') -Target 'project-good' -KeyFilePath $gcpKey `
+                    -Action Dashboard -NonInteractive -OutputPath $output
+            }
+            catch { $blocked = $_.Exception.Message -match 'Could not obtain GCP access token' }
+            Assert-True $blocked "GCP setup accepted a $global:WUGTestGCPTokenCase token response."
+        }
+        Remove-Variable -Name WUGTestGCPTokenCase -Scope Global
+    }
+    Write-Output 'PASS: GCP scheduled discovery rejects partial multi-project plans before export'
+
+    [IO.File]::WriteAllText((Join-Path $gcpSetupDir 'DiscoveryHelpers.ps1'), @'
+function Get-DiscoveryProvider {
+    param($Name)
+    [pscustomobject]@{ DiscoverScript = {
+        param($ctx)
+        if (-not $ctx.Options.RequireCompletePush) { throw 'Strict discovery was not requested.' }
+        [pscustomobject]@{
+            Name = 'Original'; ItemType = 'ActiveMonitor'; UniqueKey = 'fixture'
+            Attributes = @{ 'GCP.Project' = $ctx.DeviceIP; 'GCP.DeviceType' = 'VM'; 'GCP.VMId' = '100'; 'GCP.VMName' = 'guest' }
+        }
+    } }
+}
+function Resolve-DiscoveryCredential {
+    param($Name, $CredType, [switch]$NonInteractive)
+    if ($Name -ne 'WUG.Server' -or -not $NonInteractive) { throw 'Incorrect vault lookup.' }
+    $global:GCPSetupVaultScope = $env:WUG_VAULT_SCOPE
+    [pscustomobject]@{ Server = 'wug.example'; Port = 9644; Protocol = 'https'; Credential = 'fixture'; IgnoreSSL = $false }
+}
+function Export-DiscoveryRunnerPlan {
+    param($Plan, $Path)
+    $Plan | Export-Clixml -LiteralPath $Path
+}
+'@)
+    [IO.File]::WriteAllText((Join-Path $gcpSetupDir 'DiscoveryProvider-GCP.ps1'), @'
+function Get-GCPWUGDevicePlan {
+    param($Plan)
+    [pscustomobject]@{ Items = @([pscustomobject]@{ Name = 'Strict proposal' }) }
+}
+function Get-GCPDiscoveryDevicePlan {
+    param($Plan)
+    return ,([ordered]@{ fixture = @{ Name='guest'; Type='VM'; IP=$null; Attrs=$Plan[0].Attributes; Items=@($Plan) } })
+}
+function Invoke-GCPWUGProvision {
+    [CmdletBinding(SupportsShouldProcess)]
+    param($Plan, $WUGRestCredentialId)
+    if ($WUGRestCredentialId -ne 77 -or $Plan[0].DeviceIP -ne 'project-good') { throw 'Incorrect provisioning parameters.' }
+    $global:GCPSetupProvisioned = $true
+}
+'@)
+    & {
+        function gcloud { $global:LASTEXITCODE = 0; if ($args[1] -eq 'print-access-token') { 'fixture-token' } }
+        function Import-Module { param($Name, [switch]$Force) }
+        function Connect-WUGServer {
+            param($serverUri, $Port, $Protocol, $Credential, [switch]$IgnoreSSLErrors, [switch]$DoNotSave)
+            if ($serverUri -ne 'wug.example' -or $Port -ne 9644 -or -not $DoNotSave) { throw 'Incorrect WUG connection.' }
+            $global:GCPSetupConnected = $true
+        }
+        function Export-DynamicDashboardHtml {
+            param($Data, $OutputPath, $ReportTitle, $CardField, $StatusField)
+            Set-Content -LiteralPath $OutputPath -Value 'fixture'
+        }
+        $previousScope = $env:WUG_VAULT_SCOPE
+        try {
+            $env:WUG_VAULT_SCOPE = 'LocalMachine'
+            $global:GCPSetupConnected = $false; $global:GCPSetupProvisioned = $false
+            $strictOutput = Join-Path $fixture 'gcp-setup-strict'
+            $planPath = Join-Path $strictOutput 'plan.clixml'
+            & (Join-Path $gcpSetupDir 'Setup-GCP-Discovery.ps1') -Target 'project-good' -KeyFilePath $gcpKey `
+                -Action DashboardAndPush -RequireCompletePush -WUGRestCredentialId 77 -NonInteractive `
+                -OutputPath $strictOutput -PlanOutputPath $planPath -SkipDashboardDeployment
+            $exported = @(Import-Clixml -LiteralPath $planPath)
+            Assert-True ($global:GCPSetupConnected -and $global:GCPSetupProvisioned -and
+                $global:GCPSetupVaultScope -eq 'LocalMachine' -and $exported[0].Name -eq 'Strict proposal' -and
+                (Test-Path -LiteralPath (Join-Path $strictOutput 'GCP-Dashboard.html'))) 'Strict GCP setup lost the selected vault, proposal, provisioning, or dashboard.'
+            $global:GCPSetupConnected = $false
+            $blocked = $false
+            try {
+                & (Join-Path $gcpSetupDir 'Setup-GCP-Discovery.ps1') -Target 'project-good' -KeyFilePath $gcpKey `
+                    -Action PushToWUG -RequireCompletePush -WUGRestCredentialId 77 -WUGServer 'other.example' `
+                    -NonInteractive -OutputPath $strictOutput
+            }
+            catch { $blocked = $_.Exception.Message -match 'does not match' }
+            Assert-True ($blocked -and -not $global:GCPSetupConnected) 'Strict GCP setup accepted a mismatched WUG server.'
+        }
+        finally {
+            $env:WUG_VAULT_SCOPE = $previousScope
+            Remove-Variable -Name GCPSetupConnected, GCPSetupProvisioned, GCPSetupVaultScope -Scope Global -ErrorAction SilentlyContinue
+        }
+    }
+    Write-Output 'PASS: GCP strict setup uses selected vault, exports proposals, pushes and generates dashboard'
+    $strictProxmoxRoot = Join-Path $fixture 'strict-proxmox'
+    $strictProxmoxDir = Join-Path $strictProxmoxRoot 'helpers\discovery'
+    $null = New-Item -ItemType Directory -Path $strictProxmoxDir, (Join-Path $strictProxmoxRoot 'functions') -Force
+    Microsoft.PowerShell.Management\Copy-Item -LiteralPath (Join-Path $discovery 'Setup-Proxmox-Discovery.ps1') -Destination $strictProxmoxDir
+    [IO.File]::WriteAllText((Join-Path $strictProxmoxRoot 'functions\Get-WUGAPIResponse.ps1'), '# fixture API helper')
+    $realHelpersLiteral = (Join-Path $discovery 'DiscoveryHelpers.ps1').Replace("'", "''")
+    $realProviderLiteral = (Join-Path $discovery 'DiscoveryProvider-Proxmox.ps1').Replace("'", "''")
+    [IO.File]::WriteAllText((Join-Path $strictProxmoxDir 'DiscoveryHelpers.ps1'), (". '$realHelpersLiteral'`n" + @'
+function Resolve-DiscoveryCredential {
+    param($Name,$CredType,$ProviderLabel,[switch]$NonInteractive,[switch]$AutoUse)
+    if ($Name -eq 'Proxmox.pve.example.Token') { return 'fixture-token' }
+    if ($Name -ne 'WUG.Server') { throw 'Unexpected vault lookup.' }
+    return @{ Server='wug.example'; Port=9644; Protocol='https'; IgnoreSSL=$false; Credential=[PSCredential]::new('fixture',(ConvertTo-SecureString 'fixture' -AsPlainText -Force)) }
+}
+function Invoke-Discovery {
+    param($ProviderName,$Target,$ApiPort,$Credential,$Options,$IgnoreCertErrors)
+    if (-not $Options.RequireCompletePush -or -not $Options.RequireCompleteInventory -or
+        $Options.PinnedCertificateSha256 -cne ('A' * 64) -or $IgnoreCertErrors) { throw 'Strict discovery flags were not forwarded.' }
+    if ($global:StrictProxmoxFixtureFailure) { Write-Warning "Discovery failed for 'pve.example'"; return }
+    return [pscustomobject]@{
+        ProviderName='Proxmox'; DeviceIP='pve.example'; Name='Guest health'; ItemType='ActiveMonitor'; MonitorType='RestApi'; UniqueKey='Proxmox:vm:100:active:status'
+        Attributes=@{ 'Proxmox.DeviceType'='VM'; 'Proxmox.VMID'='100'; 'Proxmox.GuestIdentity'='aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee' }
+        MonitorParams=@{ RestApiIgnoreCertErrors='0'; RestApiMethod='GET'; RestApiUrl='https://pve.example:8006/api2/json/nodes/node1/qemu/100/status/current'
+            RestApiComparisonList='[{"JsonPathQuery":"[''data''][''status'']","AttributeType":1,"ComparisonType":3,"CompareValue":"running"}]' }
+    }
+}
+'@))
+    [IO.File]::WriteAllText((Join-Path $strictProxmoxDir 'DiscoveryProvider-Proxmox.ps1'), (". '$realProviderLiteral'`n" + @'
+function Invoke-ProxmoxWUGProvision {
+    [CmdletBinding(SupportsShouldProcess=$true)]
+    param($Plan,$ApiBase,$PinnedCertificateSha256,$WUGRestCredentialId)
+    if ($Plan.Count -ne 1 -or $ApiBase -cne 'https://pve.example:8006/api2/json' -or
+        $WUGRestCredentialId -ne 137 -or $PinnedCertificateSha256 -cne ('A' * 64)) { throw 'Incorrect strict provisioning arguments.' }
+    $global:StrictProxmoxFixturePushes++
+    return [pscustomobject]@{ DevicesCreated=1; MonitorsCreated=1; AssignmentsCreated=1 }
+}
+'@))
+    & {
+        function Import-Module { [CmdletBinding()] param($Name,[switch]$Force) }
+        function Connect-WUGServer {
+            [CmdletBinding()]
+            param($serverUri,$Port,$Protocol,$Credential,[switch]$IgnoreSSLErrors,[switch]$DoNotSave)
+            Assert-True ($serverUri -eq 'wug.example' -and $DoNotSave -and -not $IgnoreSSLErrors) 'Strict Proxmox setup did not use the selected vault connection.'
+        }
+        $global:StrictProxmoxFixturePushes=0; $global:StrictProxmoxFixtureFailure=$false
+        $args = @{ Target=@('pve.example'); Action='PushToWUG'; RequireCompletePush=$true
+            WUGRestCredentialId=137; PinnedCertificateSha256=('A' * 64); NonInteractive=$true; OutputPath=$output }
+        & (Join-Path $strictProxmoxDir 'Setup-Proxmox-Discovery.ps1') @args
+        Assert-True ($global:StrictProxmoxFixturePushes -eq 1) 'Strict Proxmox setup did not provision.'
+        $global:StrictProxmoxFixtureFailure=$true
+        $blocked=$false
+        try { & (Join-Path $strictProxmoxDir 'Setup-Proxmox-Discovery.ps1') @args }
+        catch { $blocked=$_.Exception.Message -like '*incomplete inventory*' }
+        Assert-True ($blocked -and $global:StrictProxmoxFixturePushes -eq 1) 'Failed strict Proxmox discovery reached provisioning.'
+        Remove-Variable StrictProxmoxFixturePushes,StrictProxmoxFixtureFailure -Scope Global
+    }
+    Write-Output 'PASS: strict Proxmox setup uses complete discovery and selected vault connection'
 
     $hypervSetupDir = Join-Path $fixture 'hyperv-setup'
     $null = New-Item -ItemType Directory -Path $hypervSetupDir
@@ -1367,7 +2110,7 @@ function Sync-WUGDiscoveryMonitorAssignments {
             $script:pushCase = $case; $script:pushConnections = 0
             $targets = if ($case -eq 'missing') { @('host', 'missing') } else { @('host') }
             $collected = @('host'); $scriptDir = $discovery; $repoRoot = $root
-            $snmpVersion = 'V2'; $SnmpCredentialName = 'fixture'; $snmp = @{ Community = 'fixture' }
+            $snmpVersionName = 'V2'; $SnmpCredentialName = 'fixture'; $snmp = @{ Community = 'fixture' }
             $Protocols = @('BGP', 'LLDP')
             $counts = [ordered]@{ BGP = 0; LLDP = 0 }
             if ($case -eq 'protocol-error') { $counts.BGP = 'error' }
@@ -1381,6 +2124,53 @@ function Sync-WUGDiscoveryMonitorAssignments {
             if ($case -in @('missing', 'protocol-error', 'protocol-missing')) {
                 Assert-True ($script:pushConnections -eq 0) 'NetworkNeighbors connected before validating all target protocols.'
             }
+        }
+    }
+    & {
+        function Get-WUGCredential { [CmdletBinding()] param($Type, $SearchValue, $View) }
+        function Add-WUGCredential {
+            [CmdletBinding(SupportsShouldProcess)] param($Name, $Type, $SnmpReadCommunity, $SnmpV3Username, $SnmpV3Context, $SnmpV3AuthProtocol, $SnmpV3AuthPassword, $SnmpV3EncryptProtocol, $SnmpV3EncryptPassword)
+            $script:neighborWugCredential = $PSBoundParameters
+            return [pscustomobject]@{ id = 9 }
+        }
+        function Find-WUGDiscoveryDeviceMatch { param($Name, $Address) return [pscustomobject]@{ Found = $script:neighborExisting; LookupFailed = $false; Device = [pscustomobject]@{ id = 10 } } }
+        function Add-WUGDeviceTemplate {
+            [CmdletBinding()] param($displayName, $DeviceAddress, $Brand, $PrimaryRole, $Note, $CredentialSnmpV1, $CredentialSnmpV2, $CredentialSnmpV3)
+            $script:neighborWugTemplate = $PSBoundParameters
+            return [pscustomobject]@{ idMap = @([pscustomobject]@{ resultId = 10 }) }
+        }
+        function Get-WUGDeviceCredential { [CmdletBinding()] param($DeviceId, $Type) }
+        function Set-WUGDeviceCredential {
+            [CmdletBinding(SupportsShouldProcess)] param($DeviceId, $CredentialId, [switch]$Assign)
+            $script:neighborAssignment = $PSBoundParameters
+            return [pscustomobject]@{ success = $true }
+        }
+        $script:pushCase = 'success'
+        $script:neighborExisting = $false
+        $targets = @('192.0.2.1'); $Protocols = @('BGP'); $RequireCompletePush = $true
+        $snmpVersionName = 'V3'; $SnmpCredentialName = 'SNMP.shared'
+        $snmp = @{ Username = 'user'; Context = 'ctx'; AuthProtocol = 'SHA'; AuthPassword = 'auth'; PrivacyProtocol = 'AES128'; PrivacyPassword = 'priv' }
+        $plan = @([pscustomobject]@{ DeviceIP = '192.0.2.1'; DeviceId = 0; ItemType = 'ActiveMonitor'; Attributes = @{}; NeighborCounts = [ordered]@{ BGP = 1 } })
+        Invoke-TestPushBlock -Block $action -Confirm:$false
+        Assert-True ($script:neighborWugCredential.Type -eq 'snmpV3' -and $script:neighborWugCredential.SnmpV3Context -eq 'ctx' -and
+            $script:neighborWugCredential.SnmpV3Username -eq 'user' -and $script:neighborWugCredential.SnmpV3AuthPassword -eq 'auth' -and
+            $script:neighborWugCredential.SnmpV3EncryptPassword -eq 'priv' -and $script:neighborWugCredential.SnmpV3AuthProtocol -eq '3' -and
+            $script:neighborWugCredential.SnmpV3EncryptProtocol -eq '3' -and $script:neighborWugTemplate.CredentialSnmpV3 -eq $script:neighborWugCredential.Name -and
+            $script:neighborAssignment.CredentialId -eq '9') 'SNMPv3 WUG credential creation or new-device assignment was incorrect.'
+        $script:neighborExisting = $true; $script:neighborAssignment = $null; $script:neighborWugTemplate = $null
+        Invoke-TestPushBlock -Block $action -Confirm:$false
+        Assert-True ($script:neighborAssignment.DeviceId -eq 10 -and $script:neighborAssignment.CredentialId -eq '9' -and -not $script:neighborWugTemplate) 'SNMPv3 credential was not assigned to the existing device.'
+        $snmp.PrivacyProtocol = 'AES256'
+        $script:neighborWugCredential = $null
+        $blocked = $false
+        try { Invoke-TestPushBlock -Block $action -Confirm:$false } catch { $blocked = $_.Exception.Message -like '*does not support*' }
+        Assert-True ($blocked -and -not $script:neighborWugCredential) 'Unsupported WUG SNMPv3 protocols were not rejected.'
+        $script:neighborExisting = $false
+        foreach ($version in @('V1', 'V2')) {
+            $snmpVersionName = $version; $snmp = @{ Community = 'fixture' }
+            Invoke-TestPushBlock -Block $action -Confirm:$false
+            Assert-True ($script:neighborWugCredential.Type -eq "snmp$version" -and $script:neighborWugCredential.SnmpReadCommunity -eq 'fixture' -and
+                $script:neighborWugTemplate["CredentialSnmp$version"] -eq $script:neighborWugCredential.Name) "SNMP $version WUG credential or template assignment was incorrect."
         }
     }
     $script:pushCase = $null
@@ -1507,6 +2297,187 @@ function Sync-WUGDiscoveryMonitorAssignments {
     }
     Write-Output 'PASS: NvidiaSmi accepts resolver credentials and legacy SSH bundles'
 
+    foreach ($provider in @('CiscoWLC', 'CUCM')) {
+        & {
+            . (Join-Path $discovery 'DiscoveryHelpers.ps1')
+            $functionName = if ($provider -eq 'CiscoWLC') { 'Get-WLCResolvedSnmpSettings' } else { 'Get-CUCMResolvedSnmpSettings' }
+            $ast = Get-TestAst (Join-Path $discovery "Setup-$provider-Discovery.ps1")
+            $function = $ast.Find({
+                param($node)
+                $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $functionName
+            }, $true)
+            . ([scriptblock]::Create($function.Extent.Text))
+            function Get-DiscoveryCredential { [CmdletBinding()] param($Name) return @{ SnmpVersion = '2'; Community = 'fixture' } }
+            function Remove-DiscoveryCredential { throw 'Existing vault entry was removed.' }
+            $VaultName = 'fixture'; $NonInteractive = $true; $Action = 'Dashboard'; $SnmpVersion = 3
+            $script:InputSnmpVersionSpecified = $true
+            $blocked = $false
+            try { & $functionName | Out-Null }
+            catch { $blocked = $_.Exception.Message -like '*existing credential was not changed*' }
+            Assert-True $blocked "$provider did not safely reject an SNMP version mismatch."
+        }
+    }
+    Write-Output 'PASS: SNMP version mismatches preserve existing vault credentials'
+
+    $neighborSetupDir = Join-Path $fixture 'neighbor-failure-setup'
+    $null = New-Item -ItemType Directory -Path $neighborSetupDir
+    $neighborSetup = Join-Path $neighborSetupDir 'Setup-NetworkNeighbors-Discovery.ps1'
+    Microsoft.PowerShell.Management\Copy-Item -LiteralPath (Join-Path $discovery 'Setup-NetworkNeighbors-Discovery.ps1') -Destination $neighborSetup
+    [IO.File]::WriteAllText((Join-Path $neighborSetupDir 'DiscoveryProvider-NetworkNeighbors.ps1'), '# fixture')
+    [IO.File]::WriteAllText((Join-Path $neighborSetupDir 'DiscoveryHelpers.ps1'), @'
+function Get-DiscoveryCredential { [CmdletBinding()] param($Name) return @{ Community = 'fixture' } }
+function ConvertFrom-DiscoverySnmpCredential { param($Stored) return @{ Community = $Stored.Community; SnmpVersion = 2 } }
+function Invoke-Discovery {
+    param($ProviderName, $Target, $ApiPort, $Options)
+    foreach ($address in $Target) {
+        if ($env:WUG_NEIGHBOR_TEST_CASE -eq 'missingTarget' -and $address -eq 'host2') { continue }
+        $counts = [ordered]@{ BGP = 0; LLDP = 0 }
+        if ($address -eq 'host2' -and $env:WUG_NEIGHBOR_TEST_CASE -eq 'failed') { $counts.LLDP = 'error' }
+        if ($address -eq 'host2' -and $env:WUG_NEIGHBOR_TEST_CASE -eq 'missingProtocol') { $counts.Remove('LLDP') }
+        [pscustomobject]@{ DeviceIP = $address; ItemType = 'Inventory'; NeighborCounts = $counts; NeighborRows = @() }
+    }
+}
+'@)
+    $previousNeighborCase = $env:WUG_NEIGHBOR_TEST_CASE
+    try {
+        foreach ($case in @('empty', 'failed', 'missingProtocol', 'missingTarget')) {
+            $env:WUG_NEIGHBOR_TEST_CASE = $case
+            $command = "& '$(Join-Path $discovery 'Invoke-DiscoveryTask.ps1')' -Script '$neighborSetup' -TaskName 'neighbor-test' -ScriptArgs 'Target=host1,host2;Protocols=BGP,LLDP;Action=None;NonInteractive=true;OutputPath=$neighborSetupDir'"
+            $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($command))
+            $stdout = Join-Path $fixture "neighbor-$case-out.txt"
+            $stderr = Join-Path $fixture "neighbor-$case-err.txt"
+            $process = Start-Process -FilePath 'powershell.exe' -ArgumentList "-NoProfile -ExecutionPolicy Bypass -EncodedCommand $encoded" `
+                -RedirectStandardOutput $stdout -RedirectStandardError $stderr -Wait -PassThru -NoNewWindow
+            Assert-True (($process.ExitCode -ne 0) -eq ($case -ne 'empty')) "Network Neighbors scheduled $case returned exit code $($process.ExitCode)."
+            if ($case -ne 'empty') {
+                $expected = if ($case -eq 'missingTarget') { "Network neighbor discovery returned no protocol results for 'host2'." } else { "LLDP discovery failed for 'host2'." }
+                Assert-True ((Get-Content -LiteralPath $stdout -Raw).Contains($expected)) "Network Neighbors scheduled $case failed for an unexpected reason."
+            }
+        }
+        $env:WUG_NEIGHBOR_TEST_CASE = 'failed'
+        & $neighborSetup -Target @('host1', 'host2') -Protocols BGP,LLDP -Action None -OutputPath $neighborSetupDir | Out-Null
+    }
+    finally { $env:WUG_NEIGHBOR_TEST_CASE = $previousNeighborCase }
+    Write-Output 'PASS: NetworkNeighbors scheduled failures and empty tables'
+
+    & {
+        $previousLocalAppData = $env:LOCALAPPDATA
+        $previousVaultScope = $env:WUG_VAULT_SCOPE
+        $env:LOCALAPPDATA = Join-Path $fixture 'isolated-snmp-vault'
+        $env:WUG_VAULT_SCOPE = 'CurrentUser'
+        try {
+            $wlc = Join-Path $discovery 'Setup-CiscoWLC-Discovery.ps1'
+            $cucm = Join-Path $discovery 'Setup-CUCM-Discovery.ps1'
+            $neighbors = Join-Path $discovery 'Setup-NetworkNeighbors-Discovery.ps1'
+            foreach ($case in @('v1', 'v2', 'v3', 'authNoPriv')) {
+                $version = if ($case -eq 'v1') { 1 } elseif ($case -eq 'v2') { 2 } else { 3 }
+                $profileName = "SNMP.$case"
+                $args = @{ SnmpProfile = $profileName; SnmpVersion = $version; Action = 'None'; CollectCredentialsOnly = $true }
+                if ($version -eq 3) {
+                    $args.Community = ''; $args.SnmpUsername = 'fixture'; $args.SnmpContext = 'context'
+                    $args.SnmpAuthProtocol = 'SHA'; $args.SnmpAuthPassword = 'authentication'
+                    $args.SnmpPrivacyProtocol = if ($case -eq 'authNoPriv') { 'None' } else { 'AES128' }
+                    if ($case -ne 'authNoPriv') { $args.SnmpPrivacyPassword = 'privacy' }
+                }
+                else { $args.Community = 'fixture-community' }
+                & $wlc @args
+                $vaultFile = Join-Path $env:LOCALAPPDATA "WhatsUpGoldPS\DiscoveryHelpers\Vault\$profileName.cred"
+                $before = [IO.File]::ReadAllBytes($vaultFile)
+                foreach ($setup in @($wlc, $cucm, $neighbors)) {
+                    & $setup -Target 'fixture' -SnmpProfile $profileName -SnmpVersion $version -Action None -CollectCredentialsOnly -NonInteractive
+                    Assert-True ([Convert]::ToBase64String($before) -eq [Convert]::ToBase64String([IO.File]::ReadAllBytes($vaultFile))) "$case profile was overwritten by $setup."
+                    $wrongVersion = if ($version -eq 3) { 2 } else { 3 }
+                    $blocked = $false
+                    try { & $setup -Target 'fixture' -SnmpProfile $profileName -SnmpVersion $wrongVersion -Action None -CollectCredentialsOnly -NonInteractive }
+                    catch { $blocked = $true }
+                    Assert-True ($blocked -and [Convert]::ToBase64String($before) -eq [Convert]::ToBase64String([IO.File]::ReadAllBytes($vaultFile))) "$setup failed to preserve the $case profile on mismatch."
+                }
+            }
+            $badFile = Join-Path $env:LOCALAPPDATA 'WhatsUpGoldPS\DiscoveryHelpers\Vault\SNMP.bad.cred'
+            $validFile = Join-Path $env:LOCALAPPDATA 'WhatsUpGoldPS\DiscoveryHelpers\Vault\SNMP.v2.cred'
+            foreach ($failure in @('malformed', 'expired', 'integrity')) {
+                if ($failure -eq 'malformed') { $badContent = '{invalid json' }
+                else {
+                    $bad = Get-Content -LiteralPath $validFile -Raw | ConvertFrom-Json
+                    if ($failure -eq 'expired') { $bad.ExpiresUtc = '2000-01-01T00:00:00Z' }
+                    else { $bad.Integrity = 'invalid' }
+                    $badContent = $bad | ConvertTo-Json -Depth 10
+                }
+                [IO.File]::WriteAllText($badFile, $badContent)
+                foreach ($setup in @($wlc, $cucm, $neighbors)) {
+                    $blocked = $false
+                    try { & $setup -Target 'fixture' -SnmpProfile 'SNMP.bad' -Action None -CollectCredentialsOnly -NonInteractive }
+                    catch { $blocked = $true }
+                    Assert-True ($blocked -and [IO.File]::ReadAllText($badFile) -eq $badContent) "$setup replaced or accepted a $failure profile."
+                }
+            }
+        }
+        finally {
+            $env:LOCALAPPDATA = $previousLocalAppData
+            $env:WUG_VAULT_SCOPE = $previousVaultScope
+        }
+    }
+    Write-Output 'PASS: isolated shared SNMP vault profiles across setup helpers'
+
+    & {
+        . (Join-Path $discovery 'DiscoveryHelpers.ps1')
+        & {
+            Set-StrictMode -Version Latest
+            $legacy = ConvertFrom-DiscoverySnmpCredential @{ Community = 'fixture' }
+            Assert-True ($legacy.SnmpVersion -eq 2 -and $legacy.Community -eq 'fixture') 'Legacy SNMP community failed under strict mode.'
+            $noAuth = ConvertFrom-DiscoverySnmpCredential @{ Username = 'user' }
+            Assert-True ($noAuth.SnmpVersion -eq 3 -and $noAuth.AuthProtocol -eq 'None') 'Minimal SNMPv3 profile failed under strict mode.'
+        }
+        foreach ($version in 1, 2) {
+            $profile = ConvertFrom-DiscoverySnmpCredential @{ SnmpVersion = "$version"; Community = 'fixture' }
+            Assert-True ($profile.SnmpVersion -eq $version -and $profile.Community -eq 'fixture') "SNMPv$version profile was changed."
+            $converted = ConvertFrom-VaultStored -Stored @{ SnmpVersion = "$version"; Community = 'fixture' } -CredType SNMPv2
+            Assert-True ($converted.Version -eq $version) "Legacy resolver lost SNMPv$version."
+        }
+        $profile = ConvertFrom-DiscoverySnmpCredential @{ Username = 'user'; Context = 'ctx'; AuthProtocol = '2'; AuthPassword = 'auth'; PrivacyProtocol = '2'; PrivacyPassword = 'priv' }
+        Assert-True ($profile.SnmpVersion -eq 3 -and $profile.AuthProtocol -eq 'SHA' -and $profile.PrivacyProtocol -eq 'AES128' -and $profile.Context -eq 'ctx') 'Legacy SNMPv3 profile conversion failed.'
+        $blocked = $false
+        try { ConvertFrom-VaultStored -Stored @{ Username = 'user' } -CredType SNMPv2 | Out-Null } catch { $blocked = $true }
+        Assert-True $blocked 'SNMPv3 profile was silently treated as a community.'
+        $blocked = $false
+        try { ConvertFrom-DiscoverySnmpCredential @{ SnmpVersion = '3'; Username = 'user'; AuthProtocol = 'None'; PrivacyProtocol = 'AES128'; PrivacyPassword = 'priv' } | Out-Null } catch { $blocked = $true }
+        Assert-True $blocked 'SNMPv3 privacy without authentication was accepted.'
+
+        function Register-DiscoveryProvider { param($Name, $MatchAttribute, $AuthType, $DefaultPort, $DefaultProtocol, $IgnoreCertErrors, $DiscoverScript) $script:neighborDiscoveryFixture = $DiscoverScript }
+        . (Join-Path $discovery 'DiscoveryProvider-NetworkNeighbors.ps1')
+        function Import-Module { [CmdletBinding()] param($Name) }
+        function Import-SharpSnmpLib { [CmdletBinding()] param() }
+        function Invoke-SNMPBulkWalkFriendly {
+            [CmdletBinding()] param($Target, $Table, $Version, $Port, $Timeout, $MaxRepetitions, $Username, $ContextName, $AuthProtocol, $AuthPassword, $PrivProtocol, $PrivPassword)
+            $script:neighborWalkFixture = $PSBoundParameters
+            $data = [pscustomobject]@{ TypeCode = 'Integer32' }
+            $data | Add-Member ScriptMethod ToString { '6' } -Force
+            return [pscustomobject]@{ Variables = @([pscustomobject]@{ Id = '1.2.3.4'; Data = $data }) }
+        }
+        $rows = @(Get-NetworkNeighborSnmpV3Table -Target '192.0.2.1' -BaseOid '1.2.3' -Settings $profile -Port 1161 -Timeout 1234)
+        Assert-True ($rows.Count -eq 1 -and $rows[0].OID -eq '1.2.3.4' -and $rows[0].Value -eq '6' -and
+            $script:neighborWalkFixture.ContextName -eq 'ctx' -and $script:neighborWalkFixture.Port -eq 1161 -and
+            $script:neighborWalkFixture.AuthProtocol -eq 'SHA' -and $script:neighborWalkFixture.PrivProtocol -eq 'AES128') 'SNMPv3 neighbor transport lost credentials, context, port or table values.'
+        function Get-NetworkNeighborSnmpV3Table {
+            param($Target, $BaseOid, $Settings, $Port, $Timeout)
+            $script:neighborTables.Add($BaseOid)
+            switch ($BaseOid) {
+                '1.3.6.1.2.1.15.3.1' { return @([pscustomobject]@{ OID="$BaseOid.2.192.0.2.2"; Value='6' }) }
+                '1.3.6.1.4.1.9.9.449.1.4.1.1' { return @([pscustomobject]@{ OID="$BaseOid.3.1"; Value='192.0.2.2' }) }
+                '1.3.6.1.4.1.9.9.23.1.2.1.1' { return @([pscustomobject]@{ OID="$BaseOid.6.1.1"; Value='switch' }) }
+                '1.0.8802.1.1.2.1.4.1.1' { return @([pscustomobject]@{ OID="$BaseOid.9.1.1.1"; Value='switch' }) }
+                default { throw "Unexpected table $BaseOid" }
+            }
+        }
+        $script:neighborTables = [Collections.Generic.List[string]]::new()
+        $ctx = @{ Options = @{ SnmpVersion = 'V3'; SnmpSettings = $profile; SnmpPort = 1161; Protocols = @('BGP','EIGRP','CDP','LLDP') }; DeviceIP = '192.0.2.1'; DeviceId = 1 }
+        $plan = @(& $script:neighborDiscoveryFixture $ctx)
+        $carrier = $plan | Where-Object { $_.PSObject.Properties['NeighborCounts'] } | Select-Object -First 1
+        Assert-True ($script:neighborTables.Count -eq 4 -and @($carrier.NeighborRows).Count -eq 4 -and
+            @($carrier.NeighborCounts.Values | Where-Object { $_ -ne 1 }).Count -eq 0) 'SNMPv3 did not collect and decode all neighbor protocol tables.'
+    }
+    Write-Output 'PASS: shared SNMP profiles and SNMPv3 neighbor transport'
+
     $unifiSetupDir = Join-Path $fixture 'unifi-setup'
     $null = New-Item -ItemType Directory -Path $unifiSetupDir
     Microsoft.PowerShell.Management\Copy-Item -LiteralPath (Join-Path $discovery 'Setup-UniFi-Discovery.ps1') -Destination $unifiSetupDir
@@ -1549,10 +2520,56 @@ function Connect-WUGDiscoveryServer { param($WUGServer, $WUGCredential) throw 'f
     foreach ($part in @('IncludeProtect=true', 'UseSeparateProtectKey=true', 'AllowApiKeyInMonitorLibrary=true')) {
         Assert-True ($global:WUGDiscoveryTestTaskArguments.Contains($part)) "Scheduler omitted $part."
     }
-    foreach ($provider in @('AWS', 'Azure', 'Bigleaf', 'GCP', 'Linux', 'NetworkNeighbors', 'Nutanix', 'NvidiaSmi', 'OCI', 'Proxmox', 'Redfish', 'VMware', 'WindowsAttributes', 'WindowsDiskIO')) {
-        & $scheduler -Mode Provider -Provider $provider -Target 'target' -Action PushToWUG -OutputPath $output
+    foreach ($pushAction in @('PushToWUG', 'DashboardAndPush')) {
+        foreach ($encoded in @($false, $true)) {
+            $global:WUGDiscoveryTestRegistered = $false
+            $blocked = $false
+            try {
+                & $scheduler -Mode Provider -Provider Proxmox -Target 'target' -Action $pushAction `
+                    -OutputPath $output -UseEncodedCommand:$encoded
+            }
+            catch { $blocked = $_.Exception.Message -match 'Proxmox provider push requires' }
+            Assert-True ($blocked -and -not $global:WUGDiscoveryTestRegistered) 'The scheduler must reject Proxmox pushes without pinned TLS and a selected credential.'
+            $global:WUGDiscoveryTestRegistered = $false
+            $blocked = $false
+            try {
+                & $scheduler -Mode Provider -Provider Azure -Target 'target' -Action $pushAction `
+                    -OutputPath $output -UseEncodedCommand:$encoded
+            }
+            catch { $blocked = $_.Exception.Message -match 'Azure provider push requires' }
+            Assert-True ($blocked -and -not $global:WUGDiscoveryTestRegistered) 'The scheduler must reject Azure pushes without explicit scope, credential and visibility.'
+        }
+    }
+    $azureTenant = '11111111-2222-3333-4444-555555555555'
+    $azureSubscription = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee'
+    $azureProviderArgs = @{
+        Mode = 'Provider'; Provider = 'Azure'; Target = $azureTenant; Action = 'PushToWUG'
+        AzureSubscriptionFilter = $azureSubscription; WUGRestCredentialId = 77
+        AzureConfirmSubscriptionVisibility = $true; OutputPath = $output
+    }
+    foreach ($encoded in @($false, $true)) {
+        $global:WUGDiscoveryTestRegistered = $false
+        & $scheduler @azureProviderArgs -UseEncodedCommand:$encoded
+        Assert-True $global:WUGDiscoveryTestRegistered 'The scheduler must register fully specified strict Azure pushes.'
+        if ($encoded) {
+            $command = ($global:WUGDiscoveryTestTaskArguments -split '-EncodedCommand ')[1]
+            $wrapper = [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String($command))
+            foreach ($part in @('-RequireCompletePush', '-ConfirmSubscriptionVisibility', '-WUGRestCredentialId 77', $azureSubscription)) {
+                Assert-True ($wrapper.Contains($part)) "Azure encoded provider omitted $part."
+            }
+        }
+        else {
+            foreach ($part in @('RequireCompletePush=true', 'ConfirmSubscriptionVisibility=true', 'WUGRestCredentialId=77')) {
+                Assert-True ($global:WUGDiscoveryTestTaskArguments.Contains($part)) "Azure provider omitted $part."
+            }
+        }
+    }
+    foreach ($provider in @('AWS', 'Bigleaf', 'GCP', 'Linux', 'NetworkNeighbors', 'Nutanix', 'NvidiaSmi', 'OCI', 'Redfish', 'VMware', 'WindowsAttributes', 'WindowsDiskIO')) {
+        $providerArgs = @{ Mode = 'Provider'; Provider = $provider; Target = 'target'; Action = 'PushToWUG'; OutputPath = $output }
+        if ($provider -eq 'GCP') { $providerArgs.Target = 'project-a'; $providerArgs.WUGRestCredentialId = 77 }
+        & $scheduler @providerArgs
         Assert-True ($global:WUGDiscoveryTestTaskArguments.Contains('RequireCompletePush=true')) "Scheduler omitted strict completeness for $provider."
-        & $scheduler -Mode Provider -Provider $provider -Target 'target' -Action PushToWUG -OutputPath $output -UseEncodedCommand
+        & $scheduler @providerArgs -UseEncodedCommand
         $encoded = ($global:WUGDiscoveryTestTaskArguments -split '-EncodedCommand ')[1]
         $providerWrapper = [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String($encoded))
         Assert-True ($providerWrapper.Contains('-RequireCompletePush')) "Encoded scheduler omitted strict completeness for $provider."
@@ -1590,8 +2607,18 @@ function Connect-WUGDiscoveryServer { param($WUGServer, $WUGCredential) throw 'f
     }
     $blocked = $false
     try { & $scheduler -Mode Runner -RunnerProviders Azure -PushToWUG -OutputPath $output -ErrorAction Stop }
-    catch { $blocked = $_.Exception.Message -match 'explicitly selecting only' }
-    Assert-True $blocked 'Scheduler accepted a runner push provider without verified strict completeness.'
+    catch { $blocked = $_.Exception.Message -match 'Azure runner push requires' }
+    Assert-True $blocked 'Scheduler accepted an Azure runner push without explicit scope, credential and visibility confirmation.'
+    $azureRunnerArgs = @{
+        Mode = 'Runner'; RunnerProviders = @('Azure'); PushToWUG = $true; OutputPath = $output
+        AzureTarget = $azureTenant; AzureSubscriptionFilter = $azureSubscription
+        AzureWUGRestCredentialId = 77; AzureConfirmSubscriptionVisibility = $true
+    }
+    foreach ($encoded in @($false, $true)) {
+        $global:WUGDiscoveryTestRegistered = $false
+        & $scheduler @azureRunnerArgs -UseEncodedCommand:$encoded
+        Assert-True $global:WUGDiscoveryTestRegistered 'The scheduler must register fully specified strict Azure runner pushes.'
+    }
     & $scheduler -Mode Runner -RunnerProviders F5,Fortinet -F5Target 'f5a','f5b' -FortinetTarget 'fw' `
         -RequiredVpnTunnels 'branch1','branch2' -RequiredHaMembers 'fw-b' -RequiredLicenseStatuses 'support=licensed' `
         -PushToWUG -OutputPath $output -UseEncodedCommand
@@ -1615,17 +2642,26 @@ function Connect-WUGDiscoveryServer { param($WUGServer, $WUGCredential) throw 'f
         Mode = 'Runner'; RunnerProviders = @('HyperV', 'LoadMaster', 'Nutanix', 'Proxmox', 'VMware')
         HyperVTarget = 'hyperv.example'; LoadMasterTarget = 'lb.example'; LoadMasterAuthMethod = 'Password'; NutanixTarget = 'nx.example'
         ProxmoxTarget = 'pve.example'; VMwareTarget = 'vcenter.example'; OutputPath = $output
+        ProxmoxPinnedCertificateSha256 = ('A' * 64)
     }
     & $scheduler @hostArgs
     foreach ($part in @('HyperVTarget=hyperv.example', 'LoadMasterTarget=lb.example', 'LoadMasterAuthMethod=Password', 'NutanixTarget=nx.example', 'ProxmoxTarget=pve.example', 'VMwareTarget=vcenter.example')) {
         Assert-True ($global:WUGDiscoveryTestTaskArguments.Contains($part)) "Scheduler omitted direct-provider target $part."
     }
+    Assert-True ($global:WUGDiscoveryTestTaskArguments.Contains("ProxmoxPinnedCertificateSha256=$('A' * 64)")) 'Scheduler omitted the Proxmox runner pin.'
     & $scheduler @hostArgs -UseEncodedCommand
     $encoded = ($global:WUGDiscoveryTestTaskArguments -split '-EncodedCommand ')[1]
     $runnerWrapper = [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String($encoded))
     foreach ($part in @("-HyperVTarget 'hyperv.example'", "-LoadMasterTarget 'lb.example'", '-LoadMasterAuthMethod Password', "-NutanixTarget 'nx.example'", "-ProxmoxTarget 'pve.example'", "-VMwareTarget 'vcenter.example'")) {
         Assert-True ($runnerWrapper.Contains($part)) "Encoded scheduler omitted direct-provider target $part."
     }
+    Assert-True ($runnerWrapper.Contains("-ProxmoxPinnedCertificateSha256 '$('A' * 64)'")) 'Encoded scheduler omitted the Proxmox runner pin.'
+    & $scheduler -Mode Provider -Provider Proxmox -Target 'pve.example' -Action Dashboard -ProxmoxPinnedCertificateSha256 ('A' * 64) -OutputPath $output
+    Assert-True ($global:WUGDiscoveryTestTaskArguments.Contains("PinnedCertificateSha256=$('A' * 64)")) 'Scheduler omitted the Proxmox provider pin.'
+    & $scheduler -Mode Provider -Provider Proxmox -Target 'pve.example' -Action Dashboard -ProxmoxPinnedCertificateSha256 ('A' * 64) -OutputPath $output -UseEncodedCommand
+    $encoded = ($global:WUGDiscoveryTestTaskArguments -split '-EncodedCommand ')[1]
+    $runnerWrapper = [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String($encoded))
+    Assert-True ($runnerWrapper.Contains("-PinnedCertificateSha256 '$('A' * 64)'")) 'Encoded scheduler omitted the Proxmox provider pin.'
     & $scheduler -Mode Runner -RunnerProviders GCP -GCPTarget 'project-a','project-b' -OutputPath $output
     Assert-True ($global:WUGDiscoveryTestTaskArguments.Contains('GCPTarget=project-a,project-b')) 'Scheduler omitted GCP projects.'
     & $scheduler -Mode Runner -RunnerProviders GCP -GCPTarget 'project-a','project-b' -OutputPath $output -UseEncodedCommand
@@ -1840,7 +2876,7 @@ function Connect-WUGDiscoveryServer { param($WUGServer, $WUGCredential) throw 'f
             return [pscustomobject]@{ Variables = @([pscustomobject]@{ Id = "$Table.999.1.2.3.4.5.6"; Data = 'fixture' }) }
         }
         function Invoke-SNMPBulkWalkFriendly {
-            [CmdletBinding()] param($Target, $Table, $Version, $Timeout, $MaxRepetitions, $Username, $AuthProtocol, $AuthPassword, $PrivProtocol, $PrivPassword)
+            [CmdletBinding()] param($Target, $Table, $Version, $Timeout, $MaxRepetitions, $Username, $ContextName, $Port, $AuthProtocol, $AuthPassword, $PrivProtocol, $PrivPassword)
             $script:wlcWalks.Add("v3|$Target|$Table|$Version|$Username|$Timeout|$MaxRepetitions")
             return [pscustomobject]@{ Variables = @() }
         }
@@ -1864,7 +2900,7 @@ function Connect-WUGDiscoveryServer { param($WUGServer, $WUGCredential) throw 'f
         }, $true)
         if (-not $dispatch) { throw 'Cisco WLC setup walk dispatch not found.' }
         $walkBlock = [scriptblock]::Create($dispatch.Extent.Text)
-        $snmpSettings = @{ Community = 'fixture-community'; Username = 'fixture-user'; AuthProtocol = 'SHA'; AuthPassword = 'auth'; PrivacyProtocol = 'AES'; PrivacyPassword = 'priv' }
+        $snmpSettings = @{ Community = 'fixture-community'; Username = 'fixture-user'; Context = ''; Port = 161; AuthProtocol = 'SHA'; AuthPassword = 'auth'; PrivacyProtocol = 'AES'; PrivacyPassword = 'priv' }
         foreach ($snmpVersionStr in @('V1', 'V2', 'V3')) {
             $walkParams = @{ Target = '192.0.2.1'; Table = '1.2.3'; MaxRepetitions = 25; Timeout = 1234; ErrorAction = 'Stop' }
             . $walkBlock
@@ -2513,13 +3549,23 @@ function Connect-OCIProfile {
     param($ConfigFile, $Profile)
     $global:OCIFixtureConnection = @{ ConfigFile = $ConfigFile; Profile = $Profile }
 }
+function Get-OCISubscribedRegions {
+    param($TenancyId, $ConfigFile, $Profile)
+    if ($TenancyId -ne 'ocid1.tenancy.profilea' -or $Profile -ne 'profile-a') { throw 'Incorrect OCI region lookup.' }
+    return @('region-a','region-b')
+}
 function Invoke-Discovery {
-    param($ProviderName, $Target, $Credential)
-    $global:OCIFixtureDiscovery = @{ Provider = $ProviderName; Target = $Target; Credential = $Credential }
+    [CmdletBinding()]
+    param($ProviderName, $Target, $Credential, $Options)
+    if ($global:OCIFixtureFailure -or ($global:OCIFixtureFailedRegion -and $Credential.Region -eq $global:OCIFixtureFailedRegion)) {
+        Write-Warning "Discovery failed for 'OCI' ($Target): fixture failure"; return
+    }
+    if ($Credential.Region) { $global:OCIFixtureRegions += $Credential.Region }
+    $global:OCIFixtureDiscovery = @{ Provider = $ProviderName; Target = $Target; Credential = $Credential; Options = $Options }
     return [pscustomobject]@{
         DeviceName = 'resource-a'; DeviceIP = '192.0.2.10'; ProviderName = 'OCI'
-        Name = 'ping'; ItemType = 'ActiveMonitor'; MonitorType = 'Ping'; UniqueKey = 'oci:ping'
-        MonitorParams = @{}; Attributes = @{ 'OCI.DeviceType' = 'Compute'; 'OCI.InstanceId' = 'id'; ComputedDisplayName = 'resource-a' }
+        Name = 'ping'; ItemType = 'ActiveMonitor'; MonitorType = 'Ping'; UniqueKey = "oci:$($Credential.Region):ping"
+        MonitorParams = @{}; Attributes = @{ 'OCI.DeviceType' = 'Compute'; 'OCI.InstanceId' = "id-$($Credential.Region)"; 'OCI.Region' = $Credential.Region; ComputedDisplayName = 'resource-a' }
     }
 }
 function Export-DiscoveryRunnerPlan { param($Plan, $Path) Export-Clixml -InputObject @($Plan) -LiteralPath $Path }
@@ -2529,14 +3575,37 @@ function Export-DiscoveryPlan {
 }
 '@
     [IO.File]::WriteAllText((Join-Path $ociSetupDir 'DiscoveryHelpers.ps1'), $ociFixtureHelpers)
+    [IO.File]::WriteAllText((Join-Path $ociSetupDir 'CloudCostHelpers.ps1'), @'
+function Get-OCICostQuotaFinding {
+    param($CompartmentId, $CompartmentName, $Region, $ConfigFile, $Profile, $UnitPrice)
+    $global:OCIFixtureCostRequests += @{ CompartmentId = $CompartmentId; Region = $Region; ConfigFile = $ConfigFile; Profile = $Profile }
+}
+'@)
     $global:OCIFixtureConfig = $ociConfigPath
     $global:OCIFixtureTenancy = 'ocid1.tenancy.profilea'
     $ociActualOutput = Join-Path $fixture 'oci-actual'
     $ociActual = Join-Path $ociSetupDir 'Setup-OCI-Discovery.ps1'
     & $ociActual -Action ExportJSON -NonInteractive -OutputPath $ociActualOutput -PlanOutputPath (Join-Path $ociActualOutput 'native.clixml')
-    Assert-True ($global:OCIFixtureConnection.Profile -eq 'profile-a' -and $global:OCIFixtureDiscovery.Target -eq 'ocid1.tenancy.profilea') 'OCI setup did not use the vaulted config, profile and tenancy.'
+    Assert-True ($global:OCIFixtureConnection.Profile -eq 'profile-a' -and $global:OCIFixtureDiscovery.Target -eq 'ocid1.tenancy.profilea' -and
+        $global:OCIFixtureDiscovery.Options.RequireCompleteInventory) 'OCI setup did not use the vaulted config, profile, tenancy and strict inventory.'
     & $ociActual -Action ExportJSON -NonInteractive -Profile 'profile-b' -Region 'region-a' -OutputPath $ociActualOutput
     Assert-True ($global:OCIFixtureConnection.Profile -eq 'profile-b' -and $global:OCIFixtureDiscovery.Target -eq 'ocid1.tenancy.profileb' -and $global:OCIFixtureDiscovery.Credential.Region -eq 'region-a') 'OCI setup did not honor the selected profile and region.'
+    $global:OCIFixtureRegions = @()
+    $global:OCIFixtureCostRequests = @()
+    $allRegionsPath = Join-Path $ociActualOutput 'all-regions.clixml'
+    & $ociActual -Action ExportJSON -NonInteractive -Region all -IncludeCostAndQuota -OutputPath $ociActualOutput -PlanOutputPath $allRegionsPath
+    $allRegionItems = @(foreach ($item in (Import-Clixml -LiteralPath $allRegionsPath)) { $item })
+    Assert-True (($global:OCIFixtureRegions -join ',') -eq 'region-a,region-b' -and $allRegionItems.Count -eq 2) 'OCI setup did not combine every subscribed region.'
+    Assert-True ($global:OCIFixtureCostRequests.Count -eq 2 -and
+        ($global:OCIFixtureCostRequests.Region -join ',') -eq 'region-a,region-b' -and
+        @($global:OCIFixtureCostRequests | Where-Object { $_.ConfigFile -ne $ociConfigPath -or $_.Profile -ne 'profile-a' }).Count -eq 0) 'OCI cost analysis lost its regional or credential scope.'
+    $global:OCIFixtureFailedRegion = 'region-b'
+    $partialRegionsPath = Join-Path $ociActualOutput 'partial-regions.clixml'
+    $blocked = $false
+    try { & $ociActual -Action ExportJSON -NonInteractive -Region all -OutputPath $ociActualOutput -PlanOutputPath $partialRegionsPath }
+    catch { $blocked = $_.Exception.Message -match 'incomplete inventory was not exported' }
+    Assert-True ($blocked -and -not (Test-Path -LiteralPath $partialRegionsPath)) 'OCI setup exported a partial multi-region plan.'
+    Remove-Variable -Name OCIFixtureRegions, OCIFixtureFailedRegion, OCIFixtureCostRequests -Scope Global
     & $ociActual -Action ExportJSON -NonInteractive -ConfigFile $ociConfigPath -Target 'ocid1.tenancy.explicit' -OutputPath $ociActualOutput
     Assert-True (-not $global:OCIFixtureConnection.Profile -and $global:OCIFixtureDiscovery.Target -eq 'ocid1.tenancy.explicit') 'OCI setup did not honor explicit config and tenancy.'
     $global:OCIFixtureTenancy = 'ocid1.tenancy.default'
@@ -2545,6 +3614,13 @@ function Export-DiscoveryPlan {
     catch { $blocked = $_.Exception.Message -match 'vault tenancy does not match' }
     Assert-True $blocked 'OCI setup accepted a vault tenancy from a different profile.'
     Assert-True (Test-Path -LiteralPath (Join-Path $ociActualOutput 'native.clixml')) 'OCI setup did not export its runner plan.'
+    $global:OCIFixtureFailure = $true
+    $partialPath = Join-Path $ociActualOutput 'partial.clixml'
+    $blocked = $false
+    try { & $ociActual -Action ExportJSON -NonInteractive -ConfigFile $ociConfigPath -Target 'ocid1.tenancy.explicit' -OutputPath $ociActualOutput -PlanOutputPath $partialPath }
+    catch { $blocked = $_.Exception.Message -match 'incomplete inventory was not exported' }
+    Assert-True ($blocked -and -not (Test-Path -LiteralPath $partialPath)) 'OCI setup must not export failed inventory.'
+    Remove-Variable -Name OCIFixtureFailure -Scope Global
     Remove-Variable -Name OCIFixtureConfig, OCIFixtureTenancy, OCIFixtureConnection, OCIFixtureDiscovery -Scope Global
     Write-Output 'PASS: OCI setup vault defaults and explicit profile selection'
 
@@ -2563,8 +3639,11 @@ function Resolve-DiscoveryCredential {
     return [PSCredential]::new('tenant-a|app-a', (ConvertTo-SecureString 'fixture-secret' -AsPlainText -Force))
 }
 function Invoke-Discovery {
-    param($ProviderName, $Target, $Credential)
+    [CmdletBinding()]
+    param($ProviderName, $Target, $Credential, $Options)
     if ($ProviderName -ne 'Azure' -or $Credential.TenantId -ne 'tenant-a' -or $Credential.ApplicationId -ne 'app-a' -or $Credential.ClientSecret -ne 'fixture-secret' -or -not $Credential.UseRestApi) { throw 'Incorrect Azure discovery credentials.' }
+    if (-not $Options.RequireCompleteInventory) { throw 'Azure strict inventory was not requested.' }
+    if ($global:AzureFixtureFailure) { Write-Warning "Discovery failed for 'Azure' ($Target): fixture failure"; return }
     $global:AzureFixtureTarget = $Target[0]
     return [pscustomobject]@{
         DeviceName = 'resource-a'; DeviceIP = '192.0.2.10'; ProviderName = 'Azure'
@@ -2589,6 +3668,13 @@ function Export-DiscoveryPlan {
         Assert-True ($global:AzureFixtureTarget -eq $expectedTarget) "Azure setup lost the subscription selection for $format."
         Assert-True ((Test-Path -LiteralPath $nativePath) -and (Test-Path -LiteralPath (Join-Path $azureActualOutput 'azure-discovery-plan.json'))) "Azure setup did not export its plan for $format."
     }
+    $global:AzureFixtureFailure = $true
+    $partialPath = Join-Path $azureActualOutput 'partial.clixml'
+    $blocked = $false
+    try { & (Join-Path $azureSetupDir 'Setup-Azure-Discovery.ps1') -Target 'tenant-a' -Action ExportJSON -NonInteractive -OutputPath $azureActualOutput -PlanOutputPath $partialPath }
+    catch { $blocked = $_.Exception.Message -match 'incomplete inventory was not exported' }
+    Assert-True ($blocked -and -not (Test-Path -LiteralPath $partialPath)) 'Azure setup must not export failed inventory.'
+    Remove-Variable -Name AzureFixtureFailure -Scope Global
     Remove-Variable -Name AzureFixtureCredentialFormat, AzureFixtureTarget -Scope Global
     Write-Output 'PASS: Azure setup REST credential formats and subscription selection'
 
@@ -2604,7 +3690,7 @@ function Export-DiscoveryPlan {
     [IO.File]::WriteAllText((Join-Path $setupDir 'DiscoveryHelpers.ps1'), $exportFunction.Extent.Text)
     $stub = @(
         '[CmdletBinding()]'
-        'param([string[]]$Target,[int]$ApiPort=2375,[int]$MaxDevicesPerSite=100,[string]$Action,[string]$OutputPath,[string]$PlanOutputPath,[switch]$NonInteractive,[switch]$IncludeProtect,[switch]$UseSeparateProtectKey,[switch]$AllowApiKeyInMonitorLibrary,[switch]$SkipDashboardDeployment,[switch]$RequireCompletePush,[string]$WUGServer,[string[]]$RequiredVpnTunnels,[string[]]$RequiredHaMembers,[string[]]$RequiredLicenseStatuses)'
+        'param([string[]]$Target,[int]$ApiPort=2375,[int]$MaxDevicesPerSite=100,[string]$Action,[string]$OutputPath,[string]$PlanOutputPath,[string]$SnmpProfile,[int]$SnmpVersion,[switch]$NonInteractive,[switch]$IncludeProtect,[switch]$UseSeparateProtectKey,[switch]$AllowApiKeyInMonitorLibrary,[switch]$SkipDashboardDeployment,[switch]$RequireCompletePush,[string]$WUGServer,[string[]]$RequiredVpnTunnels,[string[]]$RequiredHaMembers,[string[]]$RequiredLicenseStatuses)'
         'if (-not $NonInteractive) { throw "Expected non-interactive" }'
         '$provider = (Split-Path -Leaf $MyInvocation.MyCommand.Path) -replace "^Setup-|-Discovery\.ps1$",""'
         '$deploymentProviders = @("AWS","Azure","Bigleaf","CiscoWLC","CUCM","Docker","F5","Fortinet","GCP","HyperV","MSCluster","MSSQL","Nutanix","NvidiaSmi","OCI","Proxmox","VMware","WindowsAttributes","WindowsDiskIO")'
@@ -2613,10 +3699,12 @@ function Export-DiscoveryPlan {
         '  if ($SkipDashboardDeployment.IsPresent -ne $expected) { throw "Incorrect dashboard deployment policy for $provider / $Action" }'
         '}'
         'if ($Target -contains "failed") { throw "Fixture discovery failed" }'
+        'if ($Target -contains "error") { Write-Error "Fixture non-terminating discovery error" -ErrorAction Continue; return }'
         '$null = New-Item -ItemType Directory -Path $OutputPath -Force'
         '$extension = if ($Action -in @("Dashboard","DashboardAndPush")) { "html" } else { "json" }'
         'Set-Content -LiteralPath (Join-Path $OutputPath "result.$extension") -Value ($Target -join ",")'
         'Set-Content -LiteralPath (Join-Path $OutputPath "port.txt") -Value $ApiPort'
+        'if ($SnmpProfile) { Set-Content -LiteralPath (Join-Path $OutputPath "snmp-profile.txt") -Value "$SnmpProfile|$SnmpVersion" }'
         'if ((Split-Path -Leaf $MyInvocation.MyCommand.Path) -eq "Setup-UniFi-Discovery.ps1") { Set-Content -LiteralPath (Join-Path $OutputPath "unifi-limit.txt") -Value $MaxDevicesPerSite }'
         'Set-Content -LiteralPath (Join-Path $OutputPath "scope.txt") -Value $env:WUG_VAULT_SCOPE'
         'if ($Action -in @("PushToWUG","DashboardAndPush")) { Set-Content -LiteralPath (Join-Path $OutputPath "push.txt") -Value "$Action|$AllowApiKeyInMonitorLibrary|$WUGServer" }'
@@ -2628,7 +3716,7 @@ function Export-DiscoveryPlan {
         '  Export-Clixml -InputObject $items -LiteralPath $PlanOutputPath -Encoding UTF8'
         '}'
     ) -join "`n"
-    foreach ($name in @('AWS', 'Bigleaf', 'CUCM', 'CiscoWLC', 'GCP', 'MSSQL', 'NvidiaSmi', 'Certificates', 'ConfigDrift', 'Docker', 'F5', 'HyperV', 'Linux', 'MSCluster', 'NetworkNeighbors', 'Nutanix', 'Proxmox', 'Redfish', 'UniFi', 'VMware', 'WindowsAttributes', 'WindowsDiskIO')) {
+    foreach ($name in @('AWS', 'Bigleaf', 'CUCM', 'CiscoWLC', 'GCP', 'MSSQL', 'NvidiaSmi', 'Certificates', 'ConfigDrift', 'Docker', 'F5', 'Fortinet', 'HyperV', 'Linux', 'MSCluster', 'NetworkNeighbors', 'Nutanix', 'Proxmox', 'Redfish', 'UniFi', 'VMware', 'WindowsAttributes', 'WindowsDiskIO')) {
         [IO.File]::WriteAllText((Join-Path $setupDir "Setup-$name-Discovery.ps1"), $stub)
     }
     [IO.File]::WriteAllText((Join-Path $setupDir 'Setup-VMware-Discovery.ps1'), $stub.Replace('[string[]]$Target,', '[string]$Target,'))
@@ -2644,6 +3732,7 @@ function Export-DiscoveryPlan {
     $ociStub = $stub.Replace('[string[]]$Target,', '[string]$Target,[string]$Region,')
     $ociStub = $ociStub.Replace('DeviceName=$t; DeviceIP=$t;', 'DeviceName="resource-a"; DeviceIP="192.0.2.11";')
     $ociStub += "`n" + 'Set-Content -LiteralPath (Join-Path $OutputPath "region.txt") -Value $Region'
+    $ociStub += "`n" + 'Set-Content -LiteralPath (Join-Path $OutputPath "edition.txt") -Value $PSVersionTable.PSEdition'
     [IO.File]::WriteAllText((Join-Path $setupDir 'Setup-OCI-Discovery.ps1'), $ociStub)
     $driftStub = $stub.Replace('[string[]]$Target,', '[string[]]$Target,[string]$Profile,[string[]]$Command,[string[]]$PolicyPack,[string]$StorePath,')
     $driftStub += "`n" + 'Export-Clixml -InputObject @{ Profile=$Profile; Command=$Command; PolicyPack=$PolicyPack; StorePath=$StorePath } -LiteralPath (Join-Path $OutputPath "config-options.clixml")'
@@ -2723,6 +3812,93 @@ function Get-Date {
     Write-Output 'PASS: same-second scheduler logs remain distinct'
 
     Microsoft.PowerShell.Management\Copy-Item -LiteralPath $wrapperPath -Destination (Join-Path $setupDir 'Invoke-DiscoveryTask.ps1')
+    foreach ($method in @('wrapper', 'encoded', 'runnow')) {
+        $caseOutput = Join-Path $fixture "path,with;delimiters-$method"
+        $arguments = @{ Mode = 'Provider'; Provider = 'F5'; Target = 'fixture'; Action = 'Dashboard'; OutputPath = $caseOutput }
+        if ($method -eq 'encoded') { $arguments.UseEncodedCommand = $true }
+        if ($method -eq 'runnow') { $arguments.RunNow = $true }
+        & $fixtureScheduler @arguments
+        if ($method -ne 'runnow') {
+            $stdout = Join-Path $fixture "path-$method-out.txt"
+            $stderr = Join-Path $fixture "path-$method-err.txt"
+            $process = Start-Process -FilePath 'powershell.exe' -ArgumentList $global:WUGDiscoveryTestTaskArguments `
+                -RedirectStandardOutput $stdout -RedirectStandardError $stderr -Wait -PassThru -NoNewWindow
+            if ($process.ExitCode -ne 0) { throw "Path fixture $method failed: $(Get-Content -LiteralPath $stderr -Raw)" }
+        }
+        Assert-True (Test-Path -LiteralPath (Join-Path $caseOutput 'result.html')) "Scheduler $method changed a delimiter-containing output path."
+
+        $arguments.Target = 'error'
+        $failed = $false
+        try {
+            & $fixtureScheduler @arguments
+            if ($method -ne 'runnow') {
+                $stdout = Join-Path $fixture "error-$method-out.txt"
+                $stderr = Join-Path $fixture "error-$method-err.txt"
+                $process = Start-Process -FilePath 'powershell.exe' -ArgumentList $global:WUGDiscoveryTestTaskArguments `
+                    -RedirectStandardOutput $stdout -RedirectStandardError $stderr -Wait -PassThru -NoNewWindow
+                $failed = $process.ExitCode -ne 0
+            }
+        }
+        catch { $failed = $method -eq 'runnow' -and $_.Exception.Message -match 'emitted errors' }
+        Assert-True $failed "Scheduler $method reported success after a non-terminating error."
+    }
+    Write-Output 'PASS: scheduler delimiter paths and emitted errors'
+
+    foreach ($method in @('wrapper', 'encoded', 'runnow')) {
+        $caseOutput = Join-Path $fixture "runner-ports-$method"
+        $arguments = @{
+            Mode = 'Runner'; RunnerProviders = @('F5', 'Fortinet', 'Nutanix', 'Proxmox', 'Redfish', 'UniFi', 'VMware')
+            F5Target = @('f5'); FortinetTarget = @('fw'); NutanixTarget = 'nx'; ProxmoxTarget = 'pve'
+            RedfishTarget = @('bmc'); UniFiTarget = @('unifi'); VMwareTarget = 'vc'
+            F5ApiPort = 10001; FortinetApiPort = 10002; NutanixApiPort = 10003; ProxmoxApiPort = 10004
+            RedfishApiPort = 10005; UniFiApiPort = 10006; VMwareApiPort = 10007; OutputPath = $caseOutput
+        }
+        if ($method -eq 'encoded') { $arguments.UseEncodedCommand = $true }
+        if ($method -eq 'runnow') { $arguments.RunNow = $true }
+        & $fixtureScheduler @arguments
+        if ($method -ne 'runnow') {
+            $stdout = Join-Path $fixture "ports-$method-out.txt"
+            $stderr = Join-Path $fixture "ports-$method-err.txt"
+            $process = Start-Process -FilePath 'powershell.exe' -ArgumentList $global:WUGDiscoveryTestTaskArguments `
+                -RedirectStandardOutput $stdout -RedirectStandardError $stderr -Wait -PassThru -NoNewWindow
+            if ($process.ExitCode -ne 0) { throw "Port fixture $method failed: $(Get-Content -LiteralPath $stderr -Raw)" }
+        }
+        foreach ($entry in @(@('F5', 10001), @('Fortinet', 10002), @('Nutanix', 10003), @('Proxmox', 10004), @('Redfish', 10005), @('UniFi', 10006), @('VMware', 10007))) {
+            $files = @(Get-ChildItem -LiteralPath $caseOutput -Filter 'port.txt' -File -Recurse | Where-Object { $_.FullName -match "\\$($entry[0])-" })
+            Assert-True ($files.Count -eq 1 -and (Get-Content -LiteralPath $files[0].FullName -Raw).Trim() -eq "$($entry[1])") "Runner $method lost the $($entry[0]) API port."
+        }
+    }
+    Write-Output 'PASS: runner custom API ports across scheduler paths'
+
+    foreach ($mode in @('Provider', 'Runner')) {
+        foreach ($method in @('wrapper', 'encoded', 'runnow')) {
+            $caseOutput = Join-Path $fixture "snmp-profile-$mode-$method"
+            $arguments = @{ Mode = $mode; SnmpProfile = 'SNMP.shared'; OutputPath = $caseOutput }
+            if ($mode -eq 'Provider') {
+                $arguments.Provider = 'NetworkNeighbors'; $arguments.Target = 'switch'; $arguments.Action = 'Dashboard'; $arguments.AuthMethod = 'SnmpV3'
+            }
+            else {
+                $arguments.RunnerProviders = @('CiscoWLC', 'CUCM', 'NetworkNeighbors')
+                $arguments.CiscoWLCTarget = @('wlc'); $arguments.CUCMTarget = @('pbx'); $arguments.NetworkNeighborsTarget = @('switch')
+            }
+            if ($method -eq 'encoded') { $arguments.UseEncodedCommand = $true }
+            if ($method -eq 'runnow') { $arguments.RunNow = $true }
+            & $fixtureScheduler @arguments
+            if ($method -ne 'runnow') {
+                $stdout = Join-Path $fixture "snmp-profile-$mode-$method-out.txt"
+                $stderr = Join-Path $fixture "snmp-profile-$mode-$method-err.txt"
+                $process = Start-Process -FilePath 'powershell.exe' -ArgumentList $global:WUGDiscoveryTestTaskArguments `
+                    -RedirectStandardOutput $stdout -RedirectStandardError $stderr -Wait -PassThru -NoNewWindow
+                if ($process.ExitCode -ne 0) { throw "SNMP profile fixture $mode/$method failed: $(Get-Content -LiteralPath $stderr -Raw)" }
+            }
+            $files = @(Get-ChildItem -LiteralPath $caseOutput -Filter 'snmp-profile.txt' -File -Recurse)
+            $expected = if ($mode -eq 'Provider') { 'SNMP.shared|3' } else { 'SNMP.shared|0' }
+            $expectedCount = if ($mode -eq 'Provider') { 1 } else { 3 }
+            Assert-True ($files.Count -eq $expectedCount -and @($files | Where-Object { (Get-Content -LiteralPath $_.FullName -Raw).Trim() -ne $expected }).Count -eq 0) "SNMP profile lost in $mode/$method."
+        }
+    }
+    Write-Output 'PASS: shared SNMP profile scheduling and runner dispatch'
+
     $previousFixtureScope = $env:WUG_VAULT_SCOPE
     try {
         foreach ($mode in @('Provider', 'Runner')) {
@@ -2818,9 +3994,19 @@ if ($name -eq 'GCP') { Write-Error 'fixture non-terminating discovery error' -Er
     foreach ($name in @('Azure', 'F5', 'GCP', 'NvidiaSmi')) {
         [IO.File]::WriteAllText((Join-Path $wizardDir "Setup-$name-Discovery.ps1"), $wizardProviderStub)
     }
+    $wizardSnmpStub = @'
+[CmdletBinding()]
+param($Target, $Action, $SnmpVersion, $SnmpProfile, $Community, [switch]$CollectCredentialsOnly)
+if (-not $CollectCredentialsOnly) { throw 'Credential collection unexpectedly performed discovery.' }
+$name = (Split-Path -Leaf $MyInvocation.MyCommand.Path) -replace '^Setup-|-Discovery\.ps1$', ''
+$global:WizardSnmpCollections[$name] = @{ Version = $SnmpVersion; Profile = $SnmpProfile }
+'@
+    foreach ($name in @('CUCM', 'CiscoWLC', 'NetworkNeighbors')) {
+        [IO.File]::WriteAllText((Join-Path $wizardDir "Setup-$name-Discovery.ps1"), $wizardSnmpStub)
+    }
     [IO.File]::WriteAllText((Join-Path $wizardDir 'Register-DiscoveryScheduledTask.ps1'), @'
 [CmdletBinding()]
-param($Mode, $Provider, $Target, $Action, $TriggerType, $OutputPath, $ApiPort, $AzureSubscriptionFilter, $RepeatIntervalMinutes, $TimeOfDay)
+param($Mode, $Provider, $Target, $Action, $TriggerType, $OutputPath, $ApiPort, $AuthMethod, $SnmpProfile, $AzureSubscriptionFilter, $RepeatIntervalMinutes, $TimeOfDay)
 $global:WizardRegistrations[$Provider] = @{ Target = $Target; ApiPort = $ApiPort; SubscriptionFilter = $AzureSubscriptionFilter }
 '@)
     & {
@@ -2861,12 +4047,35 @@ $global:WizardRegistrations[$Provider] = @{ Target = $Target; ApiPort = $ApiPort
     }
     Write-Output 'PASS: wizard credentials, errors and direct/elevated schedule arguments'
 
+    & {
+        function Clear-Host {}
+        function Read-Host {
+            param($Prompt)
+            if ($Prompt -like '*Selection*') { return '4,5,8,20' }
+            if ($Prompt -like '*CUCM host*') { return 'pbx.example' }
+            if ($Prompt -like '*WLC host*') { return 'wlc.example' }
+            if ($Prompt -like '*FortiGate host*') { return 'fw1.example, fw2.example' }
+            if ($Prompt -like '*Router/switch*') { return 'switch.example' }
+            if ($Prompt -like '*SNMP vault profile name*') { return 'SNMP.shared' }
+            if ($Prompt -match 'Choice \[default: 1\]') { return '2' }
+            return ''
+        }
+        $global:WizardFixtureAdmin = $true
+        $global:WizardCredentials = @{}; $global:WizardSnmpCollections = @{}
+        & (Join-Path $wizardDir 'Start-WUGDiscoverySetup.ps1') -SkipWUG -SkipTest -SkipSchedule -VaultScope CurrentUser -OutputPath $output | Out-Null
+        foreach ($provider in @('CUCM', 'CiscoWLC', 'NetworkNeighbors')) {
+            Assert-True ($global:WizardSnmpCollections[$provider].Version -eq 3 -and $global:WizardSnmpCollections[$provider].Profile -eq 'SNMP.shared') "Wizard lost the shared SNMPv3 profile for $provider."
+        }
+        Assert-True ($global:WizardCredentials['FortiGate.fw1.example'] -eq 'BearerToken') 'Wizard did not use the FortiGate setup vault name.'
+    }
+    Write-Output 'PASS: skipped wizard tests still collect SNMP and FortiGate credentials'
+
     $driftCommands = @("printf 'first,second;third'", 'echo $HOME; echo "done"')
     $driftStore = Join-Path $fixture "baselines;name,with'quote"
     foreach ($mode in @('Provider', 'Runner')) {
         foreach ($method in @('wrapper', 'encoded', 'runnow')) {
             $driftOutput = Join-Path $fixture "drift-$mode-$method"
-            $expectedCommands = if ($mode -eq 'Runner' -and $method -eq 'wrapper') { @($driftCommands[0]) } else { $driftCommands }
+            $expectedCommands = $driftCommands
             $arguments = @{
                 Mode = $mode; OutputPath = $driftOutput; ConfigDriftProfile = 'generic'
                 ConfigDriftCommand = $expectedCommands; ConfigDriftPolicyPack = @('linux-ssh')
@@ -2938,7 +4147,7 @@ $global:WizardRegistrations[$Provider] = @{ Target = $Target; ApiPort = $ApiPort
     $blocked = $false
     try { & (Join-Path $testDir 'Invoke-WUGDiscoveryRunner.ps1') -RunAzure $true -AzureTarget 'tenant-a' -PushToWUG -NonInteractive }
     catch { $blocked = $true }
-    Assert-True $blocked 'Azure runner push must remain blocked.'
+    Assert-True $blocked 'Azure runner push must require explicit scope, credential and visibility confirmation.'
     $ociOutput = Join-Path $fixture 'oci-run-now'
     $ociLog = & $fixtureScheduler -Mode Runner -RunnerProviders OCI -OCITarget 'tenancy-a' -OCIRegion 'region-a' -OutputPath $ociOutput -RunNow 6>&1 | Out-String
     $ociMaster = @(Get-ChildItem -LiteralPath $ociOutput -Filter 'MasterPlan-*.json' -File)
@@ -2948,6 +4157,41 @@ $global:WizardRegistrations[$Provider] = @{ Target = $Target; ApiPort = $ApiPort
     $ociRegionFile = @(Get-ChildItem -LiteralPath $ociOutput -Filter 'region.txt' -File -Recurse)
     Assert-True ($ociRegionFile.Count -eq 1 -and (Get-Content -LiteralPath $ociRegionFile[0].FullName -Raw).Trim() -eq 'region-a') 'OCI RunNow omitted the region.'
     Assert-True ($ociLog -notmatch '\[Skipped\]\s+OCI Target') 'OCI incorrectly matched the tenancy ID against resource addresses.'
+    foreach ($mode in @('Provider', 'Runner')) {
+        foreach ($method in @('wrapper', 'encoded', 'runnow')) {
+            $coreOutput = Join-Path $fixture "oci-core-$mode-$method"
+            $regionValue = if ($method -eq 'encoded') { 'all' } else { 'region-a' }
+            $args = @{ Mode = $mode; OCIRegion = $regionValue; OutputPath = $coreOutput; UsePowerShellCore = $true
+                UseSystemVault = $true; SkipVaultPopulate = $true }
+            if ($mode -eq 'Provider') { $args.Provider = 'OCI'; $args.Target = 'tenancy-a'; $args.Action = 'Dashboard' }
+            else { $args.RunnerProviders = @('OCI'); $args.OCITarget = 'tenancy-a' }
+            if ($method -eq 'encoded') { $args.UseEncodedCommand = $true }
+            if ($method -eq 'runnow') { $args.RunNow = $true }
+            & $fixtureScheduler @args
+            Assert-True ($global:WUGDiscoveryTestTaskExecutable -match '(?i)pwsh\.exe$') "OCI $mode $method did not schedule PowerShell Core."
+            if ($method -ne 'runnow') {
+                $stdout = Join-Path $fixture "oci-core-$mode-$method-out.txt"
+                $stderr = Join-Path $fixture "oci-core-$mode-$method-err.txt"
+                $process = Start-Process -FilePath $global:WUGDiscoveryTestTaskExecutable -ArgumentList $global:WUGDiscoveryTestTaskArguments `
+                    -RedirectStandardOutput $stdout -RedirectStandardError $stderr -Wait -PassThru -NoNewWindow
+                if ($process.ExitCode -ne 0) { throw "OCI $mode $method failed: $(Get-Content -LiteralPath $stderr -Raw)" }
+            }
+            $edition = @(Get-ChildItem -LiteralPath $coreOutput -Filter 'edition.txt' -File -Recurse)
+            Assert-True ($edition.Count -eq 1 -and (Get-Content -LiteralPath $edition[0].FullName -Raw).Trim() -eq 'Core') "OCI $mode $method ran under the wrong PowerShell edition."
+            $providerOutput = Split-Path $edition[0].FullName -Parent
+            Assert-True ((Get-Content -LiteralPath (Join-Path $providerOutput 'region.txt') -Raw).Trim() -eq $regionValue -and
+                (Get-Content -LiteralPath (Join-Path $providerOutput 'scope.txt') -Raw).Trim() -eq 'LocalMachine') "OCI $mode $method lost region or vault scope."
+        }
+    }
+    $blocked = $false
+    try { & $fixtureScheduler -Mode Runner -RunnerProviders OCI,F5 -UsePowerShellCore -OutputPath (Join-Path $fixture 'mixed-core') }
+    catch { $blocked = $_.Exception.Message -match 'OCI-only' }
+    Assert-True $blocked 'PowerShell Core scheduling must reject unvalidated mixed-provider tasks.'
+    $blocked = $false
+    try { & $fixtureScheduler -Mode Provider -Provider OCI -Target 'failed' -Action Dashboard -UsePowerShellCore -RunNow -OutputPath (Join-Path $fixture 'oci-core-failed') }
+    catch { $blocked = $_.Exception.Message -match 'exit code' }
+    Assert-True $blocked 'PowerShell Core RunNow must propagate the child task failure.'
+    Write-Output 'PASS: OCI PowerShell Core scheduling and immediate execution'
     $ociMissing = Join-Path $fixture 'oci-missing'
     & (Join-Path $testDir 'Invoke-WUGDiscoveryRunner.ps1') -RunOCI $true -OutputPath $ociMissing -NonInteractive -SkipDashboard
     Assert-True (@(Get-ChildItem -LiteralPath $ociMissing -Filter 'result.json' -Recurse -File).Count -eq 0) 'OCI runner scanned a placeholder tenancy.'
@@ -2966,7 +4210,7 @@ $global:WizardRegistrations[$Provider] = @{ Target = $Target; ApiPort = $ApiPort
     $blocked = $false
     try { & (Join-Path $testDir 'Invoke-WUGDiscoveryRunner.ps1') -RunGCP $true -GCPTarget 'project-a' -PushToWUG -NonInteractive }
     catch { $blocked = $true }
-    Assert-True $blocked 'GCP runner push must remain blocked.'
+    Assert-True $blocked 'GCP runner push must require an explicit WUG OAuth2 credential.'
     $windowsRunNowOutput = Join-Path $fixture 'windows-run-now'
     & $fixtureScheduler -Mode Runner -RunnerProviders WindowsAttributes,WindowsDiskIO -WindowsAttributesTarget 'win1','win2' `
         -WindowsDiskIOTarget 'win3' -OutputPath $windowsRunNowOutput -RunNow
@@ -3229,6 +4473,7 @@ function Invoke-Discovery {
     if ($ProviderName -eq 'Nutanix' -and ($Credential.Username -ne 'fixture-user' -or $Credential.Password -ne 'fixture-password')) { throw 'Nutanix credential not forwarded' }
     if ($ProviderName -eq 'LoadMaster' -and $Credential.ApiKey -and $Credential.ApiKey -ne 'fixture-token') { throw 'LoadMaster token not forwarded' }
     if ($ProviderName -eq 'LoadMaster' -and -not $Credential.ApiKey -and ($Credential.UserName -ne 'fixture-user' -or $Credential.Password -isnot [securestring])) { throw 'LoadMaster password credential not forwarded' }
+    if ($ProviderName -eq 'LoadMaster') { Set-Content -LiteralPath (Join-Path $OutputPath 'lm-port.txt') -Value $ApiPort }
     if ($ProviderName -eq 'Proxmox' -and $Credential.ApiToken -ne 'fixture-token') { throw 'Proxmox token not forwarded' }
     if ($ProviderName -in @('Bigleaf','HyperV','VMware') -and $Credential.PSCredential.UserName -ne 'fixture-user') { throw 'Host credential not forwarded' }
     return [pscustomobject]@{ DeviceName=$Target; DeviceIP=$Target; ProviderName=$ProviderName; Name='Monitor'; ItemType='ActiveMonitor'; MonitorType='test'; UniqueKey="${ProviderName}:${Target}"; Tags=@(); MonitorParams=@{} }
@@ -3250,9 +4495,9 @@ function Export-HypervDiscoveryDashboardHtml {
 function Export-LoadMasterDashboardHtml {
     param($LMHost, $LMPort, $ApiKey, $Credential, $OutputPath, $Title)
     if (-not (Get-Command -Name 'Export-DynamicDashboardHtml' -ErrorAction SilentlyContinue)) { throw 'Shared dashboard generator was not loaded' }
-    if ($LMHost -ne 'lb.example' -or $LMPort -ne 443 -or
+    if ($LMHost -ne 'lb.example' -or $LMPort -notin @(443, 10443) -or
         ($ApiKey -ne 'fixture-token' -and $Credential.UserName -ne 'fixture-user')) { throw 'Incorrect LoadMaster dashboard settings' }
-    Set-Content -LiteralPath $OutputPath -Value 'fixture'
+    Set-Content -LiteralPath $OutputPath -Value $LMPort
 }
 '@)
     $reportsDir = Join-Path (Join-Path $fixture 'helpers') 'reports'
@@ -3300,6 +4545,301 @@ function Export-DynamicDashboardHtml {
     $passwordRunNow = Join-Path $fixture 'loadmaster-password-run-now'
     & $fixtureScheduler -Mode Runner -RunnerProviders LoadMaster -LoadMasterTarget 'lb.example' -LoadMasterAuthMethod Password -OutputPath $passwordRunNow -RunNow
     Assert-True (@(Get-ChildItem -LiteralPath $passwordRunNow -Filter 'LoadMaster-Dashboard.html' -File).Count -eq 1) 'Scheduled RunNow omitted the password-authenticated LoadMaster dashboard.'
+    foreach ($method in @('wrapper', 'encoded', 'runnow')) {
+        $lmOutput = Join-Path $fixture "loadmaster-port-$method"
+        $arguments = @{ Mode = 'Runner'; RunnerProviders = @('LoadMaster'); LoadMasterTarget = 'lb.example'; LoadMasterApiPort = 10443; OutputPath = $lmOutput }
+        if ($method -eq 'encoded') { $arguments.UseEncodedCommand = $true }
+        if ($method -eq 'runnow') { $arguments.RunNow = $true }
+        & $fixtureScheduler @arguments
+        if ($method -ne 'runnow') {
+            $stdout = Join-Path $fixture "lm-port-$method-out.txt"
+            $stderr = Join-Path $fixture "lm-port-$method-err.txt"
+            $process = Start-Process -FilePath 'powershell.exe' -ArgumentList $global:WUGDiscoveryTestTaskArguments `
+                -RedirectStandardOutput $stdout -RedirectStandardError $stderr -Wait -PassThru -NoNewWindow
+            if ($process.ExitCode -ne 0) { throw "LoadMaster port fixture $method failed: $(Get-Content -LiteralPath $stderr -Raw)" }
+        }
+        $dash = @(Get-ChildItem -LiteralPath $lmOutput -Filter 'LoadMaster-Dashboard.html' -File)
+        Assert-True ($dash.Count -eq 1 -and (Get-Content -LiteralPath $dash[0].FullName -Raw).Trim() -eq '10443' -and
+            (Get-Content -LiteralPath (Join-Path $lmOutput 'lm-port.txt') -Raw).Trim() -eq '10443') "LoadMaster $method lost its custom API port."
+    }
+    [IO.File]::WriteAllText((Join-Path $setupDir 'Setup-LoadMaster-Discovery.ps1'), @'
+[CmdletBinding()]
+param([string[]]$Target, $Action, $OutputPath, $PlanOutputPath, $ApiPort, $AuthMethod, [int[]]$WUGRestCredentialId, [switch]$RequireCompletePush, [switch]$NonInteractive, $WUGServer)
+if ($env:WUG_LM_FIXTURE_FAIL -eq 'true') { throw 'Fixture LoadMaster provisioning failed.' }
+if ($Action -notin @('PushToWUG', 'DashboardAndPush') -or $AuthMethod -ne 'Password' -or
+    @($Target).Count -ne 1 -or $Target[0] -ne 'lb.example' -or @($WUGRestCredentialId).Count -ne 1 -or
+    $WUGRestCredentialId[0] -ne 101 -or $ApiPort -ne 10443 -or -not $RequireCompletePush) { throw 'Incorrect LoadMaster push parameters.' }
+@([pscustomobject]@{ DeviceName=$Target[0]; DeviceIP=$Target[0]; ProviderName='LoadMaster'; Name='Monitor'; ItemType='ActiveMonitor'; MonitorType='test'; UniqueKey='fixture'; Tags=@(); MonitorParams=@{} }) |
+    Export-Clixml -LiteralPath $PlanOutputPath
+if ($Action -eq 'DashboardAndPush') { Set-Content -LiteralPath (Join-Path $OutputPath 'LoadMaster-Dashboard.html') -Value 'fixture' }
+Set-Content -LiteralPath (Join-Path $OutputPath 'loadmaster-push.txt') -Value "$AuthMethod|$($WUGRestCredentialId[0])|$ApiPort|$RequireCompletePush"
+Set-Content -LiteralPath (Join-Path $OutputPath 'loadmaster-vault-scope.txt') -Value $env:WUG_VAULT_SCOPE
+'@)
+    foreach ($method in @('direct', 'wrapper', 'encoded', 'runnow')) {
+        $lmOutput = Join-Path $fixture "loadmaster-push-$method"
+        $common = @{ LoadMasterTarget = 'lb.example'; LoadMasterAuthMethod = 'Password'; LoadMasterWUGRestCredentialId = 101; LoadMasterApiPort = 10443; OutputPath = $lmOutput; PushToWUG = $true }
+        if ($method -eq 'direct') {
+            & $runnerScript -RunLoadMaster $true -NonInteractive @common
+        }
+        else {
+            $common.Mode = 'Runner'; $common.RunnerProviders = @('LoadMaster')
+            $common.UseSystemVault = $true; $common.SkipVaultPopulate = $true
+            if ($method -eq 'encoded') { $common.UseEncodedCommand = $true }
+            if ($method -eq 'runnow') { $common.RunNow = $true }
+            & $fixtureScheduler @common
+            if ($method -ne 'runnow') {
+                $stdout = Join-Path $fixture "lm-push-$method-out.txt"
+                $stderr = Join-Path $fixture "lm-push-$method-err.txt"
+                $process = Start-Process -FilePath 'powershell.exe' -ArgumentList $global:WUGDiscoveryTestTaskArguments `
+                    -RedirectStandardOutput $stdout -RedirectStandardError $stderr -Wait -PassThru -NoNewWindow
+                if ($process.ExitCode -ne 0) { throw "LoadMaster push fixture $method failed: $(Get-Content -LiteralPath $stderr -Raw)" }
+            }
+        }
+        $markers = @(Get-ChildItem -LiteralPath $lmOutput -Filter 'loadmaster-push.txt' -File -Recurse)
+        Assert-True ($markers.Count -eq 1 -and (Get-Content -LiteralPath $markers[0].FullName -Raw).Trim() -eq 'Password|101|10443|True') "LoadMaster $method lost push safety parameters."
+        if ($method -ne 'direct') {
+            $scopeFile = Join-Path (Split-Path $markers[0].FullName -Parent) 'loadmaster-vault-scope.txt'
+            Assert-True ((Get-Content -LiteralPath $scopeFile -Raw).Trim() -eq 'LocalMachine') "LoadMaster $method used the wrong vault scope."
+        }
+    }
+    foreach ($case in @('target', 'auth', 'credential')) {
+        $args = @{ RunLoadMaster = $true; PushToWUG = $true; LoadMasterTarget = 'lb.example'; LoadMasterAuthMethod = 'Password'; LoadMasterWUGRestCredentialId = 101; OutputPath = (Join-Path $fixture "loadmaster-rejected-$case") }
+        switch ($case) { 'target' { $args.Remove('LoadMasterTarget') }; 'auth' { $args.LoadMasterAuthMethod = 'ApiKey' }; 'credential' { $args.Remove('LoadMasterWUGRestCredentialId') } }
+        $blocked = $false
+        try { & $runnerScript @args } catch { $blocked = $_.Exception.Message -like '*LoadMaster runner push requires*' }
+        Assert-True ($blocked -and -not (Test-Path -LiteralPath $args.OutputPath)) "LoadMaster runner did not reject missing $case before writes."
+    }
+    $skipPushOutput = Join-Path $fixture 'loadmaster-push-no-dashboard'
+    & $runnerScript -RunLoadMaster $true -LoadMasterTarget 'lb.example' -LoadMasterAuthMethod Password `
+        -LoadMasterWUGRestCredentialId 101 -LoadMasterApiPort 10443 -PushToWUG -NonInteractive -SkipDashboard -OutputPath $skipPushOutput
+    Assert-True (@(Get-ChildItem -LiteralPath $skipPushOutput -Filter 'loadmaster-push.txt' -File -Recurse).Count -eq 1 -and
+        @(Get-ChildItem -LiteralPath $skipPushOutput -Filter 'LoadMaster-Dashboard.html' -File -Recurse).Count -eq 0) 'LoadMaster push ignored SkipDashboard.'
+    foreach ($case in @('target', 'auth', 'credential', 'vault')) {
+        $args = @{ Mode = 'Runner'; RunnerProviders = @('LoadMaster'); PushToWUG = $true; LoadMasterTarget = 'lb.example'; LoadMasterAuthMethod = 'Password'; LoadMasterWUGRestCredentialId = 101 }
+        switch ($case) {
+            'target' { $args.Remove('LoadMasterTarget') }
+            'auth' { $args.LoadMasterAuthMethod = 'ApiKey' }
+            'credential' { $args.Remove('LoadMasterWUGRestCredentialId') }
+            'vault' { $args.UseSystemVault = $true }
+        }
+        $blocked = $false
+        try { & $fixtureScheduler @args } catch { $blocked = $_.Exception.Message -like '*LoadMaster runner push requires*' }
+        Assert-True $blocked "LoadMaster scheduler did not reject invalid $case."
+    }
+    $priorFixtureFailure = $env:WUG_LM_FIXTURE_FAIL
+    try {
+        $env:WUG_LM_FIXTURE_FAIL = 'true'
+        $blocked = $false
+        try {
+            & $runnerScript -RunLoadMaster $true -LoadMasterTarget 'lb.example' -LoadMasterAuthMethod Password `
+                -LoadMasterWUGRestCredentialId 101 -LoadMasterApiPort 10443 -PushToWUG -NonInteractive -OutputPath (Join-Path $fixture 'loadmaster-failed')
+        }
+        catch { $blocked = $_.Exception.Message -match 'Discovery runner failed' }
+        Assert-True $blocked 'LoadMaster provisioning failure did not fail the runner.'
+    }
+    finally { $env:WUG_LM_FIXTURE_FAIL = $priorFixtureFailure }
+    Write-Output 'PASS: LoadMaster runner push and scheduled safety parameters'
+    [IO.File]::WriteAllText((Join-Path $setupDir 'Setup-GCP-Discovery.ps1'), @'
+[CmdletBinding()]
+param([string[]]$Target, $Action, $OutputPath, $PlanOutputPath, [int]$WUGRestCredentialId, [switch]$RequireCompletePush, [switch]$NonInteractive, $WUGServer, [switch]$SkipDashboardDeployment)
+if ($Action -notin @('PushToWUG', 'DashboardAndPush') -or @($Target).Count -ne 2 -or
+    $WUGRestCredentialId -ne 77 -or -not $RequireCompletePush) { throw 'Incorrect GCP push parameters.' }
+if ($PlanOutputPath) {
+    @([pscustomobject]@{ DeviceName='project-a'; DeviceIP='project-a'; ProviderName='GCP'; Name='Monitor'; ItemType='ActiveMonitor'; MonitorType='test'; UniqueKey='fixture'; Tags=@(); MonitorParams=@{} }) |
+        Export-Clixml -LiteralPath $PlanOutputPath
+}
+if ($Action -eq 'DashboardAndPush') { Set-Content -LiteralPath (Join-Path $OutputPath 'GCP-Dashboard.html') -Value 'fixture' }
+Set-Content -LiteralPath (Join-Path $OutputPath 'gcp-push.txt') -Value "$WUGRestCredentialId|$RequireCompletePush"
+Set-Content -LiteralPath (Join-Path $OutputPath 'gcp-vault-scope.txt') -Value $env:WUG_VAULT_SCOPE
+'@)
+    foreach ($method in @('direct', 'wrapper', 'encoded', 'runnow')) {
+        $gcpPushOutput = Join-Path $fixture "gcp-push-$method"
+        $common = @{ GCPTarget = @('project-a','project-b'); GCPWUGRestCredentialId = 77; OutputPath = $gcpPushOutput; PushToWUG = $true }
+        if ($method -eq 'direct') { & $runnerScript -RunGCP $true -NonInteractive @common }
+        else {
+            $common.Mode = 'Runner'; $common.RunnerProviders = @('GCP')
+            $common.UseSystemVault = $true; $common.SkipVaultPopulate = $true
+            if ($method -eq 'encoded') { $common.UseEncodedCommand = $true }
+            if ($method -eq 'runnow') { $common.RunNow = $true }
+            & $fixtureScheduler @common
+            if ($method -ne 'runnow') {
+                $stdout = Join-Path $fixture "gcp-push-$method-out.txt"
+                $stderr = Join-Path $fixture "gcp-push-$method-err.txt"
+                $process = Start-Process -FilePath 'powershell.exe' -ArgumentList $global:WUGDiscoveryTestTaskArguments `
+                    -RedirectStandardOutput $stdout -RedirectStandardError $stderr -Wait -PassThru -NoNewWindow
+                if ($process.ExitCode -ne 0) { throw "GCP push fixture $method failed: $(Get-Content -LiteralPath $stderr -Raw)" }
+            }
+        }
+        $markers = @(Get-ChildItem -LiteralPath $gcpPushOutput -Filter 'gcp-push.txt' -File -Recurse)
+        Assert-True ($markers.Count -eq 1 -and (Get-Content -LiteralPath $markers[0].FullName -Raw).Trim() -eq '77|True') "GCP $method lost push safety parameters."
+        if ($method -ne 'direct') {
+            $scopeFile = Join-Path (Split-Path $markers[0].FullName -Parent) 'gcp-vault-scope.txt'
+            Assert-True ((Get-Content -LiteralPath $scopeFile -Raw).Trim() -eq 'LocalMachine') "GCP $method used the wrong vault scope."
+        }
+    }
+    foreach ($method in @('wrapper', 'encoded', 'runnow')) {
+        $providerOutput = Join-Path $fixture "gcp-provider-push-$method"
+        $args = @{ Mode = 'Provider'; Provider = 'GCP'; Target = @('project-a','project-b')
+            Action = 'DashboardAndPush'; WUGRestCredentialId = 77; OutputPath = $providerOutput
+            UseSystemVault = $true; SkipVaultPopulate = $true }
+        if ($method -eq 'encoded') { $args.UseEncodedCommand = $true }
+        if ($method -eq 'runnow') { $args.RunNow = $true }
+        & $fixtureScheduler @args
+        if ($method -ne 'runnow') {
+            $stdout = Join-Path $fixture "gcp-provider-$method-out.txt"
+            $stderr = Join-Path $fixture "gcp-provider-$method-err.txt"
+            $process = Start-Process -FilePath 'powershell.exe' -ArgumentList $global:WUGDiscoveryTestTaskArguments `
+                -RedirectStandardOutput $stdout -RedirectStandardError $stderr -Wait -PassThru -NoNewWindow
+            if ($process.ExitCode -ne 0) { throw "GCP provider fixture $method failed: $(Get-Content -LiteralPath $stderr -Raw)" }
+        }
+        Assert-True ((Get-Content -LiteralPath (Join-Path $providerOutput 'gcp-push.txt') -Raw).Trim() -eq '77|True' -and
+            (Get-Content -LiteralPath (Join-Path $providerOutput 'gcp-vault-scope.txt') -Raw).Trim() -eq 'LocalMachine' -and
+            (Test-Path -LiteralPath (Join-Path $providerOutput 'GCP-Dashboard.html'))) "GCP provider $method lost push, dashboard, or vault settings."
+    }
+    foreach ($case in @('target', 'credential', 'vault')) {
+        $args = @{ Mode = 'Runner'; RunnerProviders = @('GCP'); PushToWUG = $true; GCPTarget = @('project-a'); GCPWUGRestCredentialId = 77 }
+        switch ($case) {
+            'target' { $args.Remove('GCPTarget') }
+            'credential' { $args.Remove('GCPWUGRestCredentialId') }
+            'vault' { $args.UseSystemVault = $true }
+        }
+        $blocked = $false
+        try { & $fixtureScheduler @args } catch { $blocked = $_.Exception.Message -like '*GCP runner push requires*' }
+        Assert-True $blocked "GCP scheduler did not reject invalid $case."
+    }
+    Write-Output 'PASS: GCP runner push and scheduled safety parameters'
+    [IO.File]::WriteAllText((Join-Path $setupDir 'Setup-Proxmox-Discovery.ps1'), @'
+[CmdletBinding()]
+param([string[]]$Target, $Action, $OutputPath, $PlanOutputPath, [int]$WUGRestCredentialId,
+    [switch]$RequireCompletePush, [switch]$NonInteractive, $WUGServer, [switch]$SkipDashboardDeployment,
+    $PinnedCertificateSha256, $ApiPort)
+if ($Action -notin @('PushToWUG','DashboardAndPush') -or @($Target).Count -ne 1 -or $Target[0] -ne 'pve.example' -or
+    $WUGRestCredentialId -ne 137 -or -not $RequireCompletePush -or $PinnedCertificateSha256 -cne ('A' * 64)) {
+    throw 'Incorrect strict Proxmox push arguments.'
+}
+if ($PlanOutputPath) {
+    @([pscustomobject]@{ DeviceName='pve.example'; DeviceIP='pve.example'; ProviderName='Proxmox'; Name='Monitor'; ItemType='ActiveMonitor'; MonitorType='PowerShell'; UniqueKey='fixture'; Tags=@(); MonitorParams=@{} }) |
+        Export-Clixml -LiteralPath $PlanOutputPath
+}
+Set-Content -LiteralPath (Join-Path $OutputPath 'proxmox-push.txt') -Value "$WUGRestCredentialId|$RequireCompletePush|$env:WUG_VAULT_SCOPE"
+if ($Action -eq 'DashboardAndPush') { Set-Content -LiteralPath (Join-Path $OutputPath 'Proxmox-Dashboard.html') -Value 'fixture' }
+'@)
+    foreach ($mode in @('Runner','Provider')) {
+        foreach ($method in @('wrapper','encoded','runnow')) {
+            $pushOutput = Join-Path $fixture "proxmox-push-$mode-$method"
+            $args = @{ Mode=$mode; OutputPath=$pushOutput; UseSystemVault=$true; SkipVaultPopulate=$true; ProxmoxPinnedCertificateSha256=('A' * 64) }
+            if ($mode -eq 'Runner') {
+                $args.RunnerProviders = @('Proxmox'); $args.PushToWUG=$true
+                $args.ProxmoxTarget='pve.example'; $args.ProxmoxWUGRestCredentialId=137
+            }
+            else {
+                $args.Provider='Proxmox'; $args.Target=@('pve.example')
+                $args.Action='DashboardAndPush'; $args.WUGRestCredentialId=137
+            }
+            if ($method -eq 'encoded') { $args.UseEncodedCommand=$true }
+            if ($method -eq 'runnow') { $args.RunNow=$true }
+            & $fixtureScheduler @args
+            if ($method -ne 'runnow') {
+                $stdout = Join-Path $fixture "proxmox-push-$mode-$method-out.txt"
+                $stderr = Join-Path $fixture "proxmox-push-$mode-$method-err.txt"
+                $process = Start-Process -FilePath 'powershell.exe' -ArgumentList $global:WUGDiscoveryTestTaskArguments `
+                    -RedirectStandardOutput $stdout -RedirectStandardError $stderr -Wait -PassThru -NoNewWindow
+                if ($process.ExitCode -ne 0) { throw "Proxmox push $mode/$method failed: $(Get-Content -LiteralPath $stderr -Raw)" }
+            }
+            $marker = @(Get-ChildItem -LiteralPath $pushOutput -Filter 'proxmox-push.txt' -File -Recurse)
+            Assert-True ($marker.Count -eq 1 -and (Get-Content -LiteralPath $marker[0].FullName -Raw).Trim() -eq '137|True|LocalMachine') "Proxmox $mode/$method lost credential, strict push, or vault scope."
+            Assert-True (@(Get-ChildItem -LiteralPath $pushOutput -Filter 'Proxmox-Dashboard.html' -File -Recurse).Count -eq 1) "Proxmox $mode/$method lost its dashboard."
+        }
+    }
+    foreach ($case in @('target','pin','credential','vault')) {
+        $args = @{ Mode='Runner'; RunnerProviders=@('Proxmox'); PushToWUG=$true
+            ProxmoxTarget='pve.example'; ProxmoxWUGRestCredentialId=137; ProxmoxPinnedCertificateSha256=('A' * 64) }
+        switch ($case) {
+            'target' { $args.Remove('ProxmoxTarget') }
+            'pin' { $args.Remove('ProxmoxPinnedCertificateSha256') }
+            'credential' { $args.Remove('ProxmoxWUGRestCredentialId') }
+            'vault' { $args.UseSystemVault=$true }
+        }
+        $blocked=$false
+        try { & $fixtureScheduler @args } catch { $blocked=$_.Exception.Message -like '*Proxmox runner push requires*' }
+        Assert-True $blocked "Proxmox scheduling must reject missing $case before task registration."
+    }
+    Write-Output 'PASS: Proxmox strict push, dashboard and vault forwarding across scheduler paths'
+    [IO.File]::WriteAllText((Join-Path $setupDir 'Setup-Azure-Discovery.ps1'), @'
+[CmdletBinding()]
+param([string]$Target, $SubscriptionFilter, $Action, $OutputPath, $PlanOutputPath,
+    [int]$WUGRestCredentialId, [switch]$RequireCompletePush, [switch]$ConfirmSubscriptionVisibility,
+    [switch]$NonInteractive, $WUGServer, [switch]$SkipDashboardDeployment)
+if ($Target -ne '11111111-2222-3333-4444-555555555555' -or
+    $SubscriptionFilter -ne 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee' -or
+    $Action -notin @('PushToWUG','DashboardAndPush') -or $WUGRestCredentialId -ne 166 -or
+    -not $RequireCompletePush -or -not $ConfirmSubscriptionVisibility -or -not $NonInteractive) {
+    throw 'Incorrect strict Azure push arguments.'
+}
+if ($PlanOutputPath) {
+    @([pscustomobject]@{ DeviceName='resource-a'; DeviceIP='0.0.0.0'; ProviderName='Azure'; Name='health'; ItemType='ActiveMonitor'; MonitorType='REST'; UniqueKey='fixture'; Tags=@(); MonitorParams=@{} }) |
+        Export-Clixml -LiteralPath $PlanOutputPath
+}
+Set-Content -LiteralPath (Join-Path $OutputPath 'azure-push.txt') -Value "$WUGRestCredentialId|$RequireCompletePush|$ConfirmSubscriptionVisibility|$env:WUG_VAULT_SCOPE"
+if ($Action -eq 'DashboardAndPush') { Set-Content -LiteralPath (Join-Path $OutputPath 'Azure-Dashboard.html') -Value 'fixture' }
+'@)
+    foreach ($mode in @('Runner','Provider')) {
+        foreach ($method in @('direct','wrapper','encoded','runnow')) {
+            if ($mode -eq 'Provider' -and $method -eq 'direct') { continue }
+            $pushOutput = Join-Path $fixture "azure-push-$mode-$method"
+            $args = @{ OutputPath=$pushOutput; AzureSubscriptionFilter='aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee'; AzureConfirmSubscriptionVisibility=$true }
+            if ($mode -eq 'Runner') {
+                $args.PushToWUG=$true; $args.AzureTarget='11111111-2222-3333-4444-555555555555'; $args.AzureWUGRestCredentialId=166
+            }
+            else {
+                $args.Provider='Azure'; $args.Target=@('11111111-2222-3333-4444-555555555555')
+                $args.Action='DashboardAndPush'; $args.WUGRestCredentialId=166
+            }
+            if ($method -eq 'direct') { & $runnerScript -RunAzure $true -NonInteractive @args }
+            else {
+                $args.Mode=$mode; $args.UseSystemVault=$true; $args.SkipVaultPopulate=$true
+                if ($mode -eq 'Runner') { $args.RunnerProviders=@('Azure') }
+                if ($method -eq 'encoded') { $args.UseEncodedCommand=$true }
+                if ($method -eq 'runnow') { $args.RunNow=$true }
+                & $fixtureScheduler @args
+                if ($method -ne 'runnow') {
+                    $stdout=Join-Path $fixture "azure-push-$mode-$method-out.txt"
+                    $stderr=Join-Path $fixture "azure-push-$mode-$method-err.txt"
+                    $process=Start-Process -FilePath 'powershell.exe' -ArgumentList $global:WUGDiscoveryTestTaskArguments `
+                        -RedirectStandardOutput $stdout -RedirectStandardError $stderr -Wait -PassThru -NoNewWindow
+                    if ($process.ExitCode -ne 0) { throw "Azure push $mode/$method failed: $(Get-Content -LiteralPath $stderr -Raw)" }
+                }
+            }
+            $marker=@(Get-ChildItem -LiteralPath $pushOutput -Filter 'azure-push.txt' -File -Recurse)
+            $expectedScope=if ($method -eq 'direct') { $env:WUG_VAULT_SCOPE } else { 'LocalMachine' }
+            Assert-True ($marker.Count -eq 1 -and (Get-Content -LiteralPath $marker[0].FullName -Raw).Trim() -eq "166|True|True|$expectedScope") "Azure $mode/$method lost credential, strict flags or vault scope."
+            Assert-True (@(Get-ChildItem -LiteralPath $pushOutput -Filter 'Azure-Dashboard.html' -File -Recurse).Count -eq 1) "Azure $mode/$method lost its dashboard."
+        }
+    }
+    foreach ($mode in @('Runner','Provider')) {
+        foreach ($case in @('tenant','subscription','credential','visibility','vault')) {
+            $args=@{ Mode=$mode; AzureSubscriptionFilter='aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee'; AzureConfirmSubscriptionVisibility=$true }
+            if ($mode -eq 'Runner') {
+                $args.RunnerProviders=@('Azure'); $args.PushToWUG=$true
+                $args.AzureTarget='11111111-2222-3333-4444-555555555555'; $args.AzureWUGRestCredentialId=166
+            }
+            else {
+                $args.Provider='Azure'; $args.Target=@('11111111-2222-3333-4444-555555555555')
+                $args.Action='PushToWUG'; $args.WUGRestCredentialId=166
+            }
+            switch ($case) {
+                'tenant' { if ($mode -eq 'Runner') { $args.AzureTarget='invalid' } else { $args.Target=@('invalid') } }
+                'subscription' { $args.Remove('AzureSubscriptionFilter') }
+                'credential' { if ($mode -eq 'Runner') { $args.Remove('AzureWUGRestCredentialId') } else { $args.Remove('WUGRestCredentialId') } }
+                'visibility' { $args.Remove('AzureConfirmSubscriptionVisibility') }
+                'vault' { $args.UseSystemVault=$true }
+            }
+            $global:WUGDiscoveryTestRegistered=$false; $blocked=$false
+            try { & $fixtureScheduler @args } catch { $blocked=$_.Exception.Message -match 'Azure (runner|provider) push requires' }
+            Assert-True ($blocked -and -not $global:WUGDiscoveryTestRegistered) "Azure $mode scheduling must reject invalid $case before registration."
+        }
+    }
+    Write-Output 'PASS: Azure strict push, dashboard and vault forwarding across scheduler paths'
     $failedOutput = Join-Path $fixture 'failed-direct-provider'
     $failed = $false
     try {
@@ -3325,12 +4865,13 @@ function Export-DynamicDashboardHtml {
     $proxmoxHelpers = @'
 function Resolve-DiscoveryCredential {
     param($Name, $CredType, $ProviderLabel, [switch]$NonInteractive, [switch]$AutoUse)
-    if ($Name -ne 'Proxmox.pve.example.Token' -or $CredType -ne 'BearerToken' -or -not $NonInteractive) { throw 'Incorrect Proxmox vault lookup.' }
+    if ($Name -ne 'Proxmox.pve.example.Token' -or $CredType -ne 'BearerToken') { throw 'Incorrect Proxmox vault lookup.' }
     return 'fixture-proxmox-secret'
 }
 function Invoke-Discovery {
-    param($ProviderName, $Target, $ApiPort, $Credential)
+    param($ProviderName, $Target, $ApiPort, $Credential, $Options, $IgnoreCertErrors)
     if ($ProviderName -ne 'Proxmox' -or @($Target)[0] -ne 'pve.example' -or $ApiPort -ne 8006 -or $Credential.ApiToken -ne 'fixture-proxmox-secret') { throw 'Incorrect Proxmox discovery arguments.' }
+    if ($global:ProxmoxFixturePin -and ($Options.PinnedCertificateSha256 -cne $global:ProxmoxFixturePin -or $IgnoreCertErrors -ne $false)) { throw 'Incorrect Proxmox discovery pin.' }
     [Net.ServicePointManager]::ServerCertificateValidationCallback = { $true }
     [Net.ServicePointManager]::DefaultConnectionLimit = 64
     [Net.ServicePointManager]::Expect100Continue = $false
@@ -3363,6 +4904,12 @@ function Invoke-RestMethod {
     }
     throw "Unexpected Proxmox dashboard request: $Uri"
 }
+function Invoke-ProxmoxPinnedApi {
+    param($Url, $ApiBase, $Authorization, $PinnedCertificateSha256)
+    if ($PinnedCertificateSha256 -cne $global:ProxmoxFixturePin -or $ApiBase -ne 'https://pve.example:8006/api2/json') { throw 'Incorrect dashboard pin or API base.' }
+    $global:ProxmoxFixturePinnedRequests++
+    Invoke-RestMethod -Uri $Url -Method GET -Headers @{ Authorization = $Authorization }
+}
 function Test-Path {
     [CmdletBinding()] param($Path, $LiteralPath)
     if ($Path -like '*\Ipswitch\WhatsUp\Html\NmConsole') { throw 'Runner attempted local WUG dashboard deployment.' }
@@ -3389,11 +4936,30 @@ function Export-ProxmoxDashboardHtml {
     $global:ProxmoxFixtureRequests = [System.Collections.ArrayList]::new()
     $global:ProxmoxFixtureFail = $false
     $global:ProxmoxFixtureStatusFailure = $false
+    $global:ProxmoxFixturePin = $null
+    $global:ProxmoxFixturePinnedRequests = 0
     $originalCallback = [Net.ServicePointManager]::ServerCertificateValidationCallback
     $originalProtocol = [Net.ServicePointManager]::SecurityProtocol
     $originalLimit = [Net.ServicePointManager]::DefaultConnectionLimit
     $originalExpect = [Net.ServicePointManager]::Expect100Continue
     try {
+        foreach ($menuChoice in @('1', '7')) {
+            $blocked = & {
+                param($selection)
+                function Read-Host { param($Prompt) return $selection }
+                try {
+                    & (Join-Path $setupDir 'Setup-Proxmox-Discovery.ps1') -Target 'pve.example' -ApiPort 8006 `
+                        -AuthMethod Token -OutputPath (Join-Path $fixture 'proxmox-menu') | Out-Null
+                }
+                catch { return $_.Exception.Message -match 'Proxmox WUG push is disabled' }
+                return $false
+            } $menuChoice
+            Assert-True $blocked "Proxmox interactive menu choice $menuChoice must not push."
+        }
+        [Net.ServicePointManager]::ServerCertificateValidationCallback = $originalCallback
+        [Net.ServicePointManager]::SecurityProtocol = $originalProtocol
+        [Net.ServicePointManager]::DefaultConnectionLimit = $originalLimit
+        [Net.ServicePointManager]::Expect100Continue = $originalExpect
         foreach ($skip in @($false, $true)) {
             $global:ProxmoxFixtureRequests.Clear()
             $proxmoxOutput = Join-Path $fixture "proxmox-report-$skip"
@@ -3418,8 +4984,11 @@ function Export-ProxmoxDashboardHtml {
             Assert-True ([Net.ServicePointManager]::ServerCertificateValidationCallback -eq $originalCallback -and [Net.ServicePointManager]::SecurityProtocol -eq $originalProtocol -and [Net.ServicePointManager]::DefaultConnectionLimit -eq $originalLimit -and [Net.ServicePointManager]::Expect100Continue -eq $originalExpect) 'Proxmox runner did not restore TLS settings.'
         }
         $proxmoxRunNow = Join-Path $fixture 'proxmox-run-now'
-        & $fixtureScheduler -Mode Runner -RunnerProviders Proxmox -ProxmoxTarget 'pve.example' -OutputPath $proxmoxRunNow -RunNow
+        $global:ProxmoxFixturePin = 'A' * 64
+        & $fixtureScheduler -Mode Runner -RunnerProviders Proxmox -ProxmoxTarget 'pve.example' -ProxmoxPinnedCertificateSha256 $global:ProxmoxFixturePin -OutputPath $proxmoxRunNow -RunNow
         Assert-True (@(Get-ChildItem -LiteralPath $proxmoxRunNow -Filter 'Proxmox-Dashboard.html' -File -Recurse).Count -eq 1) 'Scheduled Proxmox RunNow omitted the dashboard.'
+        Assert-True ($global:ProxmoxFixturePinnedRequests -eq 4) 'Scheduled Proxmox dashboard did not pin every request.'
+        $global:ProxmoxFixturePin = $null
         foreach ($file in @(Get-ChildItem -LiteralPath $proxmoxRunNow -File -Recurse)) {
             Assert-True ((Get-Content -LiteralPath $file.FullName -Raw) -notmatch 'fixture-proxmox-secret') "Proxmox token leaked into scheduled output $($file.Name)."
         }
@@ -3434,15 +5003,15 @@ function Export-ProxmoxDashboardHtml {
         Assert-True ($failed -and [Net.ServicePointManager]::ServerCertificateValidationCallback -eq $originalCallback -and [Net.ServicePointManager]::SecurityProtocol -eq $originalProtocol -and [Net.ServicePointManager]::DefaultConnectionLimit -eq $originalLimit -and [Net.ServicePointManager]::Expect100Continue -eq $originalExpect) 'Proxmox failure was not propagated or TLS was not restored.'
         $blocked = $false
         try { & $runnerScript -RunProxmox $true -ProxmoxTarget 'pve.example' -PushToWUG -NonInteractive }
-        catch { $blocked = $_.Exception.Message -match 'Unsupported.*Proxmox' }
-        Assert-True $blocked 'Proxmox runner push was not blocked.'
+        catch { $blocked = $_.Exception.Message -match 'Proxmox runner push requires' }
+        Assert-True $blocked 'Proxmox runner push without pin and credential was not blocked.'
     }
     finally {
         [Net.ServicePointManager]::ServerCertificateValidationCallback = $originalCallback
         [Net.ServicePointManager]::SecurityProtocol = $originalProtocol
         [Net.ServicePointManager]::DefaultConnectionLimit = $originalLimit
         [Net.ServicePointManager]::Expect100Continue = $originalExpect
-        Remove-Variable -Name ProxmoxFixtureRequests, ProxmoxFixtureRows, ProxmoxFixtureFail, ProxmoxFixtureStatusFailure -Scope Global -ErrorAction SilentlyContinue
+        Remove-Variable -Name ProxmoxFixtureRequests, ProxmoxFixtureRows, ProxmoxFixtureFail, ProxmoxFixtureStatusFailure, ProxmoxFixturePin, ProxmoxFixturePinnedRequests -Scope Global -ErrorAction SilentlyContinue
     }
     Write-Output 'PASS: Proxmox native reporting, redaction, scheduling, and TLS restoration'
     Write-Output 'PASS: runner setup-provider dispatch'
@@ -3455,8 +5024,8 @@ finally {
 # SIG # Begin signature block
 # MIImiAYJKoZIhvcNAQcCoIImeTCCJnUCAQExDzANBglghkgBZQMEAgEFADB5Bgor
 # BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCBLHO8u35UzgV81
-# caKMwyfJ2emGEgoEsIrpgS4hvgB4gaCCH5owggWNMIIEdaADAgECAhAOmxiO+dAt
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCABP41e3fpma3tF
+# wxBjzyfeD/kJ/jFJZ6LytsgmfglPzqCCH5owggWNMIIEdaADAgECAhAOmxiO+dAt
 # 5+/bUOIIQBhaMA0GCSqGSIb3DQEBDAUAMGUxCzAJBgNVBAYTAlVTMRUwEwYDVQQK
 # EwxEaWdpQ2VydCBJbmMxGTAXBgNVBAsTEHd3dy5kaWdpY2VydC5jb20xJDAiBgNV
 # BAMTG0RpZ2lDZXJ0IEFzc3VyZWQgSUQgUm9vdCBDQTAeFw0yMjA4MDEwMDAwMDBa
@@ -3629,34 +5198,34 @@ finally {
 # Z28gTGltaXRlZDErMCkGA1UEAxMiU2VjdGlnbyBQdWJsaWMgQ29kZSBTaWduaW5n
 # IENBIFIzNgIQB5zg5NEUf4XNOXPPdi036zANBglghkgBZQMEAgEFAKCBhDAYBgor
 # BgEEAYI3AgEMMQowCKACgAChAoAAMBkGCSqGSIb3DQEJAzEMBgorBgEEAYI3AgEE
-# MBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCCC
-# f9FoZnGjg6LfUorPgteCskE4KiWlb+O6+AIraQKH2DANBgkqhkiG9w0BAQEFAASC
-# AgC51s32Jjm3CfZvjrzx4n9qFoGrBKvGOKl2rKpfzdmozA81U4EyCJhsdb5ezj/A
-# HwRWZN7fHnZ5sLDhMtauAdFDZBgs/FUOzT4ixPnXSIfcK8CL3Vwy9RHP3wGmLBNK
-# vxvHrXET0219XJRXkaTz7Dki6hyV3N8OhUEeEqH07nTg3S4z5wuWOfNJ+I3+D39N
-# pL2TU36pE+6g/pg7/bmSun3jNhoFv3Pk+sN5bFamMmEJxWK9aGnyK4l+b+yhBYUd
-# mmGSJ4T4tBNglzf0wd41N6VidbA+nx9gL4bNWu5pPKpF/xkdNAy8RJlSJxPMfV1X
-# VKkspSjDfIXQ4FAi95zaP04J9pGHdzJuor6yb+WOFfbpRYZB33LPOMwSzQGfKLP1
-# noBYjveWcQI0AOF2d9oM2KmF3seXjToDJoXPa8GB42QHOkHWtgJNex+60qwaaSv9
-# awWnA4HcbmSXhIhflP79gOEX1PeuuDPa8g6vksGkxv1OP6ODL3L2fLhcfaW4cO4P
-# 05ELEt5/zVyz6Mz2uUlpWfcfR1Hubh0fBwU4/0n8kShO8ST0t2io9MP+cLCWbCiU
-# MbgeNubSEG5OrCB5xTrgcCOlNrJZENdypJWHDTQcPhFWn2XextbedgTdt8jS5gyV
-# I47OVRCl5WRVBUK4/0eaV5C4oPs4XZSuFcGiFeyOkBiRHKGCAyYwggMiBgkqhkiG
+# MBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCCf
+# YW4YKp0eWfA00Vhd8ZQXKTLKnA9UTea8vRYo1tG94DANBgkqhkiG9w0BAQEFAASC
+# AgDE4nwux9K/VosuxNSWwhNE9zbNFZsbp+tUGRwZxRDSvUTeTid9KmPb65NCZZZ9
+# vN7K62PTIxTPcvrzTNnUXLc+bzVsjMbDbV1ptBH0oHzbk6XFkc926irH5KobCzOs
+# OsUW1i1Joh52rFO8nHroCz5dbaEU9WGK3Mit/LBU0JhzLiEUGHWyG/2RDk91yGyv
+# 9cXhQemfRKSKHmLxok4wHt2zeG/fsk4Ui5sgt5affvthz6fq+nQaM1Ux0afzYKKr
+# dnoiOUQ4INJ7edXHRIC6T8JgDlwP/NYAneEV886cpG70ybRle476xativHNJYXOD
+# 5m0dx1SF1ELGrfCHQ8YJ3100JbUs5bcArzCjn6Bj/fR7buv0Fv8SEAGDNhPvYV24
+# ExHnCivrbaNsNE7YnksLCA/L0/CZco/EUlS269/CDRnyKwE11aMpACx49qv9uBKr
+# CHjai9yqY04n+hvjgA4sYVVtXsu7+BuDUPV7zRw8vXOcKVg/RPdVKFnbKj091z3I
+# lRna5yig6nGM+++v21PCeOCIJ60T3qw+N+UNScRUoqewmOI6MNWPh6vGRz5bh+Nj
+# X0s7VSUKg19G7FBA/hzI9qjQokH+mpFeJjtVw/DpT3cOl5VmGHuibPnHzWdWTqkE
+# PxtTLx2fcPbzzcDcEnIJ2HqnCnArZ101Ry0SDZMvnlM9FKGCAyYwggMiBgkqhkiG
 # 9w0BCQYxggMTMIIDDwIBATB9MGkxCzAJBgNVBAYTAlVTMRcwFQYDVQQKEw5EaWdp
 # Q2VydCwgSW5jLjFBMD8GA1UEAxM4RGlnaUNlcnQgVHJ1c3RlZCBHNCBUaW1lU3Rh
 # bXBpbmcgUlNBNDA5NiBTSEEyNTYgMjAyNSBDQTECEAhP3DNPfkVO28MPj/mSGDUw
 # DQYJYIZIAWUDBAIBBQCgaTAYBgkqhkiG9w0BCQMxCwYJKoZIhvcNAQcBMBwGCSqG
-# SIb3DQEJBTEPFw0yNjEyMDEwMTQ2MDJaMC8GCSqGSIb3DQEJBDEiBCAD9cXmHN0c
-# u82gdfyZwBRI6wxZOwXKQab6Mi/c1ChifDANBgkqhkiG9w0BAQEFAASCAgCQ75UD
-# 8FMlffal0md+PthOnEsILr3ol5uD2ltJmdO4Bs0Ndv9T8rSufNpGBzcRgsR4f7UO
-# 1nwrAQpF21IEAU1EcJPG1QvB0O64S5vKRsNJ6rL+j7ogwWFN6hCWNQNP844F+zZZ
-# BStB5m9wkL+XOGz2+/D+aPYvbFkGcoTWVxOl+rvg8LH/xzDgqjZANxOE6vcH+HaV
-# /2lRIW3LvQ1odrLq3LpNMx+g4hfjto5l7Y8gCzjhdARxBv+bJkQkkQG6/X57OO4G
-# PRofLq4926kBRyyao3ouWCh+/sGGz0T7h0g6j1XeXlaYjwP0LvBK3I56ubfV+InS
-# WdF6e/WL1ProqXWgta86r2Dk4lHPBPionYE6DGBRpv0M0YOt4Foy5yo2RmyZjNse
-# w0lyFZAwChNUPtHR+qSqCFxCBlN//DvusETLn+JAoN24Hrfz2ZRz+qRsQKC2Shav
-# 4DXKVA0acbqYHTCFxXYgTe6X2IJ2f5wBPFuGcKlbEv+vKnH2yHU9K/gA2/qXV9UB
-# xzs9zH6wXdYSh8w7TLm6EawbxtDN83gP+dzmqmNmPYLOQJv6Imv7w/VUJ4CpgL/7
-# c+SK3WP2BGIeEX4YnbDiiFpuWywq2dnKTbUPc1FCoaMVAi0/r7mrZxONfhZLVEYs
-# iNYOdS9SV3lyrf3nU88iW4vC03NVKZo/n7sHOw==
+# SIb3DQEJBTEPFw0yNjEyMDIxOTA1MjVaMC8GCSqGSIb3DQEJBDEiBCB5YqLur/P2
+# a8Zioh0iBWKGaoBA7STt65S70WP+st053jANBgkqhkiG9w0BAQEFAASCAgCbcZ6w
+# y2LQpJLISdEAS+yhCtSTUGxHWk0xsffr1Nsb+RjNvHshcsc/D75LY+jFOmwbIFm3
+# vgONpj1ps+41MpC1yvh91mXUdJNcJVeBl9DA2ELMvGRAsFa8nrsx68PcbUHE4rsR
+# 7A6BxfFdIf9/yGr9vhYeYxf+ld2orMXjzP6zllkBAHDe4KUhoNxelvPd4ZK7YDmF
+# ppht49wUXAEkh364ELBt+QB4ZYrdb4C/UDeq5+gxHSQtWNXXThNNFD9LNWsXPVf3
+# 0W4O9P+UD1EDrRNjpRqD649naTlQiKxJigWd673fYCUL2ggwyIaJKU2aOCK0Syyb
+# nI6y/ewt35UtTPs/BhB3FOe/1SGhALOkI1O1eHNFVaXYiuMhSacM4fxGmPSOPioh
+# 2PtY2BjZH+nnawRS6pQUc39uih2qFf8p11Uq9Q70v4GJleNVy7U2UvukUohGViji
+# Ur2CErvBBO6/bm3RNSL3TN9gfFzGh2bWJ6pBySYIWeOFLMgvgQy0wcmb8Q4a90GX
+# imOIZE3O6PxzvnEnDOFX6Eoq9e6vpG7Y0dlPiWJ2uj+IHyeGAPYWd/XYSFwmg1Tf
+# tXouiIGfcDRcRea1ZD6f5gs0wZfulhWVIdThwVxnOdf587yamg3zThvVLA/Yat/3
+# XpRjfViY+RJd1AWd5yMqt044f320TidgS+mqyQ==
 # SIG # End signature block

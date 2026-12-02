@@ -91,6 +91,9 @@
 .PARAMETER PlanOutputPath
     Optional CLIXML monitor plan for one controller, used by the discovery runner.
 
+.PARAMETER CollectCredentialsOnly
+    Resolve and save missing SNMP credentials without running discovery.
+
 .PARAMETER NonInteractive
     Suppress prompts. Requires direct SNMP parameters or a saved vault bundle.
 
@@ -157,6 +160,7 @@ param(
 
     [int]$Retries = 1,
 
+    [Alias('SnmpProfile')]
     [string]$VaultName = 'CiscoWLC.Snmp',
 
     [string]$WUGServer = '192.168.74.74',
@@ -174,6 +178,8 @@ param(
 
     [string]$PlanOutputPath,
 
+    [switch]$CollectCredentialsOnly,
+
     [switch]$SkipDashboardDeployment,
 
     [switch]$NonInteractive
@@ -183,6 +189,7 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
 $script:InputSnmpVersionSpecified         = $PSBoundParameters.ContainsKey('SnmpVersion')
+$script:InputCommunitySpecified           = $PSBoundParameters.ContainsKey('Community')
 $script:InputSnmpAuthProtocolSpecified    = $PSBoundParameters.ContainsKey('SnmpAuthProtocol')
 $script:InputSnmpPrivacyProtocolSpecified = $PSBoundParameters.ContainsKey('SnmpPrivacyProtocol')
 
@@ -224,23 +231,20 @@ function Get-WLCResolvedSnmpSettings {
     $saved = $null
     if ($VaultName) {
         try {
-            $saved = Get-DiscoveryCredential -Name $VaultName -ErrorAction SilentlyContinue
+            $saved = Get-DiscoveryCredential -Name $VaultName -ErrorAction Stop
         }
-        catch { $saved = $null }
+        catch {
+            if ($_.Exception.Message -ne "Credential '$VaultName' not found in vault.") { throw }
+        }
     }
 
     if ($saved) {
+        $saved = ConvertFrom-DiscoverySnmpCredential -Stored $saved
         $savedVersion = if ($saved.ContainsKey('SnmpVersion')) { [string]$saved['SnmpVersion'] } else { '2' }
         $savedLabel   = if ($savedVersion -eq '3') { 'SNMP v3' } else { "SNMP v$savedVersion" }
 
-        # Auto-reset if caller explicitly requested a different SNMP version
         if ($script:InputSnmpVersionSpecified -and [int]$savedVersion -ne [int]$SnmpVersion) {
-            $requestedLabel = if ($SnmpVersion -eq 3) { 'SNMP v3' } else { "SNMP v$SnmpVersion" }
-            Write-Host "  Vault: $VaultName" -ForegroundColor DarkGray
-            Write-Host "  Found: $savedLabel settings (switching to $requestedLabel)" -ForegroundColor Yellow
-            Write-Host '  Removing old credential...' -ForegroundColor Yellow
-            Remove-DiscoveryCredential -Name $VaultName -Confirm:$false -ErrorAction SilentlyContinue
-            $saved = $null
+            throw "Vault credential '$VaultName' contains $savedLabel settings, not SNMP v$SnmpVersion. Select a different vault name; the existing credential was not changed."
         }
         elseif ($NonInteractive -or $Action) {
             Write-Host "  Vault: $VaultName" -ForegroundColor DarkGray
@@ -274,7 +278,7 @@ function Get-WLCResolvedSnmpSettings {
     }
 
     $resolvedCommunity = $Community
-    if ([string]::IsNullOrWhiteSpace($resolvedCommunity) -and $saved -and $saved.ContainsKey('Community')) {
+    if ((-not $script:InputCommunitySpecified -or [string]::IsNullOrWhiteSpace($resolvedCommunity)) -and $saved -and $saved.ContainsKey('Community')) {
         $resolvedCommunity = [string]$saved['Community']
     }
 
@@ -314,12 +318,14 @@ function Get-WLCResolvedSnmpSettings {
             throw 'SNMP community is required for non-interactive SNMP v1/v2 discovery.'
         }
         $resolvedCommunity = ConvertTo-WLCPlainText (Read-Host -AsSecureString -Prompt 'SNMP read community')
+        if ([string]::IsNullOrWhiteSpace($resolvedCommunity)) { throw 'SNMP community is required.' }
     }
 
     if ($resolvedVersion -eq 3) {
         if ([string]::IsNullOrWhiteSpace($resolvedUsername)) {
             if ($NonInteractive) { throw 'SNMP v3 username is required for non-interactive discovery.' }
             $resolvedUsername = Read-Host -Prompt 'SNMP v3 username'
+            if ([string]::IsNullOrWhiteSpace($resolvedUsername)) { throw 'SNMP v3 username is required.' }
         }
 
         # Prompt for auth protocol if not explicitly specified and no vault value
@@ -346,6 +352,7 @@ function Get-WLCResolvedSnmpSettings {
             [string]::IsNullOrWhiteSpace($resolvedAuthPassword)) {
             if ($NonInteractive) { throw 'SNMP v3 auth password is required when SnmpAuthProtocol is set.' }
             $resolvedAuthPassword = ConvertTo-WLCPlainText (Read-Host -AsSecureString -Prompt 'SNMP v3 auth password')
+            if ([string]::IsNullOrWhiteSpace($resolvedAuthPassword)) { throw 'SNMP v3 auth password is required.' }
         }
 
         # Prompt for privacy protocol if not explicitly specified and no vault value
@@ -370,6 +377,10 @@ function Get-WLCResolvedSnmpSettings {
             [string]::IsNullOrWhiteSpace($resolvedPrivacyPassword)) {
             if ($NonInteractive) { throw 'SNMP v3 privacy password is required when SnmpPrivacyProtocol is set.' }
             $resolvedPrivacyPassword = ConvertTo-WLCPlainText (Read-Host -AsSecureString -Prompt 'SNMP v3 privacy password')
+            if ([string]::IsNullOrWhiteSpace($resolvedPrivacyPassword)) { throw 'SNMP v3 privacy password is required.' }
+        }
+        if ($resolvedAuthProtocol -eq 'None' -and $resolvedPrivacyProtocol -ne 'None') {
+            throw 'SNMPv3 privacy requires authentication.'
         }
     }
     else {
@@ -397,7 +408,7 @@ function Get-WLCResolvedSnmpSettings {
     }
 
     # ---- Persist to vault (interactive mode only) ----
-    if (-not $NonInteractive -and $VaultName) {
+    if (-not $NonInteractive -and $VaultName -and -not $saved) {
         $fields = [ordered]@{
             SnmpVersion = ConvertTo-WLCSecureString -Value ([string]$settings.SnmpVersion)
         }
@@ -426,6 +437,11 @@ function Get-WLCResolvedSnmpSettings {
     }
 
     return $settings
+}
+
+if ($CollectCredentialsOnly) {
+    if (-not (Get-WLCResolvedSnmpSettings)) { throw 'No Cisco WLC SNMP credentials were supplied.' }
+    return
 }
 
 
@@ -569,6 +585,8 @@ if ($Target -and $Action -ne 'ExportToWUG') {
                 if ($snmpVersionStr -eq 'V3') {
                     $walkParams['Version']      = 'V3'
                     $walkParams['Username']     = $snmpSettings.Username
+                    $walkParams['ContextName']  = $snmpSettings.Context
+                    $walkParams['Port']         = $snmpSettings.Port
                     $walkParams['AuthProtocol'] = $snmpSettings.AuthProtocol
                     $walkParams['AuthPassword'] = $snmpSettings.AuthPassword
                     $walkParams['PrivProtocol'] = $snmpSettings.PrivacyProtocol
@@ -811,8 +829,8 @@ Write-Host "`n=== Discovery Complete ===" -ForegroundColor Cyan
 # SIG # Begin signature block
 # MIImiAYJKoZIhvcNAQcCoIImeTCCJnUCAQExDzANBglghkgBZQMEAgEFADB5Bgor
 # BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCAOCrY5V5ioqZHm
-# xhnvDQv4s7yWHSItwiguZBnKG4drqqCCH5owggWNMIIEdaADAgECAhAOmxiO+dAt
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCCVzjk6dgzK3z2H
+# iXM+G/8nyvbjluOJyp07b3+710DR3aCCH5owggWNMIIEdaADAgECAhAOmxiO+dAt
 # 5+/bUOIIQBhaMA0GCSqGSIb3DQEBDAUAMGUxCzAJBgNVBAYTAlVTMRUwEwYDVQQK
 # EwxEaWdpQ2VydCBJbmMxGTAXBgNVBAsTEHd3dy5kaWdpY2VydC5jb20xJDAiBgNV
 # BAMTG0RpZ2lDZXJ0IEFzc3VyZWQgSUQgUm9vdCBDQTAeFw0yMjA4MDEwMDAwMDBa
@@ -985,34 +1003,34 @@ Write-Host "`n=== Discovery Complete ===" -ForegroundColor Cyan
 # Z28gTGltaXRlZDErMCkGA1UEAxMiU2VjdGlnbyBQdWJsaWMgQ29kZSBTaWduaW5n
 # IENBIFIzNgIQB5zg5NEUf4XNOXPPdi036zANBglghkgBZQMEAgEFAKCBhDAYBgor
 # BgEEAYI3AgEMMQowCKACgAChAoAAMBkGCSqGSIb3DQEJAzEMBgorBgEEAYI3AgEE
-# MBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCB2
-# +NTicfGZcyHD9/rC7xfzRubMKdDY76DHqeIHPh/9RDANBgkqhkiG9w0BAQEFAASC
-# AgA+7AUAj4qCpi8NyJOadFPl54T2Tw85tHtT6pfTpv3mlwKAt0bM95YG9wU3QY8k
-# FzX6Y/nwiMPWOdKEYycq7z5VY7TmPiA5SXuMrnfavcoiJgtu6F33wU5m9DL47jBL
-# SeBf5Wj6RwYlPIe6tR3PdlIDAc6j05J3owyRi8ePuVPYZX+QlpI3gK4u9AFp3Bjs
-# Em6/XGfjhJ+o84Au6d60KdU7pa+JnJ7Kawho0+yvlHVX21/i8N60voFm1pTIF8Fw
-# tMQS1RMfgZ7uKb2iN5Bui8wnTfGoqvAgW972jTT7j3UAx9P899CnjaU0YN3kRzGE
-# 6husxpvYLPjku3V+DRCmTrxHqi3C9hzwfHbAlyFgerDcwuys/gr3OgLc1X0oK6It
-# uianqclNQB8XyDxRQ5fq2EQSR1QSz69d37co4vAN2uaOLluOC8eLvBqsU9uBhP//
-# dbrfc1BTSyrj6kugdyscvzZuw0MzNVyqIVQaivbrYQtpG3qsnTf+zPyXhFp9KQLv
-# 9XK9OY23t6/J69VBq2RumGFr3SYmQIynlQxwwbS2Tlawpvf3e9OzPDln0XIKI6Cr
-# XxxA3RLDRXU6UcMfiXUGaaqMWjtoEpqt1QEYGSAJkuhscudFelVd5To0qesmRwUG
-# 2aWP8IRKV62HyQFVnv98XTJIdYd3D2Aw9IJMQOK2CVLXfqGCAyYwggMiBgkqhkiG
+# MBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCA9
+# zohiOmJh/fNzJB+CWOuOFwRhMV2iVgnOoTTxxA10ZzANBgkqhkiG9w0BAQEFAASC
+# AgDV9CjTc8fq5TZlZKdzL6DB14xfmkJNiZIAxFCXI2kWIAFheFGzjkgl6uMKA/eh
+# H3wdZlwQQa5Jxj6Xy1h5ioVHdvkJqFKecDKmLL2WCR55qg1D6YWbdVuEObQVfYSP
+# gDrnmB9Ngy3zFdgc7TaEEBYDT6d+haV69JQi7uVqcwMvLuYOGlz8gL255oPMfpN6
+# OoPppBqDWYgGy2o95FBVRGgnUx0F5ddVSQBjCqWE1cNjfZ5+gClu1GTOGeLDA7pm
+# iVwywEyeByRIecGaEK7nUeDmvnUIM/fJIzN3ZJ94wtMlavhf4xgwL3Pu6pg7lkoC
+# k+Uop/Zkao2mfJ/muT2sn0FVEVFqhScL8hwHEJ/UAfrJkOfw4EusGCoK0q59lic+
+# WdWXGiEvhKB5rcd7hvaolemJbreMGo+CRFW+1+/NDGHhNwtMvP8hdx9VBs27ks/a
+# CzuI9LmB7XWU+jNAyPtAPet/ukesDshcU/WhZ3Rhp1RH7wnj+V8Cq7J/Qo5MlL3f
+# mqQqkPE/CBrCGTX4G6t9ngiR8pcxnRxXsV136w7knpIsOXBkXjBpw5pJ291evaOQ
+# xig99/GSH/aoZIDLrt44wG/yDLn/fK+29YGpKZBHIi5G5ZRokfzk2c1K6Zu5bYjj
+# vP5Jk2dU4GrjCX5Qhu5+M6LEBqVn1fX1bvvt/HlBXr8G56GCAyYwggMiBgkqhkiG
 # 9w0BCQYxggMTMIIDDwIBATB9MGkxCzAJBgNVBAYTAlVTMRcwFQYDVQQKEw5EaWdp
 # Q2VydCwgSW5jLjFBMD8GA1UEAxM4RGlnaUNlcnQgVHJ1c3RlZCBHNCBUaW1lU3Rh
 # bXBpbmcgUlNBNDA5NiBTSEEyNTYgMjAyNSBDQTECEAhP3DNPfkVO28MPj/mSGDUw
 # DQYJYIZIAWUDBAIBBQCgaTAYBgkqhkiG9w0BCQMxCwYJKoZIhvcNAQcBMBwGCSqG
-# SIb3DQEJBTEPFw0yNjEyMDEwMTA3NDRaMC8GCSqGSIb3DQEJBDEiBCC/bIyeROlu
-# 9WjGYIucqzTxwacsNHjyRhKLTwEGHuS+wTANBgkqhkiG9w0BAQEFAASCAgBRCwlB
-# JefYtnAwQrjSscK5fioKKDGm674lE4aVp3ZxLLn5PX42R/Q2adX9n6SYQ+FvtYWt
-# g/gu2ytpXOzShfgr8fiMnPtaIl8dG8hulpreuhTnYbuUZlTueLcOvqN724w9+Y4V
-# Iw8Gvr8yQe7LsS0Wb3JTobibhDJ+b7B64wnXaLYoVPEjinnUiFZ/8eAUpfr95eaP
-# xEL6s0WgFc/TkJvOb+IeW8T+7eOPNpvwngh3et9DoNF8qccMGLyIQlQquHmAuBWH
-# s7PyH2vm7VhdlUnmTbG2pDi3fZ1TQIEEYdzO/3nQ5ZAQmT79D5NPizU/dw86JwCE
-# NvIQi6/bskhG2OgQqkCdJf87IXy5k0sF+MjEj9n00YnlX3JQahKKBVksd0PVRaxZ
-# Pw2HE4tN4OgL6iSZIq7e5U2QYcbsXpriv8EOTjvObXAOSNh9JYmCMIbnXCullgoy
-# CnHVlT8UT5xxQD7QCFtfXQ1HLDBBetpkz1kdmoPiJdUyJtUkja2SbYpE2ZwBTpDZ
-# k18VuZb9+fPRjUI4tQtUq0fv4cBbpZphBfjVfQhj0g89xVwhEpVObBpYDdI+v7GK
-# 58nV9crzKeU1B/jqejRQahz5fMYGRnaqXdPiNqu68Jd3faVlZW/mGxtXoYq5Nl/G
-# Lv0kO6opLTEnCtHaHzcDnPp7HgawUVBQ5vlDrg==
+# SIb3DQEJBTEPFw0yNjEyMDExMjQ2NDhaMC8GCSqGSIb3DQEJBDEiBCAnZggXZDAP
+# 6vabuvclSZuDk7qreMUB4aAFNUHaghfrmzANBgkqhkiG9w0BAQEFAASCAgAepHsj
+# 3mBRhyKdW0/0Qb6VShySbQnHNBeULx60H+lN3NLXpIp7GbxFFCW0zJfU1YdMA5Xf
+# GBykPJ6iWAxOvw6xJFhqSwac5030gn3ZeCX0GitWmWfeCl7AlDS8KvFDvA9z+UyF
+# f8gqEVhuvMNoXHYXlrWAYXC2JNuxKptDcPcpR/dw5d3cr3csp6xU5i1HL2699G99
+# UTtvLwvr9C/HW+XVslXmWZKTgbJkwFtToL5j5/Xpi1wFdDGPnwsMhxC+KQsusigB
+# nuar+wuapk/x4HmaLFP0mCvO4r1EpDuqKI6CUVPmidXk9Dyhhz+3xxLhlDXbcNQH
+# gM6csHlN+fNLuPHXcrWvLOPoLKj3qf7qICEpllYjWNcEsInxZ0DN2P0WkmjJX+rU
+# 18tG1wFbSIa2rdJ+bb/mgkeOH5n2oZcIqAKtYQb6Nr1YvA5TY9q+tNNUB5JbGu4v
+# cewrVo/CARj45YWo0AEQw6Dbo3pVie+VexB5+2bZVV5ihaknCwTBA9l7D37CuWRT
+# j/aek4gvJ7HjTh1trvYnCyVl0jeiBQj4bDlS1lGsL4vwPh6JCalPDFF2+wB/wHoc
+# e6eKf6+y05ifjMqK7YxQ18qC58EmJu+vlZ2l6lGzBwd9aWKuW7YTbv8Lohf9purX
+# 6cfDgg/ZXbNnaZXfAM9KSsmX3di8pt7CS4ZcvA==
 # SIG # End signature block

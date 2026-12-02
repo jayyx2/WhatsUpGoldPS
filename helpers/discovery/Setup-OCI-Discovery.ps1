@@ -51,7 +51,7 @@
     OCI config profile name. Defaults to OCI.Config in the vault, then DEFAULT.
 
 .PARAMETER Region
-    Override OCI region for discovery.
+    Override OCI region for discovery, or use 'all' to scan subscribed regions.
 
 .PARAMETER Action
     What to do with discovery results. When specified, skips the interactive menu.
@@ -251,11 +251,24 @@ $ociCredential = @{
     Profile    = $Profile
     TenancyId  = $TenancyId
 }
-if ($Region) { $ociCredential['Region'] = $Region }
-
-$plan = Invoke-Discovery -ProviderName 'OCI' `
-    -Target $TenancyId `
-    -Credential $ociCredential
+$regions = @($Region)
+if ($Region -eq 'all') {
+    $regionArgs = @{ TenancyId = $TenancyId; ConfigFile = $ConfigFile; Profile = $Profile }
+    $regions = @(Get-OCISubscribedRegions @regionArgs)
+}
+$plan = @()
+foreach ($scanRegion in $regions) {
+    $regionCredential = $ociCredential.Clone()
+    if ($scanRegion) { $regionCredential['Region'] = $scanRegion }
+    $discoveryArgs = @{ ProviderName = 'OCI'; Target = $TenancyId; Credential = $regionCredential }
+    if ($NonInteractive -or $Region -eq 'all') { $discoveryArgs.Options = @{ RequireCompleteInventory = $true } }
+    $discoveryWarnings = @()
+    $regionPlan = @(Invoke-Discovery @discoveryArgs -WarningVariable +discoveryWarnings)
+    if (($NonInteractive -or $Region -eq 'all') -and @($discoveryWarnings | Where-Object { "$_" -like "Discovery failed for '*" }).Count -gt 0) {
+        throw "OCI discovery failed in region '$scanRegion'; incomplete inventory was not exported."
+    }
+    $plan += $regionPlan
+}
 
 if ($PlanOutputPath) {
     $exportPlan = @()
@@ -286,14 +299,16 @@ if ($IncludeCostAndQuota) {
         if ($compartments.Count -eq 0 -and $TenancyId) { $compartments = @($TenancyId) }
 
         foreach ($compartmentId in $compartments) {
+            foreach ($scanRegion in $regions) {
             Write-Host "  Compartment $compartmentId..." -ForegroundColor DarkGray
             try {
-                $costSplat = @{ CompartmentId = $compartmentId; CompartmentName = $compartmentId; Region = $Region }
+                $costSplat = @{ CompartmentId = $compartmentId; CompartmentName = $compartmentId; Region = $scanRegion; ConfigFile = $ConfigFile; Profile = $Profile }
                 if ($UnitPrice) { $costSplat['UnitPrice'] = $UnitPrice }
                 $costFindings += @(Get-OCICostQuotaFinding @costSplat)
             }
             catch {
                 Write-Warning "  Cost analysis failed for ${compartmentId}: $($_.Exception.Message)"
+            }
             }
         }
 
@@ -707,8 +722,8 @@ Write-Host "Re-run anytime to discover new OCI resources." -ForegroundColor Cyan
 # SIG # Begin signature block
 # MIImiAYJKoZIhvcNAQcCoIImeTCCJnUCAQExDzANBglghkgBZQMEAgEFADB5Bgor
 # BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCA5O1iitw9fq6y7
-# 3xlzFPW4VKE5OMfnlTOQcBo90VxlCKCCH5owggWNMIIEdaADAgECAhAOmxiO+dAt
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCAAKlxi+wMbfTSD
+# /1pRIRlyvKNB1LBOhnRGv766397foaCCH5owggWNMIIEdaADAgECAhAOmxiO+dAt
 # 5+/bUOIIQBhaMA0GCSqGSIb3DQEBDAUAMGUxCzAJBgNVBAYTAlVTMRUwEwYDVQQK
 # EwxEaWdpQ2VydCBJbmMxGTAXBgNVBAsTEHd3dy5kaWdpY2VydC5jb20xJDAiBgNV
 # BAMTG0RpZ2lDZXJ0IEFzc3VyZWQgSUQgUm9vdCBDQTAeFw0yMjA4MDEwMDAwMDBa
@@ -881,34 +896,34 @@ Write-Host "Re-run anytime to discover new OCI resources." -ForegroundColor Cyan
 # Z28gTGltaXRlZDErMCkGA1UEAxMiU2VjdGlnbyBQdWJsaWMgQ29kZSBTaWduaW5n
 # IENBIFIzNgIQB5zg5NEUf4XNOXPPdi036zANBglghkgBZQMEAgEFAKCBhDAYBgor
 # BgEEAYI3AgEMMQowCKACgAChAoAAMBkGCSqGSIb3DQEJAzEMBgorBgEEAYI3AgEE
-# MBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCBk
-# +iqxgyuDsavwO46/iMss7NeO7cWt7A5WVQEYON8BczANBgkqhkiG9w0BAQEFAASC
-# AgCBoVARhb4d6EnrHhUr1C6Tq9t7L7ULg0RagDS6t41tqX+ql4VZvh4QG52PJRql
-# yr1OQnJMWyh9iALwJkgHK315z5DBgA7k7wGZqEoVS9EpPT/hZVx7haecmwG1gfGM
-# fFv2DyRIYcxyk/a2vPj3qxsq/GC0wpu+AZsC7ERbpHGf7bXqaQ5V46zZGoIRhMCW
-# ljTqpJvGeVN4k6XlajSp9vNEe/rH8LQF/1PDR7qg8/zKk9h9AwXPJcdep01IizFt
-# QOKmEoULbg+9wPVlqxrVmQ1/RhQV01LPDcu9LmZuc+pjR/RowwkTsHnXvtuJnXie
-# XDwh+/xdVxfxGSqHrX2Hm9HGmmCPKMtIzcPwaUke98VUOlDMfkKzkTSRUA4BPP1u
-# jdvuZ/AqMQSoL7si9H+otELSaPFFq1fDRW1LKc9ngZmMe/0Nzmp7pFPcR1Ghx3bA
-# QW2lLVa1J9LRGut+FMg7V99K1cZK4GPpodifU/8DOEpr+jleCTv1IIDRijbPVpcn
-# uNFkvwW+9MKijP+oucDTPVE7GyFpspQYL2IL0LoGqU7Q2/svzmQnUADQd5SGleEm
-# fXDI9l4v/LUOx7uu8yScIIncxV9ajB0Pa6/XY+9MKEkSjVK4cxTlLiEbdMipeZ+9
-# 5PSW/CSpIm8Hb+FHpX4f485vKhJkeSAltu0RpX2KUi9BA6GCAyYwggMiBgkqhkiG
+# MBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCAI
+# RPtQczx1JQDhk068cs4C8PjtIKnLLUtHlTY27nVm6jANBgkqhkiG9w0BAQEFAASC
+# AgCM1c0NZzaWU7jOwp0QNZzLGy05r6kr0BRoA/XKdlZF8uDF70kwG7wBCcwlCpmH
+# JbQGWGvlBP8+GJzK69nK3jOvJiW+pLR+hyMAfWQpBAGVAPwPFBrRpOrsu8TVP7dw
+# Fyw+Ispj1+2LdK4Z3Zri474Befff9iEo9Z40ojEvD2E2bhtUrt70IbZNAGHc1KOE
+# kIdvBQxoKCNPQ7oYs+9NrQfQL1xxlKt5MOmOTur7WHZQE2dtJKfRHZVHpqnj0ApJ
+# vDGa2N53eYvpvXjV265J0prHFQEdth+vetRzuMoHak0vv4PUl2x5HfGzLg9H+d0B
+# RSStp09U+XR9i8qHv5z1Ehyd2HlE08/kknHceOMJHcHngOrN43jp+M+jN8pd+Ceo
+# u6UBogOuyrryt+ZUQcVpr5R3Fk9+fSro4P81Uj5aWZPVQrwCmUnbbTu22s5hxeuo
+# sTvBo/gqP63s5wBC7jP3hFaW7BeYGGvpdi9CcwA8/xKrZq/T9LnayibwFItYid2L
+# TGlsOU7xLKWc1kt4bcZcGvrI1BxZSJrO8VG32ZsEo8HVGKdN3UGez4UFGl+SuR7D
+# 6Yuj2+Qo0m7e9v3IPyoWhvsfL6Wfe+hALSUZJYkwlYh3oLXYrO0oVLknHqa2Dngm
+# 0sQsODjYnkAdRSq7Vob6K2Z1/ZnG5nM0ykwXeOP/JeTM6aGCAyYwggMiBgkqhkiG
 # 9w0BCQYxggMTMIIDDwIBATB9MGkxCzAJBgNVBAYTAlVTMRcwFQYDVQQKEw5EaWdp
 # Q2VydCwgSW5jLjFBMD8GA1UEAxM4RGlnaUNlcnQgVHJ1c3RlZCBHNCBUaW1lU3Rh
 # bXBpbmcgUlNBNDA5NiBTSEEyNTYgMjAyNSBDQTECEAhP3DNPfkVO28MPj/mSGDUw
 # DQYJYIZIAWUDBAIBBQCgaTAYBgkqhkiG9w0BCQMxCwYJKoZIhvcNAQcBMBwGCSqG
-# SIb3DQEJBTEPFw0yNjEyMDEwMDQwMzFaMC8GCSqGSIb3DQEJBDEiBCD/8PjS1ilB
-# q9rvYw0w3t0KpNpkQlXdwcTtLueEIifKZzANBgkqhkiG9w0BAQEFAASCAgCG6D2H
-# Q0sSjosI9mhVaC8ND6M2A+dq166Je9SDqbkjNTkYyxXdzG8Mks+7hF/xPg7vHY8R
-# 8/xvkBjq31KkZ0Fwwgv6eZReaW23z1fRT2+okZUgkF6/2HDD87Sozi3QDMzP2aac
-# upEC8obDX3fn8Yf30RHajKgo5XuHvDAmdxm91D8qVocG6jjH3RIXLl+gk6S9iYvm
-# kMC7MkX5trLwWXwb07QXpDu1Jg7zgvswJpjSA8F0hXYON1oycRjvBF560J8zlyHe
-# yigplHjP/mVQjd+bBdGctaQLKvRMAOrjxFJNXU85QdOUMOqkD5hQD20AEfvYPoaB
-# VOFI4TxhZdpSPR25Mova5gC7pD67MJAKd0WcaEMzl93ogvpDoXh9UvlO15+Zz3mR
-# Z0504VkpoORbQnJj+z9rjqPIwxkRS0R0tl87doKTY958REIeM08GXhZBcDsHr8hH
-# LAebt6YkKTvA9DaIGyMSJMdm8KTVjbqdy/ZJon1GvHWTR8D87sUYenQYO7IWZzZE
-# 71h1dBRahH3CyIdqGJuuLp6rkXbjWyy+4fMtEApE/1GZfK39HYz1lNWhAd71AiPA
-# dkmRy1hvC814OVRuoZrrOe5I57etWh0xnk7Z83Hv0P435YexWJowrXzJZQMiINAZ
-# IfhO9bpUtYN9pQhclicQaIcDv59yeNgY0mVB3g==
+# SIb3DQEJBTEPFw0yNjEyMDEyMDE3MjVaMC8GCSqGSIb3DQEJBDEiBCBNSPlasX7r
+# VFqEBm5jpIcY1TtJtvL4mGB8FOl6gMMmbjANBgkqhkiG9w0BAQEFAASCAgCr8GjQ
+# gObCOO/JAZQd37VxPms8UJSifa3m8ISwb2LMKonoLOAbRHjKfhacrEBcc5rxQb6b
+# XfaohxpffJ/BUWAA1ZaqeRW47JcXL4GFj4voif5nEojOYBYo+N3knpbF8wEnvFL0
+# RKtXtJSIoinIUx+Ohs/XBpm4ePlg/rfboscmEvhu9gI42uTk3eKmJCm7bRn/Wdmw
+# W3qLdK8wjwCMSX3Rq7+2IF2lJK+Dn0/b3gN8lQr15YVzvJ49ZYzIhK8s9VHxOLaY
+# Yu8YURgpOj+yXRUeJKOFLmWkkMSdpcWpafxP9CXWDrCLmfx1u45bR7KLwPvlUb3l
+# 1V8bH5tWr9n/LNz9UPrKpAqwuQp5/CIxjUda2WevsvuGU5XZk89agz02gSmF+kdr
+# 3wIN+3Fwj/BwzUvlYNX1uNWperbitg5c8TG5Sm9yygD6XhdgNiAyNpqzWya4gUwX
+# 9CZDhfNb1MROvbu992cyDAUqhYfkRnMuAGLFiHlqoM1ey9uVe4br+fBaf4f8EhLU
+# Mjssv2SunADd173hKoN/l/1QtV0DxBcELUQ7j7U+WHPiUs0ckedTwMfJuAQcPmNe
+# ZZCrd3eXw0o8WXHeA33slMS9rvLd+HswtP6AONWqHO4hK8C62lEkMMR9npI5qjD9
+# 6v46hbJmxPfe0y+fDseZS7LN5839OVV1RBhvMg==
 # SIG # End signature block

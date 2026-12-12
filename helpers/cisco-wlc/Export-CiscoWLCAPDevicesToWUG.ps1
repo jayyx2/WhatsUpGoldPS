@@ -100,8 +100,13 @@ if (-not $PlanOutputPath -and -not (Get-Command -Name 'Get-WUGAPIResponse' -Erro
         }
     }
     catch {
-        Write-Error "Could not load WhatsUpGoldPS module. $_"
-        return
+        throw "Could not load WhatsUpGoldPS module. $_"
+    }
+}
+if (-not $PlanOutputPath) {
+    . (Join-Path $PSScriptRoot '..\discovery\DiscoveryHelpers.ps1')
+    if (-not (Get-Command -Name 'Get-WUGAPIResponse' -ErrorAction SilentlyContinue)) {
+        . (Join-Path $PSScriptRoot '..\..\functions\Get-WUGAPIResponse.ps1')
     }
 }
 
@@ -112,8 +117,7 @@ if ([string]::IsNullOrWhiteSpace($InputDirectory)) {
 }
 
 if (-not (Test-Path $InputDirectory)) {
-    Write-Error "Input directory not found: $InputDirectory"
-    return
+    throw "Input directory not found: $InputDirectory"
 }
 
 Write-Verbose "Using input directory: $InputDirectory"
@@ -139,7 +143,24 @@ if (-not (Test-Path $apInventoryFile)) {
 
 Write-Verbose "Reading $apInventoryFile"
 try {
-    $apItems = @(foreach ($ap in (Get-Content -Path $apInventoryFile -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop)) { $ap })
+    $inventoryBytes = [IO.File]::ReadAllBytes($apInventoryFile)
+    if (-not $PlanOutputPath) {
+        $provenancePath = Join-Path $summaryDir 'wireless-ap-inventory-provenance.json'
+        if (-not (Test-Path -LiteralPath $provenancePath -PathType Leaf)) {
+            throw 'Inventory provenance is missing; rerun discovery for this controller before exporting.'
+        }
+        $provenance = Get-Content -LiteralPath $provenancePath -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+        $sha = [Security.Cryptography.SHA256]::Create()
+        try { $inventoryHash = [BitConverter]::ToString($sha.ComputeHash($inventoryBytes)).Replace('-', '') }
+        finally { $sha.Dispose() }
+        if (-not $provenance -or $provenance.Version -ne 1 -or
+            [string]$provenance.Controller -ine $WLCAddress -or
+            [string]$provenance.InventorySha256 -cne $inventoryHash) {
+            throw 'Inventory provenance does not match the controller and inventory; rerun discovery before exporting.'
+        }
+    }
+    $inventoryJson = [Text.Encoding]::UTF8.GetString($inventoryBytes).TrimStart([char]0xFEFF)
+    $apItems = @(foreach ($ap in (ConvertFrom-Json -InputObject $inventoryJson -ErrorAction Stop)) { $ap })
 }
 catch {
     throw "Error reading AP inventory at ${apInventoryFile}: $($_.Exception.Message)"
@@ -149,9 +170,11 @@ $apCount = $apItems.Count
 Write-Host "  Found $apCount AP(s)" -ForegroundColor Green
 
 if ($apCount -eq 0) {
-    Write-Warning "No AP items found. Exiting."
-    if ($PlanOutputPath) { Export-Clixml -InputObject @() -LiteralPath $PlanOutputPath -Encoding UTF8 }
-    return
+    if ($PlanOutputPath) {
+        Export-Clixml -InputObject @() -LiteralPath $PlanOutputPath -Encoding UTF8
+        return
+    }
+    throw "No AP items found in $apInventoryFile."
 }
 
 # ============================================================================
@@ -169,6 +192,7 @@ function Sanitize-HostName {
 }
 
 $devicePlan = @{}
+$seenDeviceNames = @{}
 
 foreach ($ap in $apItems) {
     # Use properties from AP inventory JSON: APName, APMac
@@ -179,17 +203,42 @@ foreach ($ap in $apItems) {
     $displayName = $sanitizedName
     $apIP = if ($ap.APIPAddress -and $ap.APIPAddress -ne '') { $ap.APIPAddress } else { $WLCAddress }
 
-    if ($devicePlan.Keys -notcontains $apKey) {
-        $devicePlan[$apKey] = @{
-            Name      = $displayName
-            IP        = $apIP
-            WLCIP     = $WLCAddress
-            Type      = 'AccessPoint'
-            APMac     = $ap.APMac
-            APIndex   = if ($ap.IndexSuffix) { $ap.IndexSuffix } else { $ap.APMac }  # Per-AP SNMP instance
-            Attrs     = @{}
-            Items     = [System.Collections.Generic.List[object]]::new()
+    if ([string]::IsNullOrWhiteSpace($displayName)) { throw 'AP inventory contains an item without a name or MAC address.' }
+    if ($devicePlan.ContainsKey($apKey) -or $seenDeviceNames.ContainsKey($displayName)) {
+        throw "AP inventory contains a duplicate identity or device name: '$displayName'."
+    }
+    if (-not $PlanOutputPath) {
+        if ([string]$ap.APMac -notmatch '^(?:[0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$' -or
+            [string]$ap.IndexSuffix -notmatch '^\d+(?:\.\d+){5}$') {
+            throw "AP '$displayName' is missing a valid MAC address or SNMP index."
         }
+        $octets = @($ap.IndexSuffix -split '\.' | ForEach-Object { [int]$_ })
+        if (@($octets | Where-Object { $_ -gt 255 }).Count -or
+            (($octets | ForEach-Object { '{0:X2}' -f $_ }) -join ':') -ine $ap.APMac) {
+            throw "AP '$displayName' has an SNMP index inconsistent with its MAC address."
+        }
+    }
+    $seenDeviceNames[$displayName] = $true
+    $devicePlan[$apKey] = @{
+        Name      = $displayName
+        IP        = $apIP
+        WLCIP     = $WLCAddress
+        Type      = 'AccessPoint'
+        APMac     = $ap.APMac
+        APIndex   = if ($ap.IndexSuffix) { $ap.IndexSuffix } else { $ap.APMac }  # Per-AP SNMP instance
+        Attrs     = @{}
+        Items     = [System.Collections.Generic.List[object]]::new()
+    }
+    if (-not $PlanOutputPath) {
+        $identity = 'CiscoWLC:' + $WLCAddress.ToLowerInvariant() + ':' + ([string]$ap.APMac).ToUpperInvariant()
+        $sha = [Security.Cryptography.SHA256]::Create()
+        try { $hash = [Convert]::ToBase64String($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($identity))).TrimEnd('=').Replace('+', '-').Replace('/', '_') }
+        finally { $sha.Dispose() }
+        $devicePlan[$apKey].Identity = $identity
+        $devicePlan[$apKey].WUGName = "$displayName (AP)"
+        $devicePlan[$apKey].Address = $apIP
+        $devicePlan[$apKey].DeviceType = 'AccessPoint'
+        $devicePlan[$apKey].OwnershipMarker = 'WUGDiscovery.CiscoWLC/v1/' + $hash
     }
 
     $dev = $devicePlan[$apKey]
@@ -217,7 +266,7 @@ foreach ($ap in $apItems) {
     
     # Active: AP Admin Status (SNMP health check - up if admin status = 1)
     $dev.Items.Add([PSCustomObject]@{
-        Name        = "SNMP AP Admin Status"
+        Name        = "WUGDiscovery Cisco WLC AP Admin Status"
         ItemType    = 'ActiveMonitor'
         MonitorType = 'SNMP'
     })
@@ -324,38 +373,53 @@ if ($DryRun) {
 Write-Host ""
 Write-Host "Connecting to WhatsUp Gold..." -ForegroundColor Cyan
 
-# Use existing connection if available; otherwise use vaulted credentials (no-prompt mode)
-if (-not $global:WhatsUpServerBaseURI) {
-    try {
-        if ($WUGCredential) {
-            Connect-WUGServer -serverUri $WUGServer -Credential $WUGCredential -IgnoreSSLErrors -ErrorAction Stop
-        }
-        else {
-            # Use vaulted WUG server credentials; use -UseVault to prevent interactive prompts
-            # If this param doesn't exist, fallback to regular connection
-            $ConnectParams = @{ ErrorAction = 'Stop' }
-            if ($WUGServer) { $ConnectParams['serverUri'] = $WUGServer }
-            Connect-WUGServer @ConnectParams
-        }
+$baseVariable = Get-Variable -Name WhatsUpServerBaseURI -Scope Global -ErrorAction SilentlyContinue
+$connectedBase = if ($baseVariable) { [string]$baseVariable.Value } else { '' }
+$requestedUri = $null
+if ($WUGServer) {
+    $serverText = if ($WUGServer -match '^https?://') { $WUGServer } else { "https://$WUGServer`:9644" }
+    if (-not [uri]::TryCreate($serverText, [UriKind]::Absolute, [ref]$requestedUri) -or
+        $requestedUri.Scheme -notin @('http', 'https')) { throw 'Invalid WUG server URI.' }
+}
+if ($connectedBase -and $requestedUri) {
+    $connectedUri = [uri]$connectedBase
+    if ($connectedUri.Host -ine $requestedUri.Host -or $connectedUri.Port -ne $requestedUri.Port -or
+        $connectedUri.Scheme -ine $requestedUri.Scheme) {
+        throw 'The existing WUG connection does not match the requested server.'
     }
-    catch {
-        Write-Error "Failed to connect to WhatsUp Gold: $_"
-        Write-Error "Please ensure WUG connection is configured. Run: Connect-WUGServer"
-        return
+}
+if (-not $connectedBase) {
+    if ($WUGCredential) {
+        if (-not $requestedUri) { throw 'WUGServer is required with WUGCredential.' }
+        Connect-WUGServer -serverUri $requestedUri.Host -Port $requestedUri.Port -Protocol $requestedUri.Scheme `
+            -Credential $WUGCredential -IgnoreSSLErrors -DoNotSave -ErrorAction Stop | Out-Null
+    }
+    else {
+        $connection = Resolve-DiscoveryCredential -Name 'WUG.Server' -CredType WUGServer -NonInteractive
+        if (-not $connection -or -not $connection.Server -or -not $connection.Credential) {
+            throw 'A WUG.Server connection is required in the selected discovery vault.'
+        }
+        if ($requestedUri -and ($requestedUri.Host -ine $connection.Server -or
+            $requestedUri.Port -ne [int]$connection.Port -or $requestedUri.Scheme -ine $connection.Protocol)) {
+            throw 'The selected vault WUG.Server does not match the requested server.'
+        }
+        Connect-WUGServer -serverUri $connection.Server -Port $connection.Port -Protocol $connection.Protocol `
+            -Credential $connection.Credential -IgnoreSSLErrors:$connection.IgnoreSSL -DoNotSave -ErrorAction Stop | Out-Null
     }
 }
 
 if (-not $global:WhatsUpServerBaseURI) {
-    Write-Error "No WhatsUp Gold connection established. Please use Connect-WUGServer first."
-    return
+    throw 'No WhatsUp Gold connection established. Please use Connect-WUGServer first.'
 }
 
-# Capture the connected server URI and extract server address for reconnect (URI -> server address only)
-$connectedServerURI = $global:WhatsUpServerBaseURI
-# Extract server address from URI: "https://192.168.74.74:9644" -> "192.168.74.74"
-$connectedServerAddress = if ($connectedServerURI -match '://([^/:]+)') { $Matches[1] } else { $connectedServerURI }
+Write-Host "  Connected to $($global:WhatsUpServerBaseURI)" -ForegroundColor Green
 
-Write-Host "  Connected to $connectedServerURI" -ForegroundColor Green
+$ownedPlan = @(
+    foreach ($key in $devicePlan.Keys) { [pscustomobject]$devicePlan[$key] }
+)
+$ownedMatches = @(Get-WUGDiscoveryOwnedDeviceMatches -DevicePlan $ownedPlan `
+    -AttributeName 'DiscoveryHelper.CiscoWLC.Identity' -MarkerPrefix 'WUGDiscovery.CiscoWLC/v1/' -ErrorAction Stop)
+if ($ownedMatches.Count -ne $devicePlan.Count) { throw 'WUG returned an incomplete Cisco WLC ownership preflight.' }
 
 # ============================================================================
 # STEP 4: Create SNMP active monitor in WUG library
@@ -371,6 +435,7 @@ $stats = @{
     DevicesCreated = 0
     DevicesFound   = 0
     AttrsUpdated   = 0
+    AttrsFailed    = 0
     AssignmentFailed = 0
 }
 
@@ -390,20 +455,54 @@ $existingActiveNames = @{}  # name -> library ID
 function Find-WLCActiveMonitor {
     param([string]$Name)
     $pageId = $null
+    $seenPages = @{}
+    $matches = [System.Collections.Generic.List[object]]::new()
     do {
-        $uri = "$($global:WhatsUpServerBaseURI)/api/v1/monitors/-?type=active&view=info&limit=250&search=$([uri]::EscapeDataString($Name))"
+        $uri = "$($global:WhatsUpServerBaseURI)/api/v1/monitors/-?type=active&view=details&includeSystemMonitors=true&includeCoreMonitors=true&limit=250&search=$([uri]::EscapeDataString($Name))"
         if ($pageId) { $uri += "&pageId=$([uri]::EscapeDataString($pageId))" }
         $result = Get-WUGAPIResponse -Uri $uri -Method GET -ErrorAction Stop
-        if (-not $result -or -not $result.PSObject.Properties['data'] -or -not $result.data) {
-            throw 'Monitor library response did not contain data.'
+        if (-not $result -or -not $result.PSObject.Properties['data'] -or -not $result.data -or
+            -not $result.data.PSObject.Properties['activeMonitors'] -or $result.data.activeMonitors -isnot [array] -or
+            ($result.data.PSObject.Properties['errors'] -and @($result.data.errors | Where-Object { $_ }).Count) -or
+            -not $result.PSObject.Properties['paging'] -or -not $result.paging -or
+            -not $result.paging.PSObject.Properties['size']) {
+            throw 'Monitor library response was incomplete or contained errors.'
         }
-        if ($result.data.PSObject.Properties['activeMonitors']) {
-            foreach ($monitor in @($result.data.activeMonitors)) {
-                if ($monitor -and $monitor.name -eq $Name) { return $monitor }
-            }
+        foreach ($monitor in @($result.data.activeMonitors)) {
+            if ($monitor -and $monitor.name -ieq $Name) { $matches.Add($monitor) }
         }
-        $pageId = if ($result.PSObject.Properties['paging'] -and $result.paging) { $result.paging.nextPageId } else { $null }
+        $size = 0
+        if (-not [int]::TryParse([string]$result.paging.size, [ref]$size) -or $size -ne $result.data.activeMonitors.Count) {
+            throw 'Monitor library returned an inconsistent page.'
+        }
+        $pageId = if ($result.paging.PSObject.Properties['nextPageId']) { [string]$result.paging.nextPageId } else { $null }
+        if (-not $pageId -and $size -eq 250) { throw 'Monitor library ended on a full page without a continuation.' }
+        if ($pageId) {
+            if ($seenPages.ContainsKey($pageId) -or $seenPages.Count -ge 10000) { throw 'Monitor library pagination repeated or exceeded its limit.' }
+            $seenPages[$pageId] = $true
+        }
     } while ($pageId)
+    if ($matches.Count -gt 1) { throw "Multiple monitors are named '$Name'." }
+    if (-not $matches.Count) { return }
+    $monitor = $matches[0]
+    if ($monitor.name -cne $Name -or -not $monitor.PSObject.Properties['monitorTypeInfo'] -or
+        -not $monitor.monitorTypeInfo -or
+        [string]$monitor.monitorTypeInfo.classId -ine 'd6d02d69-a418-483a-93ea-20dd2af2d135' -or
+        -not $monitor.PSObject.Properties['propertyBags'] -or $monitor.propertyBags -isnot [array]) {
+        throw "Monitor '$Name' is not the expected SNMP monitor."
+    }
+    foreach ($entry in @(
+        @{ Name = 'SNMP:OID'; Value = $activeMonitorParams.SnmpOID },
+        @{ Name = 'SNMP:CheckType'; Value = '0' },
+        @{ Name = 'SNMP:Constant-Value'; Value = '1' },
+        @{ Name = 'SNMP:Instance'; Value = '' }
+    )) {
+        $bags = @($monitor.propertyBags | Where-Object { $_.name -ceq $entry.Name })
+        if ($bags.Count -ne 1 -or [string]$bags[0].value -cne $entry.Value) {
+            throw "Monitor '$Name' has an unexpected '$($entry.Name)' setting."
+        }
+    }
+    return $monitor
 }
 foreach ($actName in $uniqueActiveMonitors.Keys) {
     try {
@@ -414,6 +513,7 @@ foreach ($actName in $uniqueActiveMonitors.Keys) {
 }
 
 $toCreateActive = @($uniqueActiveMonitors.Keys | Where-Object { -not $existingActiveNames.ContainsKey($_) })
+$createdMonitorIds = @{}
 $stats.HealthSkipped = $uniqueActiveMonitors.Count - $toCreateActive.Count
 
 # ---- 4c. Create missing active monitors (one at a time) ----------------------
@@ -424,7 +524,7 @@ if ($toCreateActive.Count -gt 0) {
         try {
             $monResult = Add-WUGActiveMonitor -Type SNMP -Name $actName @activeMonitorParams -ErrorAction Stop -WarningAction Stop
             if ($monResult -and [int]$monResult -gt 0) {
-                $existingActiveNames[$actName] = [int]$monResult
+                $createdMonitorIds[$actName] = [int]$monResult
                 $stats.HealthCreated++
                 Write-Verbose "Created monitor '$actName' (ID: $monResult)"
             }
@@ -443,7 +543,12 @@ if ($missingAct.Count -gt 0) {
     try {
         foreach ($actName in $missingAct) {
             $exact = Find-WLCActiveMonitor -Name $actName
-            if ($exact -and $exact.id) { $existingActiveNames[$actName] = [int]$exact.id }
+            if ($exact -and $exact.id) {
+                if ($createdMonitorIds.ContainsKey($actName) -and $createdMonitorIds[$actName] -ne [int]$exact.id) {
+                    throw "Created monitor '$actName' does not match the library readback."
+                }
+                $existingActiveNames[$actName] = [int]$exact.id
+            }
         }
     }
     catch { throw "Could not reconcile active monitors: $_" }
@@ -458,39 +563,6 @@ if ($missingAct.Count -gt 0) {
 Write-Host ""
 Write-Host "  Checking for existing devices..." -ForegroundColor Cyan
 
-# ---- 5a. Get ALL WUG devices in ONE call (not per-device search) ------
-$allWUGDevices = @()
-try {
-    $allWUGDevices = @(Get-WUGDevice -View 'basic' -ErrorAction Stop)
-    Write-Verbose "Retrieved $($allWUGDevices.Count) devices from WUG"
-}
-catch {
-    throw "Failed to retrieve device list from WUG: $_"
-}
-
-# ---- 5b. Build local lookup hashtable (instant search, zero API calls) -----
-$deviceLookup = @{}  # displayName -> id, hostName -> id
-
-foreach ($wugDev in $allWUGDevices) {
-    # Index by displayName
-    if ($wugDev.displayName -and -not $deviceLookup.ContainsKey($wugDev.displayName)) {
-        $deviceLookup[$wugDev.displayName] = $wugDev.id
-    }
-    # Index by hostName
-    if ($wugDev.hostName -and -not $deviceLookup.ContainsKey($wugDev.hostName)) {
-        $deviceLookup[$wugDev.hostName] = $wugDev.id
-    }
-    # Index by (AP) variant
-    if ($wugDev.displayName) {
-        $apVariant = "$($wugDev.displayName) (AP)"
-        if (-not $deviceLookup.ContainsKey($apVariant)) {
-            $deviceLookup[$apVariant] = $wugDev.id
-        }
-    }
-}
-Write-Verbose "Built device lookup table with $($deviceLookup.Count) entries"
-
-# ---- 5c. Check each AP device (all lookups are now instant hashtable searches) -----
 $wugDeviceMap    = @{}   # key -> deviceId (all devices)
 $existingDevices = @{}   # key -> deviceId (already in WUG)
 $newDeviceKeys   = [System.Collections.Generic.List[string]]::new()
@@ -499,21 +571,13 @@ $devTotal        = $deviceKeys.Count
 
 foreach ($key in $deviceKeys) {
     $dev = $devicePlan[$key]
-    $displayName = "$($dev.Name) (AP)"
-
-    $deviceId = $null
-
-    # Try multiple lookup keys (instant hashtable access - no API call)
-    if ($deviceLookup.ContainsKey($dev.Name)) {
-        $deviceId = $deviceLookup[$dev.Name]
+    $match = @($ownedMatches | Where-Object { $_.Identity -ceq $dev.Identity })
+    if ($match.Count -ne 1 -or $match[0].Match -notin @('Existing', 'NotFound')) {
+        throw "WUG returned an invalid ownership match for '$($dev.Identity)'."
     }
-    elseif ($deviceLookup.ContainsKey($displayName)) {
-        $deviceId = $deviceLookup[$displayName]
-    }
-
-    if ($deviceId) {
-        $existingDevices[$key] = $deviceId
-        $wugDeviceMap[$key] = $deviceId
+    if ($match[0].Match -eq 'Existing') {
+        $existingDevices[$key] = $match[0].DeviceId
+        $wugDeviceMap[$key] = $match[0].DeviceId
         $stats.DevicesFound++
     }
     else {
@@ -530,34 +594,11 @@ Write-Host "    Found $($stats.DevicesFound) existing, $($newDeviceKeys.Count) n
 if ($newDeviceKeys.Count -gt 0) {
     Write-Host "  Creating $($newDeviceKeys.Count) devices..." -ForegroundColor Yellow
     $devIdx = 0
-    $devicesCreatedSinceReconnect = 0
-    $reconnectInterval = 5  # Reconnect after every 5 devices to refresh token frequently
-
     foreach ($key in $newDeviceKeys) {
         $devIdx++
         $dev = $devicePlan[$key]
         $addIP = if ($dev.IP) { $dev.IP } else { '0.0.0.0' }
         $displayName = "$($dev.Name) (AP)"
-
-        # Periodic token refresh: reconnect after every N devices
-        if ($devicesCreatedSinceReconnect -ge $reconnectInterval) {
-            Write-Verbose "Token refresh: Reconnecting to WUG after $reconnectInterval devices..."
-            try {
-                Disconnect-WUGServer -ErrorAction SilentlyContinue | Out-Null
-                Start-Sleep -Milliseconds 500
-                
-                if ($WUGCredential) {
-                    Connect-WUGServer -serverUri $connectedServerAddress -Credential $WUGCredential -ErrorAction Stop | Out-Null
-                } else {
-                    Connect-WUGServer -serverUri $connectedServerAddress -ErrorAction Stop | Out-Null
-                }
-                $devicesCreatedSinceReconnect = 0
-                Write-Verbose "Session refreshed successfully"
-            }
-            catch {
-                Write-Warning "Failed to refresh session: $_"
-            }
-        }
 
         Write-Progress -Activity 'Creating devices' `
             -Status "$devIdx / $($newDeviceKeys.Count) - $displayName" `
@@ -595,11 +636,17 @@ if ($newDeviceKeys.Count -gt 0) {
             Brand                  = 'Cisco'
             Note                   = $devNote
             NoDefaultActiveMonitor = $true
+            Attributes             = @(@{ name = 'DiscoveryHelper.CiscoWLC.Identity'; value = $dev.OwnershipMarker })
         }
 
         if ($SNMPCredentialName) { $splat['CredentialSNMPv2'] = $SNMPCredentialName }
 
         try {
+            $recheck = @(Get-WUGDiscoveryOwnedDeviceMatches -DevicePlan @([pscustomobject]$dev) `
+                -AttributeName 'DiscoveryHelper.CiscoWLC.Identity' -MarkerPrefix 'WUGDiscovery.CiscoWLC/v1/' -ErrorAction Stop)
+            if ($recheck.Count -ne 1 -or $recheck[0].Match -ne 'NotFound') {
+                throw "WUG device '$displayName' appeared or could not be rechecked."
+            }
             $devResult = Add-WUGDeviceTemplate @splat -ErrorAction Stop
 
             # Detect error arrays: Add-WUGDeviceTemplate returns $result.data.errors
@@ -622,9 +669,14 @@ if ($newDeviceKeys.Count -gt 0) {
                     $newDeviceId = $devResult.resultId
                 }
                 if ($newDeviceId) {
+                    $verified = @(Get-WUGDiscoveryOwnedDeviceMatches -DevicePlan @([pscustomobject]$dev) `
+                        -AttributeName 'DiscoveryHelper.CiscoWLC.Identity' -MarkerPrefix 'WUGDiscovery.CiscoWLC/v1/' -ErrorAction Stop)
+                    if ($verified.Count -ne 1 -or $verified[0].Match -ne 'Existing' -or
+                        [string]$verified[0].DeviceId -ne [string]$newDeviceId) {
+                        throw "WUG could not verify ownership of newly created device '$displayName'."
+                    }
                     $wugDeviceMap[$key] = $newDeviceId
                     $stats.DevicesCreated++
-                    $devicesCreatedSinceReconnect++
                     Write-Verbose "Created device '$displayName' (ID: $newDeviceId)"
                 } else {
                     Write-Warning "Device '$displayName' — API returned success but no device ID."
@@ -640,93 +692,11 @@ if ($newDeviceKeys.Count -gt 0) {
                 }
                 $errText = if ($errMsgs.Count -gt 0) { $errMsgs -join ' | ' } else { 'Unknown error (no details returned)' }
                 
-                # Detect token expiration (HTTP 500 errors may indicate expired token)
-                if ($errText -match '500|Internal Server Error|token|authorization|auth|expired|invalid') {
-                    Write-Warning "Detected possible token expiration. Attempting to refresh..."
-                    try {
-                        if ($WUGCredential) {
-                            Connect-WUGServer -serverUri $connectedServerAddress -Credential $WUGCredential -ErrorAction Stop | Out-Null
-                        } else {
-                            Connect-WUGServer -serverUri $connectedServerAddress -ErrorAction Stop | Out-Null
-                        }
-                        Write-Host "Token refreshed. Retrying device creation..." -ForegroundColor Yellow
-                        
-                        # Retry the device creation
-                        $devResult2 = $null
-                        try {
-                            $devResult2 = Add-WUGDeviceTemplate @splat -ErrorAction Stop
-                            $isErrorResult2 = $devResult2 -is [array] -or ($devResult2 -and $devResult2.PSObject.Properties['messages'])
-                            if ($devResult2 -and -not $isErrorResult2) {
-                                $newDeviceId = if ($devResult2.idMap) { 
-                                    ($devResult2.idMap | Select-Object -First 1).resultId 
-                                } elseif ($devResult2.PSObject.Properties['resultId']) { 
-                                    $devResult2.resultId 
-                                }
-                                if ($newDeviceId) {
-                                    $wugDeviceMap[$key] = $newDeviceId
-                                    $stats.DevicesCreated++
-                                    $devicesCreatedSinceReconnect++
-                                    Write-Verbose "Created device '$displayName' (ID: $newDeviceId) after token refresh"
-                                }
-                            }
-                        }
-                        catch {
-                            Write-Warning "Retry failed for device '$displayName': $_"
-                        }
-                    }
-                    catch {
-                        Write-Warning "Failed to refresh token during error recovery: $_"
-                    }
-                } else {
-                    Write-Warning "Failed to create device '$displayName': $errText"
-                }
+                Write-Warning "Failed to create device '$displayName': $errText. Check WUG before retrying."
             }
         }
         catch {
-            $errMsg = "$($_.Exception.Message)"
-            Write-Warning "Error creating device '$displayName': $errMsg"
-            
-            # Detect token expiration (HTTP 500 errors may indicate expired token)
-            if ($errMsg -match '500|Internal Server Error|token|authorization|auth|expired|invalid|Unauthorized') {
-                Write-Host "HTTP 500 detected. Disconnecting and reconnecting to refresh session..." -ForegroundColor Yellow
-                try {
-                    # Full disconnect-reconnect cycle to clear bad session
-                    Disconnect-WUGServer -ErrorAction SilentlyContinue | Out-Null
-                    Start-Sleep -Milliseconds 500  # Brief pause to ensure disconnect completes
-                    
-                    if ($WUGCredential) {
-                        Connect-WUGServer -serverUri $connectedServerAddress -Credential $WUGCredential -ErrorAction Stop | Out-Null
-                    } else {
-                        Connect-WUGServer -serverUri $connectedServerAddress -ErrorAction Stop | Out-Null
-                    }
-                    Write-Host "Session refreshed. Retrying device creation..." -ForegroundColor Green
-                    
-                    # Retry the device creation
-                    try {
-                        $devResult2 = Add-WUGDeviceTemplate @splat -ErrorAction Stop
-                        $isErrorResult2 = $devResult2 -is [array] -or ($devResult2 -and $devResult2.PSObject.Properties['messages'])
-                        if ($devResult2 -and -not $isErrorResult2) {
-                            $newDeviceId = if ($devResult2.idMap) { 
-                                ($devResult2.idMap | Select-Object -First 1).resultId 
-                            } elseif ($devResult2.PSObject.Properties['resultId']) { 
-                                $devResult2.resultId 
-                            }
-                            if ($newDeviceId) {
-                                $wugDeviceMap[$key] = $newDeviceId
-                                $stats.DevicesCreated++
-                                $devicesCreatedSinceReconnect = 0  # Reset counter after successful reconnect
-                                Write-Host "✓ Retry successful: Created device '$displayName' (ID: $newDeviceId)" -ForegroundColor Green
-                            }
-                        }
-                    }
-                    catch {
-                        Write-Warning "Retry failed for device '$displayName': $($_.Exception.Message)"
-                    }
-                }
-                catch {
-                    Write-Warning "Failed to refresh session: $($_.Exception.Message)"
-                }
-            }
+            Write-Warning "Error creating device '$displayName': $($_.Exception.Message). Check WUG before retrying."
         }
     }
 
@@ -742,7 +712,7 @@ $newlyCreatedKeys = @($newDeviceKeys | Where-Object { $wugDeviceMap.ContainsKey(
 function Resolve-WLCMonitorInterfaceId {
     param([int]$DeviceId, [string]$Controller)
     $matches = @(Get-WUGDeviceInterface -DeviceId $DeviceId -Search $Controller -ErrorAction Stop |
-        Where-Object { $_.address -eq $Controller -or $_.hostName -eq $Controller })
+        Where-Object { $_ -and ($_.address -eq $Controller -or $_.hostName -eq $Controller) })
     if ($matches.Count -gt 1) { throw "Multiple interfaces match controller '$Controller' on device $DeviceId." }
     if ($matches.Count -eq 0) {
         $controllerIp = $null
@@ -754,12 +724,66 @@ function Resolve-WLCMonitorInterfaceId {
         }
         Add-WUGDeviceInterface -DeviceId $DeviceId -Address $controllerIp.ToString() -HostName $Controller -ErrorAction Stop | Out-Null
         $matches = @(Get-WUGDeviceInterface -DeviceId $DeviceId -Search $Controller -ErrorAction Stop |
-            Where-Object { $_.address -eq $Controller -or $_.hostName -eq $Controller })
+            Where-Object { $_ -and ($_.address -eq $Controller -or $_.hostName -eq $Controller) })
     }
     if ($matches.Count -ne 1 -or -not $matches[0].interfaceId) {
         throw "Could not resolve controller interface '$Controller' on device $DeviceId."
     }
     return [string]$matches[0].interfaceId
+}
+
+function Get-WLCMonitorAssignment {
+    param([int]$DeviceId, [int]$MonitorId)
+    $matches = [System.Collections.Generic.List[object]]::new()
+    $pageId = $null
+    $seen = @{}
+    do {
+        $uri = "$($global:WhatsUpServerBaseURI)/api/v1/devices/$DeviceId/monitors/-?type=active&view=status&enabledOnly=false&limit=250&monitorTypeId=$MonitorId"
+        if ($pageId) { $uri += '&pageId=' + [uri]::EscapeDataString($pageId) }
+        $response = Get-WUGAPIResponse -Uri $uri -Method GET -MaxRetries 0 -ErrorAction Stop
+        if (-not $response -or -not $response.PSObject.Properties['data'] -or $response.data -isnot [array] -or
+            -not $response.PSObject.Properties['paging'] -or -not $response.paging -or
+            -not $response.paging.PSObject.Properties['size'] -or
+            ($response.PSObject.Properties['success'] -and $response.success -eq $false) -or
+            ($response.PSObject.Properties['errors'] -and @($response.errors | Where-Object { $_ }).Count)) {
+            throw 'WUG returned an incomplete monitor assignment response.'
+        }
+        $size = 0
+        if (-not [int]::TryParse([string]$response.paging.size, [ref]$size) -or $size -ne $response.data.Count) {
+            throw 'WUG returned an inconsistent monitor assignment page.'
+        }
+        foreach ($assignment in $response.data) {
+            if (-not $assignment -or -not $assignment.PSObject.Properties['monitorTypeId']) { throw 'WUG returned an invalid monitor assignment.' }
+            if ([string]$assignment.monitorTypeId -eq [string]$MonitorId) { $matches.Add($assignment) }
+        }
+        $pageId = if ($response.paging.PSObject.Properties['nextPageId']) { [string]$response.paging.nextPageId } else { $null }
+        if (-not $pageId -and $size -eq 250) { throw 'Monitor assignments ended on a full page without a continuation.' }
+        if ($pageId) {
+            if ($seen.ContainsKey($pageId) -or $seen.Count -ge 10000) { throw 'Monitor assignment pagination repeated or exceeded its limit.' }
+            $seen[$pageId] = $true
+        }
+    } while ($pageId)
+    if ($matches.Count -gt 1) { throw "Multiple assignments exist for monitor $MonitorId on device $DeviceId." }
+    return $matches.ToArray()
+}
+
+function Assert-WLCMonitorAssignment {
+    param([int]$DeviceId, [int]$MonitorId, [string]$Argument, [string]$Comment, [string]$InterfaceId)
+    $matches = @(Get-WLCMonitorAssignment -DeviceId $DeviceId -MonitorId $MonitorId)
+    if ($matches.Count -ne 1 -or -not $matches[0].PSObject.Properties['id'] -or -not $matches[0].id -or
+        -not $matches[0].PSObject.Properties['enabled'] -or $matches[0].enabled -ne $true -or
+        -not $matches[0].PSObject.Properties['active'] -or -not $matches[0].active) {
+        throw "WUG did not confirm an enabled monitor assignment for device $DeviceId."
+    }
+    $active = $matches[0].active
+    foreach ($entry in @(
+        @{ Name = 'argument'; Value = $Argument }, @{ Name = 'comment'; Value = $Comment },
+        @{ Name = 'interfaceId'; Value = $InterfaceId }, @{ Name = 'pollingIntervalSeconds'; Value = [string]$PollingIntervalSeconds }
+    )) {
+        if (-not $active.PSObject.Properties[$entry.Name] -or [string]$active.($entry.Name) -cne [string]$entry.Value) {
+            throw "WUG did not confirm monitor assignment '$($entry.Name)' for device $DeviceId."
+        }
+    }
 }
 
 # ============================================================================
@@ -790,7 +814,11 @@ if ($newlyCreatedKeys.Count -gt 0) {
                 $monComment = "$($dev.APMac)"
                 
                 try {
+                    if (@(Get-WLCMonitorAssignment -DeviceId $deviceId -MonitorId $monTemplateId).Count) {
+                        throw "New device $deviceId already has this monitor assignment."
+                    }
                     $monAssignResult = Add-WUGActiveMonitorToDevice -DeviceId $deviceId -MonitorId $monTemplateId -Argument $snmpInstance -Comment $monComment -InterfaceId $interfaceId -PollingIntervalSeconds $PollingIntervalSeconds -ErrorAction Stop -WarningAction Stop
+                    Assert-WLCMonitorAssignment -DeviceId $deviceId -MonitorId $monTemplateId -Argument $snmpInstance -Comment $monComment -InterfaceId $interfaceId
                     Write-Verbose "Assigned monitor '$($actItem.Name)' to device $deviceId with instance=$snmpInstance and comment"
                 }
                 catch {
@@ -821,18 +849,9 @@ if ($newlyCreatedKeys.Count -gt 0) {
             -Status "$attrIdx / $($newlyCreatedKeys.Count) - $displayName" `
             -PercentComplete ([Math]::Round(($attrIdx / $newlyCreatedKeys.Count) * 100))
 
-        foreach ($attrName in $dev.Attrs.Keys) {
-            $attrVal = $dev.Attrs[$attrName]
-            if ($attrVal) {
-                try {
-                    $null = Set-WUGDeviceAttribute -DeviceId $deviceId -Name $attrName -Value "$attrVal" -ErrorAction SilentlyContinue
-                    $stats.AttrsUpdated++
-                }
-                catch {
-                    Write-Verbose "Could not set attribute '$attrName' on device $deviceId`: $_"
-                }
-            }
-        }
+        $attributeResult = Sync-WUGDiscoveryDeviceAttributes -DeviceId $deviceId -Attributes $dev.Attrs -Confirm:$false -ErrorAction Stop
+        $stats.AttrsUpdated += $attributeResult.Updated
+        $stats.AttrsFailed += $attributeResult.Failed
     }
 
     Write-Progress -Activity 'Setting attributes on new devices' -Completed
@@ -880,20 +899,19 @@ if ($existingDevices.Count -gt 0) {
                 $monComment = "$($dev.APMac)"
                 
                 try {
-                    $assignments = @(Get-WUGActiveMonitor -DeviceId $deviceId -MonitorTypeId $monTemplateId -AssignmentView basic -EnabledOnly false -ErrorAction Stop |
-                        Where-Object { $_.MonitorTypeId -eq $monTemplateId })
-                    if ($assignments.Count -gt 1) { throw "Multiple assignments exist for monitor $monTemplateId." }
+                    $assignments = @(Get-WLCMonitorAssignment -DeviceId $deviceId -MonitorId $monTemplateId)
                     if ($assignments.Count -eq 1) {
-                        $assignmentId = $assignments[0].DeviceMonitorAssignmentId
+                        $assignmentId = $assignments[0].id
                         if (-not $assignmentId) { throw 'Existing monitor assignment has no ID.' }
                         $body = @{ active = @{ argument = $snmpInstance; comment = $monComment; interfaceId = $interfaceId; pollingIntervalSeconds = $PollingIntervalSeconds } } | ConvertTo-Json -Depth 5
                         $uri = "$($global:WhatsUpServerBaseURI)/api/v1/devices/$deviceId/monitors/$assignmentId"
-                        $result = Get-WUGAPIResponse -Uri $uri -Method PUT -Body $body -ErrorAction Stop
+                        $result = Get-WUGAPIResponse -Uri $uri -Method PUT -Body $body -MaxRetries 0 -ErrorAction Stop
                         if (-not $result.data -or $result.data.successful -ne 1) { throw "WUG did not confirm the assignment update." }
                     }
                     else {
                         $null = Add-WUGActiveMonitorToDevice -DeviceId $deviceId -MonitorId $monTemplateId -Argument $snmpInstance -Comment $monComment -InterfaceId $interfaceId -PollingIntervalSeconds $PollingIntervalSeconds -ErrorAction Stop -WarningAction Stop
                     }
+                    Assert-WLCMonitorAssignment -DeviceId $deviceId -MonitorId $monTemplateId -Argument $snmpInstance -Comment $monComment -InterfaceId $interfaceId
                     Write-Verbose "Assigned monitor '$($actItem.Name)' to device $deviceId with instance=$snmpInstance and comment"
                 }
                 catch {
@@ -904,18 +922,9 @@ if ($existingDevices.Count -gt 0) {
         }
 
         # Update device attributes
-        foreach ($attrName in $dev.Attrs.Keys) {
-            $attrVal = $dev.Attrs[$attrName]
-            if ($attrVal) {
-                try {
-                    $null = Set-WUGDeviceAttribute -DeviceId $deviceId -Name $attrName -Value "$attrVal" -ErrorAction SilentlyContinue
-                    $stats.AttrsUpdated++
-                }
-                catch {
-                    Write-Verbose "Could not set attribute '$attrName' on device $deviceId`: $_"
-                }
-            }
-        }
+        $attributeResult = Sync-WUGDiscoveryDeviceAttributes -DeviceId $deviceId -Attributes $dev.Attrs -Confirm:$false -ErrorAction Stop
+        $stats.AttrsUpdated += $attributeResult.Updated
+        $stats.AttrsFailed += $attributeResult.Failed
     }
     Write-Progress -Activity 'Updating existing devices' -Completed
 }
@@ -925,8 +934,8 @@ if ($existingDevices.Count -gt 0) {
 # ============================================================================
 
 Write-Host ""
-if ($stats.AssignmentFailed -gt 0 -or $wugDeviceMap.Count -ne $devicePlan.Count) {
-    throw "Cisco WLC push incomplete: $($stats.AssignmentFailed) monitor assignment(s) failed; $($wugDeviceMap.Count) of $($devicePlan.Count) devices resolved."
+if ($stats.AssignmentFailed -gt 0 -or $stats.AttrsFailed -gt 0 -or $wugDeviceMap.Count -ne $devicePlan.Count) {
+    throw "Cisco WLC push incomplete: $($stats.AssignmentFailed) assignment(s) and $($stats.AttrsFailed) attribute update(s) failed; $($wugDeviceMap.Count) of $($devicePlan.Count) devices resolved."
 }
 Write-Host "Push complete!" -ForegroundColor Green
 Write-Host "  Active monitors:  $($stats.HealthCreated) created, $($stats.HealthSkipped) existing, $($stats.HealthFailed) failed" -ForegroundColor White
@@ -938,8 +947,8 @@ Write-Host "Done! Devices pushed to WhatsUp Gold." -ForegroundColor Green
 # SIG # Begin signature block
 # MIImiAYJKoZIhvcNAQcCoIImeTCCJnUCAQExDzANBglghkgBZQMEAgEFADB5Bgor
 # BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCBdOGmE4RfiI8Xq
-# nLBx/FCYM+NoZG5XIDzmfl/NTZqM06CCH5owggWNMIIEdaADAgECAhAOmxiO+dAt
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCDUWeKHSx8Xrrim
+# r4Ywwiy7TlLP7nbsLyo3/Ff6Mrzg3aCCH5owggWNMIIEdaADAgECAhAOmxiO+dAt
 # 5+/bUOIIQBhaMA0GCSqGSIb3DQEBDAUAMGUxCzAJBgNVBAYTAlVTMRUwEwYDVQQK
 # EwxEaWdpQ2VydCBJbmMxGTAXBgNVBAsTEHd3dy5kaWdpY2VydC5jb20xJDAiBgNV
 # BAMTG0RpZ2lDZXJ0IEFzc3VyZWQgSUQgUm9vdCBDQTAeFw0yMjA4MDEwMDAwMDBa
@@ -1112,34 +1121,34 @@ Write-Host "Done! Devices pushed to WhatsUp Gold." -ForegroundColor Green
 # Z28gTGltaXRlZDErMCkGA1UEAxMiU2VjdGlnbyBQdWJsaWMgQ29kZSBTaWduaW5n
 # IENBIFIzNgIQB5zg5NEUf4XNOXPPdi036zANBglghkgBZQMEAgEFAKCBhDAYBgor
 # BgEEAYI3AgEMMQowCKACgAChAoAAMBkGCSqGSIb3DQEJAzEMBgorBgEEAYI3AgEE
-# MBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCC3
-# zGef4B9ds+9NYTvTbB5UGw8Ztxo8XJcACcJP77pzVTANBgkqhkiG9w0BAQEFAASC
-# AgCntBxqfQgN4VM5xpdqRqSEpJMck0U+zfdQR98Yw+WcyDZZNXsO7YCnR+ucSrpr
-# KyEDq/f3VdhtKBMexSmo3Itge5ibLJC7fozhDhjBsWq0EFwAk68+oCt80emizmrd
-# Bq8tEi1iDt42jVOg/zF8A+v//3N8l+OfgVcXqMT9d05Q9/36WgIf82YXeoFAGE4e
-# sUpGp2CaVxfPDP9TAxphEMDsDk5YXl0GZZyt0dMqMfiup5bb00jTtxtAHdYiVIdl
-# naMKFa17cz3uL+Q94Wm3vkEINJ5du0P99hPW/hPHO3xdu9LvgVWVlbtsUr0mg5Pv
-# 3c6Y+Y59xUcka9RwQUPQ2DhcEGbjqwo44lAUEYCtHYSwfTByC3qMvJO/9AILs3EV
-# sZwBcqPIiewsTrxIp877UKskCz+Wcw+iZQ1myWeN46lUybCSyoITkIcqmmaEqSBZ
-# XDHh95CmWvUGeK+b0OJg+4nGNIbusOSo7KUTqtN24+cj23dvdo29hLqcqW6JrlcQ
-# ly+zC+mJuD2K9w/GsVsBTxtgDpOk5QdpJQ4G7JRcKfs2MGYWMhRJiqU4YAI/wHpw
-# DCi1UKVJQZaqekFIZjKC1s4LaVLuat8MWMOS4TL7pybzXeDcwQt7sDaanRTj/ywI
-# 6GB0z0Yn+/1YPuVodkaE/TPVUbSqowD9qvoXCbvbu76YVqGCAyYwggMiBgkqhkiG
+# MBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCBh
+# jerg6EgqnIaEhQsaM98KX6SeAsh1Hxxahzw+wvW3RjANBgkqhkiG9w0BAQEFAASC
+# AgCBLCe0qzvMdx3V7gqS+tWONf2j6WGkLKY/gkhTA7a6hAJXbg6FWSGyqXmPeCPf
+# 8mQ/1LrHWqaJ+N05dzS7ohPjn5mWhij++o/EHNj2bOINUH5Itz8k7F7BqfwykNkg
+# Wuf5FQNn9N9i33PhSBoC6Qj8XjihBoljazbtcEAzI5vPxN3ZwvvvhbGx/V+dZ6W8
+# XpgM8GUahKgdAzjEoc7dnRJSkbznwgHbm+gflWu7FBZ0aL9/rmXQ91/99C0nnLGH
+# /Ou72YV0eGDhpruQOgl3OFsUcpEk228EQvVLVa4K22tJEwjeiA7qA7ZWM67icZi9
+# vbjRfusNy7VVfXkss+VYdCH5E9bT9vpcxugIZCiak90CWS4+dtrU47Qwefvvdwa+
+# cSF0/Yb5cJhPju4saoyrziUp0cgjqQ9t6VM4+2YkgEZU3nr6C4RMfhF/oUBoSKmC
+# g37kbcTbz1aYhWEaEilEs8G1GJeDAWC18xce/aIqFz30LnRX8ZF4Wavo3rh70Zcf
+# wY2osmi+RhZvwBKBW9bQINAn/Vfg1U7rjeauQrgAYyx+xIeGmQ98J/AkIn8Meomm
+# oOfzXT3pNdARvn8zIUYRsdfc6GH02su1xbiuQ8geknptAm8zdADCsAHRNOq0epRr
+# 7W0aPBkZru6neSnaFsUWBX2+epibW0J2jVruQSy3B3zdsaGCAyYwggMiBgkqhkiG
 # 9w0BCQYxggMTMIIDDwIBATB9MGkxCzAJBgNVBAYTAlVTMRcwFQYDVQQKEw5EaWdp
 # Q2VydCwgSW5jLjFBMD8GA1UEAxM4RGlnaUNlcnQgVHJ1c3RlZCBHNCBUaW1lU3Rh
 # bXBpbmcgUlNBNDA5NiBTSEEyNTYgMjAyNSBDQTECEAhP3DNPfkVO28MPj/mSGDUw
 # DQYJYIZIAWUDBAIBBQCgaTAYBgkqhkiG9w0BCQMxCwYJKoZIhvcNAQcBMBwGCSqG
-# SIb3DQEJBTEPFw0yNjExMjIxNzQxMDdaMC8GCSqGSIb3DQEJBDEiBCDHXOzP0NDD
-# drGBrGKAFXa2PLf+a0DsmvRP7xNFbkgSSTANBgkqhkiG9w0BAQEFAASCAgBJv2/D
-# q8SYRQzlOMbhl9TxQiv/9xejJUa4pGTxlBvq02GJczyFYrqtANf4bGzNxfyg9koh
-# 5tU8Ok5s/JXIR9bvRns5feZslDQ7Auiz4Li5YdEnn9BUSL3Qeh0OPtUBxI5lGEIW
-# 1WqIGG4IgLzIR0IsYNiwHzj69XZhLTtfhiplOd6o9ljMMgLzFpu81STw5xOLTBsO
-# PCJ9XD8J8PHHFVZkCA0+XT+D/EhDnPGSlS9zQEb4nurYCM+W95CA8GZIlt1lJ531
-# VAWAj4ddBSy63yktIXKmOfjwSIhO/K1/eqUMxyUtS3CF2RDwb5StlxrUjzJNpF6G
-# AegJoa0ZDbK/TxBKmQi/oU4uUMOHk5Y+1JvbiNKvZSCQjp4RMrGJhLI96hfE/Rn2
-# QuPcoOKGXUYEIpHuOHmoYGiG+mE7AVJkwkGWsu7R/hgLYCYZEtHNEn3qWcok7Iw2
-# jMkZ9I1P4t5WNw2RQ9RWnj5vGFmtX1zWjcxDjeo2p01IdyP4cRyR3uXPzLgRLzQB
-# zeZNlF7tfMnUgVoyD4bW6DoIh7VrRV3eTTsPSzyIWVpnmYNSy5Ck5wpB1WTvXmLx
-# rHGl6HxwK4uzmBt3mWZW0874d3rcTCR1wB4Y/vS441k+qipBOoqq55CUvEJ9Ky74
-# LEgDVXK8Fc43ZMKRe/51SIJSmUKLr4O/wu1dEA==
+# SIb3DQEJBTEPFw0yNjEyMTExNjUyNDNaMC8GCSqGSIb3DQEJBDEiBCA6spwnwOhk
+# uJ3yd8mnGQdYaHoUjaRcKYh5h5obS2I8KzANBgkqhkiG9w0BAQEFAASCAgAhJRNh
+# emKcCEFnxmtcUY35mSCelLITthv3u2SlwuAhqw/MzRICHCbT/Q0D0qlceVY65cEs
+# 48vADxZcRbgYAAJeijXXmYDpJndVz1m7de+f/1pGmK29kl0EExIud6vAUVU6VVyB
+# 7W1wbjbC3Ecn0lMTkLLUhWIsyYD6GTkPFX23doK5u88VSGoyRJQPpOGF7W7rLyTg
+# 4EpfzzgEED8BvUL+HDP8Xib7UaBYS/hraHA0ILQNGSleQZgOg5Tw5Om4UFD+02qD
+# DW9tRCvbotj7lED3ro8IjQYPGPS1X1MMl49IOIrb2hdN1jeb1951Ccs2DFatXkXt
+# 2SMevYtAt4K+vRtqXUUKeFqoquFoivw2DGvjFolXIi7x2S0FwPlFvkIPC/0qvX2i
+# KnjDSwCLEcQeXUe5g440k9ZiUTZFKrmTygTTNEviTpHA0QQmTmd7W0kFjtZ9zANp
+# hQWGpNTMKYoscjgiyWnzGjPxLTbt+EU9AJBRpqZR5vAkkm5ck85KzvwZxlg8zmx8
+# RxmxQQKfG4jjGBalp+J3Z7VJTHf8lu2NmlWwGU0N+8bwiK+CHpOSyhk61qU13WdE
+# LPJmsXkoRg4OmMKRbw+FidhyPUQqXhL+Swx2rYZgMrQ/WHVhLIAM5xSLKz1YbKAg
+# PPSoWZAQf1a5NRRqKZM1G1GOY8NOoeDprCM01g==
 # SIG # End signature block

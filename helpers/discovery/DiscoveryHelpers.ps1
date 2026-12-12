@@ -4348,11 +4348,13 @@ function Get-WUGDiscoveryOwnedDeviceMatches {
             $pageUri = $Uri
             if ($pageId) { $pageUri += '&pageId=' + [uri]::EscapeDataString($pageId) }
             $response = Get-WUGAPIResponse -Uri $pageUri -Method GET -MaxRetries 0 -ErrorAction Stop
-            if (-not $response -or $response.success -eq $false -or
-                @($response.errors | Where-Object { $_ }).Count -or
+            if (-not $response -or
+                ($response.PSObject.Properties['success'] -and $response.success -eq $false) -or
+                ($response.PSObject.Properties['errors'] -and @($response.errors | Where-Object { $_ }).Count) -or
                 -not $response.PSObject.Properties['data'] -or $null -eq $response.data -or
-                @($response.data.errors | Where-Object { $_ }).Count -or
-                -not $response.paging -or -not $response.paging.PSObject.Properties['size']) {
+                ($response.data.PSObject.Properties['errors'] -and @($response.data.errors | Where-Object { $_ }).Count) -or
+                -not $response.PSObject.Properties['paging'] -or -not $response.paging -or
+                -not $response.paging.PSObject.Properties['size']) {
                 throw 'WUG returned an invalid or failed device inventory response.'
             }
             if ($DeviceList) {
@@ -4371,7 +4373,8 @@ function Get-WUGDiscoveryOwnedDeviceMatches {
                 throw 'WUG returned an inconsistent device inventory page.'
             }
             foreach ($item in $page) { $items.Add($item) }
-            $pageId = [string]$response.paging.nextPageId
+            $pageId = if ($response.paging.PSObject.Properties['nextPageId']) { [string]$response.paging.nextPageId } else { $null }
+            if (-not $pageId -and $size -eq 250) { throw 'WUG device inventory ended on a full page without a continuation.' }
             if ($pageId) {
                 if ($seen.ContainsKey($pageId) -or $seen.Count -ge 10000) { throw 'WUG device inventory pagination is incomplete or repeated.' }
                 $seen[$pageId] = $true
@@ -4799,8 +4802,8 @@ function Write-DiscoveryStats {
 # SIG # Begin signature block
 # MIImiAYJKoZIhvcNAQcCoIImeTCCJnUCAQExDzANBglghkgBZQMEAgEFADB5Bgor
 # BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCCKJLd9PVU8XhF6
-# d/zDnEaTN1WRW0YfRe9AdKXuZF6qkKCCH5owggWNMIIEdaADAgECAhAOmxiO+dAt
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCBUuJN0IyF4P1tr
+# k0Biie3m4QcQGF0YTLwIJujbzam+c6CCH5owggWNMIIEdaADAgECAhAOmxiO+dAt
 # 5+/bUOIIQBhaMA0GCSqGSIb3DQEBDAUAMGUxCzAJBgNVBAYTAlVTMRUwEwYDVQQK
 # EwxEaWdpQ2VydCBJbmMxGTAXBgNVBAsTEHd3dy5kaWdpY2VydC5jb20xJDAiBgNV
 # BAMTG0RpZ2lDZXJ0IEFzc3VyZWQgSUQgUm9vdCBDQTAeFw0yMjA4MDEwMDAwMDBa
@@ -4973,34 +4976,34 @@ function Write-DiscoveryStats {
 # Z28gTGltaXRlZDErMCkGA1UEAxMiU2VjdGlnbyBQdWJsaWMgQ29kZSBTaWduaW5n
 # IENBIFIzNgIQB5zg5NEUf4XNOXPPdi036zANBglghkgBZQMEAgEFAKCBhDAYBgor
 # BgEEAYI3AgEMMQowCKACgAChAoAAMBkGCSqGSIb3DQEJAzEMBgorBgEEAYI3AgEE
-# MBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCCR
-# VOfinB28piflFFWqglQrsHPPXOCQrDDtMMmfWqFw+TANBgkqhkiG9w0BAQEFAASC
-# AgA5bP6Gqqq5Mrm5k82gH88KevtMAeK3bF5VFrdGVXW4cr41SJptEXhIa2Oq5Dwh
-# +vX290inNMob7WVgCKEQnwqiIQ8eJRr0OKByTK7EogWptGeMnmYvb3chpIpW7g6T
-# 1ELBT5j07vuSAabYylP57Wn4O+7/WPWn4dxjse+cZAzpuKF5RW9WAqX2anR/wBwA
-# xS99JJdq1GvWYlKDJLZ2tQUk6AFMA7SnejsnOZvA9tD1ARi0uBEl0ya0yMr3z4Vr
-# 155oZvif6pPGhsBFXYCjx7IVDFn/fpSwDjYTRvoyDMDytb7ZuWc5bcUeq9ijdVo2
-# 9Jeeyg2IFGAH+2ByFAn8SgXtsHL8YSx7dXSiQK/gFTgqORpd28O9vlaCbTiWjI2i
-# Iuj7aEKeBLlU/vUTpaaD69rYJv2AnYQCFTAQu2v0JRLYcglHWCc0kMCFCLBwbnQ3
-# kmovIgnR74rrUtqok0yXwbA78OLoOutw90Epwb+GP6FYQafaKs/fF62gXWdh6OMz
-# 1lmA/mNGBjW/FtpN9EgKtOL2Z2uAzjfZdyBATpKUzgnl4FZvsBTIbZLvMJoL62jC
-# fllxuKrMmXvLRzQOLWhKj6AgVAd03g6CYVVNiG+gxotzY6hB4SBhDY4iRGQyYmlN
-# w6W55OTbia3NJD1E3Tnm/sNsTfUmkI7eK/6JvfU/86oWa6GCAyYwggMiBgkqhkiG
+# MBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCDl
+# /WdVSHZQJ1qoZuitQT8Yhk4npr4EU/6SfJuPhNR1XDANBgkqhkiG9w0BAQEFAASC
+# AgAPLwKAU3ccKnmx+Yxa6pJwkrQxmy10CS+56pERk9XwJ1jJiXwX/BugE7bZAI5W
+# lcrK1ZaoycNCazHJrTL/BM0o3t+0c272lNOb5BIQsXxnl5KLVnm1Z906go17oPx2
+# NwN+/MGR3olBxkUTjN+5SOA9DplJY0D5nUSgyMR+iMCnWlhtc2keAIKxiQ2bfbbH
+# tJSh2JFWn5CTpml2yVS6VgwHYbFYyVmTIIisI5h5I5/f3I1DQ1ZEi+Z9a+WoVx1t
+# 3N6SCqHaO+oeRbWW1ag/h97LwzExWSHxFBI0UT4if6CyLN6PTKtN+u+v8tW1xhzC
+# VT8DzNzA2uNPaLwVl5KpRVooGnmHvhqac5LbMhRxQrwa/TGIhTrPMz6zy51GAhOk
+# ekQf1YZYmLcXu3YyYh49E21aZL5I4t8YOJnAINWcy+0DpjQnG/GEHjv5FMiGmuUO
+# h8OUmCBjDY4UfOulRbnOuYfTIdUnc0AxlE/XS/zgAp0JULUb2uzTYgkeXbT6tmFB
+# MCNftSGSXWRE8Cmx1BL91i5Vxi4twSpQbt73NJmuHMWQMcs3yCKtzE+6C9Mtth8s
+# pi9brw4w9M/gJK5pX3HwWHZa+muF7CwdYxUwalJb0Uzt6n1dwx3TSH/Md6WuMpx2
+# hlniH5hk6sh5aqg6/vEb3mYyG7v6jy/T4SCOH2Kn0fZ1JqGCAyYwggMiBgkqhkiG
 # 9w0BCQYxggMTMIIDDwIBATB9MGkxCzAJBgNVBAYTAlVTMRcwFQYDVQQKEw5EaWdp
 # Q2VydCwgSW5jLjFBMD8GA1UEAxM4RGlnaUNlcnQgVHJ1c3RlZCBHNCBUaW1lU3Rh
 # bXBpbmcgUlNBNDA5NiBTSEEyNTYgMjAyNSBDQTECEAhP3DNPfkVO28MPj/mSGDUw
 # DQYJYIZIAWUDBAIBBQCgaTAYBgkqhkiG9w0BCQMxCwYJKoZIhvcNAQcBMBwGCSqG
-# SIb3DQEJBTEPFw0yNjEyMDEyMzIxMjZaMC8GCSqGSIb3DQEJBDEiBCBE3Zr0T8j0
-# S8Vy3LBjq4fmw+51KezU+Ax5tMYrGdS16DANBgkqhkiG9w0BAQEFAASCAgAXP6kT
-# hnE3nFk0Gxc/pv9N99UWxHs4My0/yVwAdjOBlxVRJXKwNNIV9z2SsQ4RMUiEj7iM
-# O64laK39I9kaa/HNMhcvn4aDGw3iwUtAcAA3bnUJWWfuSfFK87QJ/qTQ6MnRbkG+
-# vHYvT5FPVTOEqluKR8QTlzOtbysU2NIq/nU5eA7Fp4Q/t2zIezPUH4FgV6BVsjs7
-# ekjbQ2MT5MIKA3V1C8yYdoB4IcfQpI7MQltxh0xJvcetDsq3vJ/EXPL5rvi/QG2e
-# d3JD4Yfw6Cr3GzQS70bPx9//IhFv9NfcZNbHnQkMoW2fVWTRJS8VlpI+KG5Sd1VB
-# PLoA3z9kyvO2SD1COdwNQF9NL9fXqFWPU3L0z2+VyXRonaUYt57Hh3BeYg/cZ+yg
-# R7ESEogGNvuDu7SUkyljf1cFZSCv/63nIc8F5XrqSRZwWR9ffF3R7GcX/yR4xLBd
-# IMTxjFpzAFW8cfESfCXbGkwUvTmhlFss6glYLvQWRx9HMgvseDUe9OaIyUCmFQb4
-# Vg2TJLypjSsOsCyXCnOwVJ3Rn9d+ex8UXQH29FeqZ38EZPm7/wjOhk7E0yhsuQDK
-# 185BOwku2dmUvuK5HjuRZmAzf7Li6K9MGg/dzaCUhkklRf1S8QZvQl8IBA9prUzy
-# o1jnrvBtRomMhPS//lZt8vfwNWK4fxrk1uoExQ==
+# SIb3DQEJBTEPFw0yNjEyMTExNjUyNDZaMC8GCSqGSIb3DQEJBDEiBCC/z165fK7C
+# JBdcuPbPXttDiExOGDITgMarjFB+Xba1dzANBgkqhkiG9w0BAQEFAASCAgBYZ3Yq
+# ZE8qZKV2QO53vu1UNPVVDp0Wjqd0Xamj//aV7cE53XIIBI+4PkLir9hpSklXP6+9
+# 42HAC3bUBnQ5cullFfxyeK5ddY24Sa+mDMxkVKwuJi+DNwAqTQJZxc9qPOL/1NOe
+# Eask27xZTFqV3iS0hhdLu8CD49lRCsUeP6SzipnRfCKrXhCA5Jjo4vejxCZ07CX0
+# XpqdVIzoEqMTR8ocuJQrv+cR0zgx1Sua5C4zdyoApT4G7VFFiJBAgSckg2iA0xDy
+# gss09OpIbZfjhMWJWdQ6hTUEeH9mFn+jPj0t6tCb6k+MUP8/7oVc9mrBYuhrNGGi
+# iPUtcJ4dyLI+YhpyIzKm0Uu3johhZF02FtU/ujbiFiefCHyC3hIR7IH1j7mvHonS
+# 0ZMpqooPwB4NujmCz8ZD37Z1vv+ceJDPlPbevNU/M0wobPnm4asFCiRyYi5ktH8E
+# iBnv9QEdmVFPJ4ZZ3GwX5PzVbo/eBhlqzG7/CALe7jPA+jC8xNWA6AGtfdXevTRz
+# cl+Ci4mQsR1Jgy5hd5oziWJHUtNu/RFpJysbx3c4Qf6xsP8aeJAccwIlo9o4BZfv
+# zUfBcdYZHdgEn7nGPbmlMFuUE5Fpn34vRaZpoQnAzF3iuVW1ED0ZP/HBc7Y6jOOa
+# 9PgcrTLc+K7KtW0w2Uo9T0G9KxuPsjOWgNoYNQ==
 # SIG # End signature block

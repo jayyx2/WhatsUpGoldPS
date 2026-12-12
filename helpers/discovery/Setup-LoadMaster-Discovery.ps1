@@ -69,6 +69,8 @@
 
 .PARAMETER PlanOutputPath
     Export the discovery plan as secret-redacted CLIXML for the runner.
+.PARAMETER SkipDashboardDeployment
+    Generate dashboards without copying them to a local WUG installation.
 .PARAMETER RequireCompletePush
     Require an explicit action and complete, credential-backed push.
 .PARAMETER WUGServer
@@ -119,6 +121,8 @@ param(
     [string]$OutputPath,
 
     [string]$PlanOutputPath,
+
+    [switch]$SkipDashboardDeployment,
 
     [switch]$RequireCompletePush,
 
@@ -1036,44 +1040,50 @@ switch ($currentChoice) {
     '5' {
         # Dashboard
         Write-Host "Generating LoadMaster dashboard..." -ForegroundColor Cyan
-        if ($LMHosts.Count -gt 1) {
-            Write-Warning "The LoadMaster dashboard displays only the first target, $($LMHosts[0])."
-        }
-        $dashPath = Join-Path $OutputDir "LoadMaster-Dashboard.html"
-
-        # Build API params
-        $dashSplat = @{
-            LMHost           = $LMHosts[0]
-            LMPort           = $ApiPort
-            OutputPath       = $dashPath
-            IgnoreCertErrors = $true
-        }
-        if ($LMApiKey)     { $dashSplat['ApiKey'] = $LMApiKey }
-        if ($LMCredential) { $dashSplat['Credential'] = $LMCredential }
-
-        Export-LoadMasterDashboardHtml @dashSplat
-
-        Write-Host "Dashboard generated: $dashPath" -ForegroundColor Green
-
-        # Copy to WUG NmConsole if available
-        $nmConsolePaths = @(
-            "${env:ProgramFiles(x86)}\Ipswitch\WhatsUp\Html\NmConsole"
-            "${env:ProgramFiles}\Ipswitch\WhatsUp\Html\NmConsole"
-        )
-        $nmConsolePath = $nmConsolePaths | Where-Object { Test-Path $_ } | Select-Object -First 1
-        if ($nmConsolePath) {
-            $wugDashDir = Join-Path $nmConsolePath 'dashboards'
-            if (-not (Test-Path $wugDashDir)) { New-Item -ItemType Directory -Path $wugDashDir -Force | Out-Null }
-            $wugDashPath = Join-Path $wugDashDir 'LoadMaster-Dashboard.html'
-            try {
-                Copy-Item -Path $dashPath -Destination $wugDashPath -Force
-                Write-Host "  Copied to WUG: $wugDashPath" -ForegroundColor Green
-                Write-Host "  Access via WUG web UI: /NmConsole/dashboards/LoadMaster-Dashboard.html" -ForegroundColor Cyan
+        foreach ($lmHost in $LMHosts) {
+            if ($LMHosts.Count -eq 1) { $dashName = 'LoadMaster-Dashboard.html' }
+            else {
+                $sha256 = [System.Security.Cryptography.SHA256]::Create()
+                try { $hash = $sha256.ComputeHash([Text.Encoding]::UTF8.GetBytes($lmHost.ToLowerInvariant())) }
+                finally { $sha256.Dispose() }
+                $hostLabel = ($lmHost -replace '[^A-Za-z0-9._-]', '_')
+                if ($hostLabel.Length -gt 80) { $hostLabel = $hostLabel.Substring(0, 80) }
+                $suffix = ([BitConverter]::ToString($hash, 0, 8)).Replace('-', '').ToLowerInvariant()
+                $dashName = "LoadMaster-Dashboard-$hostLabel-$suffix.html"
             }
-            catch {
-                Write-Warning "Could not copy to NmConsole (run as admin?): $_"
+            $dashPath = Join-Path $OutputDir $dashName
+            $dashSplat = @{
+                LMHost           = $lmHost
+                LMPort           = $ApiPort
+                OutputPath       = $dashPath
+                IgnoreCertErrors = $true
             }
-            Deploy-DashboardWebConfig -Path $wugDashDir
+            if ($authChoice -eq '2') { $dashSplat.Credential = $credentialsByHost[$lmHost] }
+            else { $dashSplat.ApiKey = $credentialsByHost[$lmHost] }
+            Export-LoadMasterDashboardHtml @dashSplat
+            Write-Host "Dashboard generated: $dashPath" -ForegroundColor Green
+
+            if (-not $SkipDashboardDeployment) {
+                $nmConsolePaths = @(
+                    "${env:ProgramFiles(x86)}\Ipswitch\WhatsUp\Html\NmConsole"
+                    "${env:ProgramFiles}\Ipswitch\WhatsUp\Html\NmConsole"
+                )
+                $nmConsolePath = $nmConsolePaths | Where-Object { Test-Path $_ } | Select-Object -First 1
+                if ($nmConsolePath) {
+                    $wugDashDir = Join-Path $nmConsolePath 'dashboards'
+                    if (-not (Test-Path $wugDashDir)) { New-Item -ItemType Directory -Path $wugDashDir -Force | Out-Null }
+                    $wugDashPath = Join-Path $wugDashDir $dashName
+                    try {
+                        Copy-Item -Path $dashPath -Destination $wugDashPath -Force
+                        Write-Host "  Copied to WUG: $wugDashPath" -ForegroundColor Green
+                        Write-Host "  Access via WUG web UI: /NmConsole/dashboards/$dashName" -ForegroundColor Cyan
+                    }
+                    catch {
+                        Write-Warning "Could not copy to NmConsole (run as admin?): $_"
+                    }
+                    Deploy-DashboardWebConfig -Path $wugDashDir
+                }
+            }
         }
     }
 
@@ -1089,8 +1099,8 @@ Write-Host "Done." -ForegroundColor Green
 # SIG # Begin signature block
 # MIImiAYJKoZIhvcNAQcCoIImeTCCJnUCAQExDzANBglghkgBZQMEAgEFADB5Bgor
 # BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCC2NYlnIpfcqsBg
-# wyhCpTNTm/o4XGJu9PPMKUIkuq+/vqCCH5owggWNMIIEdaADAgECAhAOmxiO+dAt
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCC1Y45cj0xKg1uY
+# wyvieS3Ir1LqAoA5yMVo3rc6xnjAEaCCH5owggWNMIIEdaADAgECAhAOmxiO+dAt
 # 5+/bUOIIQBhaMA0GCSqGSIb3DQEBDAUAMGUxCzAJBgNVBAYTAlVTMRUwEwYDVQQK
 # EwxEaWdpQ2VydCBJbmMxGTAXBgNVBAsTEHd3dy5kaWdpY2VydC5jb20xJDAiBgNV
 # BAMTG0RpZ2lDZXJ0IEFzc3VyZWQgSUQgUm9vdCBDQTAeFw0yMjA4MDEwMDAwMDBa
@@ -1263,34 +1273,34 @@ Write-Host "Done." -ForegroundColor Green
 # Z28gTGltaXRlZDErMCkGA1UEAxMiU2VjdGlnbyBQdWJsaWMgQ29kZSBTaWduaW5n
 # IENBIFIzNgIQB5zg5NEUf4XNOXPPdi036zANBglghkgBZQMEAgEFAKCBhDAYBgor
 # BgEEAYI3AgEMMQowCKACgAChAoAAMBkGCSqGSIb3DQEJAzEMBgorBgEEAYI3AgEE
-# MBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCCP
-# O1an2wIrI54BGohNpGVDtEOWSE1eBwRpBidxnisXsTANBgkqhkiG9w0BAQEFAASC
-# AgAJqCHT+FQwm6iWXp9J1Wy/BWee3E7rFB9PCTL5Ur6JPQmI70r2z+MJ0EYnYofl
-# Yqu0LHcYsWhNIm0oqrp8ACkeojOQH0EmJ/hgJKnJJnUIONDZjabVb0oIWvlEr8yc
-# PT/7b/m82lQD5FEWW/ALN/e47lp7Ab1N3E1J+BSPW/IePgq5MmdZ2veVdsO4g7Nr
-# Hvzzy1k3ejf3jESnxxrwXuTc3fPWXw22SscNkomTtqdms2rkk6XVKuls4ziJWSWh
-# 8dtH3ifbHY3MgpIIgHApvHsLfpvKzDJGecBJ/X9nPzamkmCcn4wPebaRxxV5LL4d
-# 9eCfbhiIQD9IhttZzQqJtBE+yfbeqh0Wk8x0YEHgRU22GmqijArZiCWV63lmoFE8
-# WeLuio9vZFy/RUdOW8XqRos8MDELA4Hy3CSRGAJ/QsklXMh6gZOO966EwvyB5BXQ
-# MuXTGup+RsVmK2kuFChMLCu785IxLzU5I/HXiDg98gN7aq9ehAizgHfe5OOeA2pO
-# NenDV+LhicgmMfb4XMd55weYkdZ2cFC+dp1Ua/Tf8TZBLM0ie6ozgSRYO+V277nM
-# ra1dDxBWpZyZoDjMyIZcmqxq2TK8s6BaZICx+ViODapHHOKjc6pLK3eA3QeR4QbS
-# 0daFZ1y6YexpM7QGK7mJt49hlLjdmWmn5vSCWcVp358jWKGCAyYwggMiBgkqhkiG
+# MBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCD7
+# CTVmtrHq5pzqo59FncPP2TYB+4mmLw1gNRYuEVDbCDANBgkqhkiG9w0BAQEFAASC
+# AgAsPY0/IwymGzSq6Co34EeGIgk5PSlMtX6Hj9oFDpWLC2t2pXaOV1lsQsLWKT/o
+# UUkydAWB5rGW5EzzaHpTFPD8cctclbt/ylImSbxhWxU7seeffW7g0OmcFJttSyr9
+# 28ZKWZzMf5Im0RVwwVzrK3G89ZReCEFo4mewc70efksqJm1vOt8eBds1p1y6obUy
+# waKXdBJsGBJrxhYsx0mEvHoNbg2UgAvAWWNxq9xrMSF/+mP2eWAZ2Eu7IcuGOkiE
+# beC+T+ijD2tAvSCsEERZWoe1+sWJ1rW+UeRvs8+GJr8KNBhVh/0wqfyGP9j79SNk
+# qlGn12NX7e2m4HH/gkkoMtFLFUmRIQxcOsyvIC3KHbEFv7Y2hww9zmC/ERq9AQIz
+# /ZjROInRsow8/5x2yUnvpf12MPQv/M3CuXXnsRlVQlIkJIWybh6PXkngHPBqBi4c
+# Z9JXP+JJTlOGdMqH9kRikclCATjt9Wt+PG7xn7Tnf/gYNrZBMA9K3jwq3rmLkWg6
+# ESfVW5derWjF2AgMSK5jArWHUZFEJWG4Pu63CeRIllKGMYpxZWBrQS2vdmWiUjbj
+# 5bsWqNgY1yNlyqvhs3kjB7ozXwI74Ru6O4a008M+RxIX/5EueShCsYIMi3NJNtDW
+# HoXylr0a2fSKV0Ha4wC/a9CcMw2QtTS4CMQYHuXZ7A0Yj6GCAyYwggMiBgkqhkiG
 # 9w0BCQYxggMTMIIDDwIBATB9MGkxCzAJBgNVBAYTAlVTMRcwFQYDVQQKEw5EaWdp
 # Q2VydCwgSW5jLjFBMD8GA1UEAxM4RGlnaUNlcnQgVHJ1c3RlZCBHNCBUaW1lU3Rh
 # bXBpbmcgUlNBNDA5NiBTSEEyNTYgMjAyNSBDQTECEAhP3DNPfkVO28MPj/mSGDUw
 # DQYJYIZIAWUDBAIBBQCgaTAYBgkqhkiG9w0BCQMxCwYJKoZIhvcNAQcBMBwGCSqG
-# SIb3DQEJBTEPFw0yNjExMzAyMzE5MTlaMC8GCSqGSIb3DQEJBDEiBCC0UG0H7rqI
-# YYGgW77hozY//9zZ3bbx82z/LLQgj9mRIDANBgkqhkiG9w0BAQEFAASCAgALhvDN
-# Wo+FYNHGf9k2ERoHqIVybi3nKtsKZ4OYWQk19co4bt3gCCI+/KVqbsQxvCSGCfJ9
-# bskjewYJt1bSDzbSzernq0X5nt6BrhCDJY0LEYHYAiNT2G+oFtFVC78RNnTLNKhW
-# 0g5LmTiee4OTft8WMc53b2aTNwDVX7xpUTH9ouwOk2J7cKdN/EWV9wP+9bZYKTQX
-# GYfH4+4IbrQnpSQqXt1+jZIptd0jPT1rdf1TZvvuvvjd8gh/M+O0EmiGLg45vsGC
-# 1c3OEuRVoXWZbZ04adod+l1mJk+LlNdmPZRgUAJjLrA1eCQ1XQtTKqmU/oZYElQ9
-# /bVZ8pmGwhs5ZyahXBElhBsPWnbIaLE0sS48vay8p6i0jwDRqRhAbXRZs0IKpd70
-# A60fQZFaMwPsaD98cl7BLpeaiGtA21D5J3qNhwqfu8w0uwJYRo3rd7TAMA4/FEzs
-# RfTceBb9SycL99H13/We0c6GfwqF1SePgHbRTPTu2h6pMQ3eMv7Q1ub6ApKpOJAX
-# StoMSIlH4HZDjSW5ad03kHFMqHNpK2wDJzb56rLID5JGrmUSIJE38FXyRGZ7wWAO
-# tYPCdo6RGCcEjZ6E/sv+16J7W8Q6OLFEsiqC+U/tOa5r2slxyAr5SkcQJwEZZnkA
-# MGt2ZZxrpQurWkclyiuWYbPvywo2NyDTcMZ9Lg==
+# SIb3DQEJBTEPFw0yNjEyMTExNDI1MjNaMC8GCSqGSIb3DQEJBDEiBCB5MYsqyud7
+# NoYIb8VYg/PkR76z8jPKnF2Y3Qn7YKtK3TANBgkqhkiG9w0BAQEFAASCAgBGTdjS
+# UKglYjpuiwC3MvSJcDGRH59IGCgKdSZenyleH/ZJTfCEDnZzw0YhZSDrr06ruBS1
+# wMetYjY7hlsf6R56F5hytch8z/WxKGgEIXfwuHzVveLre6+8iJL3HgtZoC+Djc4I
+# pSQ6zBZJPIMumZpAXTJ97hdcZUgOz53HryHaq6KacKopG005ETKVEeRT0Ls1DJp9
+# IgdoBDKnBS9ih4L39pKMO1ZnaFcOviN7AGxXFVa60LU6Gq0bnFHzxlgl599ancwB
+# D/h1SMEEd4QtuXwSHTL7dkx/QtRKT06N3IZhbvx3QVNU+FeMZM3+9ijXBKv6+n5m
+# 7fP3/Lpa0DduTXySVTzj+3lVs+pjb6aRT2k/n94BE00mmlv+WDg8VRyRnt0fQj9j
+# tYeHtLIGEoDgCDvUJPafBl8o6hulPOwxwPaYFkyap6/U50iTfAk1oiQAp0rWfI6I
+# V7F8krba4wDCv+pS/6TJf/I5xvLAzu13/cComKCfeFRE+PgIoHaaMBqwRhN+vB+/
+# SpIQ0KYl1XEAxJBBTp28HU2qEOEjHU7D87pkUaBj++THuMRiDp+zqKH5RbPWBh3R
+# 6OhdrBleBjiilwvkG3Ax3OI6NeBqRBuY34ivduDP6DsE6PF2BQJJ4MJfr9NZS2uJ
+# BFXSZ6VYTuvi9Ehvyxbt37/cy2aW3o35S54G7A==
 # SIG # End signature block

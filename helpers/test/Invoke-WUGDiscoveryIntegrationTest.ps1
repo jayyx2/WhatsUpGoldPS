@@ -46,7 +46,7 @@ function Sync-WUGDiscoveryMonitorAssignments {
 function Get-WUGDeviceCredential { [CmdletBinding()] param($DeviceId, $Type) return [pscustomobject]@{ id = 9 } }
 function Set-WUGDeviceCredential { [CmdletBinding(SupportsShouldProcess)] param($DeviceId, $CredentialId, [switch]$Assign) return [pscustomobject]@{ success = $true } }
 
-function New-ScheduledTaskTrigger { [CmdletBinding()] param([switch]$Daily, [datetime]$At) return 'trigger' }
+function New-ScheduledTaskTrigger { [CmdletBinding()] param([switch]$Daily, [switch]$Once, [datetime]$At) return 'trigger' }
 function New-ScheduledTaskAction {
     [CmdletBinding()]
     param($Execute, $Argument, $WorkingDirectory)
@@ -71,6 +71,126 @@ try {
     $null = New-Item -ItemType Directory -Path $fixture
     $output = Join-Path $fixture 'output'
     $null = New-Item -ItemType Directory -Path $output, (Join-Path $output 'logs')
+
+    & {
+        . (Join-Path $discovery 'DiscoveryHelpers.ps1')
+        . (Join-Path $discovery 'DiscoveryProvider-LoadMaster.ps1')
+        $script:loadMasterCase = 'valid'
+        function Invoke-LoadMasterAPI {
+            param($LMHost, $LMPort, $IgnoreCertErrors, $Command, $Params)
+            switch ($Command) {
+                'stats' {
+                    $statParent = if ($script:loadMasterCase -eq 'direct-stats') { 3 } else { 2 }
+                    $statAddress = if ($script:loadMasterCase -eq 'wrong-stats-address') { '192.0.2.99' } else { '192.0.2.2' }
+                    $statPort = if ($script:loadMasterCase -eq 'wrong-stats-port') { 8081 } else { 8080 }
+                    $stats = @(@{ VSIndex = $statParent; RSIndex = 7; Addr = $statAddress; Port = $statPort; Conns = 42 })
+                    if ($script:loadMasterCase -eq 'duplicate-stats') { $stats += $stats[0] }
+                    $result = @{ Rs = $stats }
+                    if ($script:loadMasterCase -in @('parent-vs-stats', 'subvs-stats', 'duplicate-subvs-stats', 'nonfinite-subvs-stats')) {
+                        $vsIndex = if ($script:loadMasterCase -eq 'parent-vs-stats') { 2 } else { 3 }
+                        $result.Vs = @(@{ Index = $vsIndex; TotalConns = 42 })
+                        if ($script:loadMasterCase -eq 'duplicate-subvs-stats') { $result.Vs += $result.Vs[0] }
+                        if ($script:loadMasterCase -eq 'nonfinite-subvs-stats') { $result.Vs[0].TotalConns = 'NaN' }
+                    }
+                    return $result
+                }
+                'getall' { return @{ hostname = 'fixture' } }
+                'listvs' {
+                    $rows = @(
+                        @{ Index = 1; VSAddress = '192.0.2.1'; VSPort = 80; Status = 'Up'; MasterVSID = 0 },
+                        @{ Index = 2; VSAddress = '192.0.2.1'; VSPort = 8080; Status = 'Disabled'; MasterVSID = 0 },
+                        @{ Index = 3; VSPort = 0; Status = 'Down'; MasterVSID = 2 }
+                    )
+                    if ($script:loadMasterCase -eq 'orphan') { $rows[1].Index = 4 }
+                    if ($script:loadMasterCase -eq 'child-omitted') { $rows = @($rows[0], $rows[1]) }
+                    return @{ VS = $rows }
+                }
+                'showvs' {
+                    switch ([string]$Params.vs) {
+                        '1' { return @{ Index = 1; Status = 'Up'; MasterVSID = 0; NumberOfRSs = 0 } }
+                        '2' {
+                            $count = if ($script:loadMasterCase -in @('bad-count', 'duplicate-rs-index')) { 2 } else { 1 }
+                            $result = @{ Index = 2; Status = 'Disabled'; MasterVSID = 0; NumberOfRSs = $count; SubVS = @(@{ VSIndex = 3; RsIndex = 3 }) }
+                            if ($script:loadMasterCase -eq 'duplicate-rs-index') {
+                                $result.Rs = @(@{ VSIndex = 2; RsIndex = 7; Addr = '192.0.2.2'; Port = 8080; Status = 'Disabled' })
+                            }
+                            return $result
+                        }
+                        '3' {
+                            $parent = if ($script:loadMasterCase -eq 'wrong-parent') { 1 } else { 2 }
+                            $child = @{ Index = 3; Status = 'Down'; MasterVSID = $parent; NumberOfRSs = 1
+                                Rs = @(@{ VSIndex = 3; RsIndex = 7; Addr = '192.0.2.2'; Port = 8080; Status = 'Disabled' }) }
+                            if ($script:loadMasterCase -eq 'missing-parent') { $child.Remove('MasterVSID') }
+                            return $child
+                        }
+                        '4' { return @{ Index = 4; Status = 'Disabled'; MasterVSID = 0; NumberOfRSs = 0 } }
+                        default { throw 'Unexpected virtual-service ID.' }
+                    }
+                }
+                default { throw "Unexpected LoadMaster command: $Command" }
+            }
+        }
+        $provider = Get-DiscoveryProvider -Name LoadMaster
+        $ctx = @{ DeviceIP = 'fixture.invalid'; Port = 443; Credential = $null; IgnoreCertErrors = $false }
+        $plan = @(& $provider.DiscoverScript $ctx)
+        $appliance = @($plan | Where-Object { $_.Attributes['LoadMaster.DeviceType'] -eq 'Appliance' })[0]
+        Assert-True ($appliance.HealthInventoryIssueCount -eq 0) 'Live-shaped SubVS inventory must be complete.'
+        Assert-True (@($plan | Where-Object { $_.Attributes['LoadMaster.DeviceType'] -eq 'SubVirtualService' -and $_.Attributes['LoadMaster.VSIndex'] -eq '3' }).Count -eq 1) 'SubVS listed in listvs was not discovered as a child.'
+        Assert-True (@($plan | Where-Object { $_.Attributes['LoadMaster.DeviceType'] -eq 'VirtualService' -and $_.Attributes['LoadMaster.VSIndex'] -eq '3' }).Count -eq 0) 'SubVS was incorrectly classified as a top-level virtual service.'
+        Assert-True (@($plan | Where-Object { $_.ItemType -eq 'ActiveMonitor' -and $_.Attributes['LoadMaster.DeviceType'] -eq 'RealServer' -and $_.Attributes['LoadMaster.ParentVSIndex'] -eq '3' }).Count -eq 1) 'SubVS real server was not attributed to its SubVS.'
+        $rsPerf = @($plan | Where-Object { $_.ItemType -eq 'PerformanceMonitor' -and $_.UniqueKey -like '*:perf:rs:3:7:Conns' })
+        Assert-True ($rsPerf.Count -eq 1 -and $rsPerf[0].MonitorParams.RestApiJsonPath -eq '$.Rs[?(@.VSIndex == 2 && @.RSIndex == 7)].Conns') 'SubVS real-server statistics were not matched to the top-level VS.'
+        foreach ($script:loadMasterCase in 'wrong-stats-address', 'wrong-stats-port', 'duplicate-stats', 'duplicate-rs-index', 'bad-count', 'missing-parent') {
+            $unsafeStats = @(& $provider.DiscoverScript $ctx)
+            Assert-True (@($unsafeStats | Where-Object { $_.ItemType -eq 'PerformanceMonitor' -and $_.UniqueKey -like '*:perf:rs:3:7:*' }).Count -eq 0) "Ambiguous or mismatched SubVS real-server statistics were accepted: $script:loadMasterCase"
+        }
+        $script:loadMasterCase = 'direct-stats'
+        $directStats = @(& $provider.DiscoverScript $ctx)
+        $directPerf = @($directStats | Where-Object { $_.ItemType -eq 'PerformanceMonitor' -and $_.UniqueKey -like '*:perf:rs:3:7:Conns' })
+        Assert-True ($directPerf.Count -eq 1 -and $directPerf[0].MonitorParams.RestApiJsonPath -eq '$.Rs[?(@.VSIndex == 3 && @.RSIndex == 7)].Conns') 'Direct SubVS real-server statistics must remain supported.'
+        $script:loadMasterCase = 'subvs-stats'
+        $subStats = @(& $provider.DiscoverScript $ctx)
+        $subPerf = @($subStats | Where-Object { $_.UniqueKey -like '*:perf:subvs:3:TotalConns' })
+        Assert-True ($subPerf.Count -eq 1 -and $subPerf[0].MonitorParams.RestApiJsonPath -eq '$.Vs[?(@.Index == 3)].TotalConns') 'A genuine SubVS statistic must use its own index.'
+        foreach ($script:loadMasterCase in 'parent-vs-stats', 'duplicate-subvs-stats', 'nonfinite-subvs-stats') {
+            $outputWithWarnings = @(& $provider.DiscoverScript $ctx 3>&1)
+            $warnings = @($outputWithWarnings | Where-Object { $_ -is [System.Management.Automation.WarningRecord] })
+            $unavailable = @($outputWithWarnings | Where-Object { $_ -isnot [System.Management.Automation.WarningRecord] })
+            $subHealth = @($unavailable | Where-Object { $_.UniqueKey -like '*:active:subvs:3' })
+            Assert-True (@($unavailable | Where-Object { $_.UniqueKey -like '*:perf:subvs:3:*' }).Count -eq 0 -and
+                $subHealth.Count -eq 1 -and $subHealth[0].Attributes['LoadMaster.PerformanceSource'] -eq 'Unavailable' -and
+                @($warnings | Where-Object { [string]$_ -like '*no SubVS aggregate performance monitors*' }).Count -eq 1) 'Unavailable SubVS statistics must be reported without adopting parent counters or dropping health monitoring.'
+        }
+        $script:loadMasterCase = 'child-omitted'
+        $withoutChildRow = @(& $provider.DiscoverScript $ctx)
+        $withoutChildAppliance = @($withoutChildRow | Where-Object { $_.Attributes['LoadMaster.DeviceType'] -eq 'Appliance' })[0]
+        Assert-True ($withoutChildAppliance.HealthInventoryIssueCount -eq 0 -and
+            @($withoutChildRow | Where-Object { $_.Attributes['LoadMaster.DeviceType'] -eq 'SubVirtualService' }).Count -eq 1) 'SubVS must also be discovered when listvs omits the child row.'
+        foreach ($script:loadMasterCase in 'bad-count', 'wrong-parent', 'orphan') {
+            $bad = @(& $provider.DiscoverScript $ctx)
+            $badAppliance = @($bad | Where-Object { $_.Attributes['LoadMaster.DeviceType'] -eq 'Appliance' })[0]
+            Assert-True ($badAppliance.HealthInventoryIssueCount -gt 0) "Incomplete LoadMaster inventory was accepted: $script:loadMasterCase"
+        }
+        Write-Output 'PASS: LoadMaster live-shaped SubVS discovery'
+    }
+
+    & {
+        $helperRoot = Join-Path $root 'helpers'
+        $protocolHelpers = @(
+            @('bgp\Get-BgpPeerInventory.ps1', 'Get-BgpPeerInventory'),
+            @('eigrp\Get-EigrpNeighborInventory.ps1', 'Get-EigrpNeighborInventory'),
+            @('cdp\Get-CdpNeighborInventory.ps1', 'Get-CdpNeighborInventory'),
+            @('lldp\Get-LldpNeighborInventory.ps1', 'Get-LldpNeighborInventory')
+        )
+        foreach ($entry in $protocolHelpers) {
+            . (Join-Path $helperRoot $entry[0])
+            $failure = $null
+            try { & $entry[1] -Target 'not-an-ip' -Timeout 100 -ErrorAction Stop | Out-Null }
+            catch { $failure = $_.Exception.InnerException }
+            Assert-True ($failure -is [FormatException]) "$($entry[1]) did not load its SNMP module dependencies before querying."
+        }
+        Write-Output 'PASS: standalone neighbor SNMP dependencies'
+    }
 
     & {
         function Invoke-RestMethod {
@@ -209,10 +329,17 @@ try {
             $metricScript = @(ConvertTo-ProxmoxCredentialMonitorPlan -Plan @($metricSource) -ApiBase 'https://offline.invalid:8006/api2/json' -RequireGuestIdentity)[0].MonitorParams.ScriptText
             $ctDevice = @($strictDevices | Where-Object { $_.DeviceType -eq 'CT' })[0]
             $ctScript = @($ctDevice.Items | Where-Object { $_.ItemType -eq 'ActiveMonitor' })[0].MonitorParams.PowerShellScriptText
+            $ctMetricSource = $metricSource.PSObject.Copy()
+            $ctMetricSource.Attributes = @($identified | Where-Object {
+                $_.Attributes['Proxmox.DeviceType'] -eq 'CT' -and $_.ItemType -eq 'ActiveMonitor'
+            })[0].Attributes
+            $ctMetricSource.MonitorParams = @{ RestApiUrl='https://offline.invalid:8006/api2/json/nodes/node1/lxc/101/status/current'; RestApiIgnoreCertErrors='0'; RestApiHttpMethod='GET'; RestApiJsonPath='$.data.cpu' }
+            $ctMetricScript = @(ConvertTo-ProxmoxCredentialMonitorPlan -Plan @($ctMetricSource) -ApiBase 'https://offline.invalid:8006/api2/json' -RequireGuestIdentity)[0].MonitorParams.ScriptText
             foreach ($pollCase in @(
                 @{ Text=$migrationScript; Kind='qemu'; Id=100; Metric=$false }
                 @{ Text=$metricScript; Kind='qemu'; Id=100; Metric=$true }
                 @{ Text=$ctScript; Kind='lxc'; Id=101; Metric=$false }
+                @{ Text=$ctMetricScript; Kind='lxc'; Id=101; Metric=$true }
             )) {
                 $script:guestKind=$pollCase.Kind; $script:guestVmId=$pollCase.Id
                 $executable = $pollCase.Text.Replace('[System.Net.HttpWebRequest]::Create($Url)', '(New-ProxmoxFixtureRequest $Url)').
@@ -2949,25 +3076,69 @@ function Connect-WUGDiscoveryServer { param($WUGServer, $WUGCredential) throw 'f
     Assert-True ($manyRows.Count -eq 12 -and @($manyRows | Where-Object { $_.PollingIntervalSeconds -ne 420 }).Count -eq 0) 'WLC default limit or polling interval is incorrect.'
 
     @(
-        [pscustomobject]@{ APName = 'ap1'; APMac = 'aa'; APIPAddress = '192.0.2.10'; IndexSuffix = '6.1.2' }
-        [pscustomobject]@{ APName = 'ap2'; APMac = 'bb'; APIPAddress = ''; IndexSuffix = '6.3.4' }
+        [pscustomobject]@{ APName = 'ap/1'; APMac = 'aa'; IndexSuffix = '6.1' }
+        [pscustomobject]@{ APName = 'ap-1'; APMac = 'bb'; IndexSuffix = '6.2' }
     ) | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $wlcSummary 'wireless-ap-inventory-summary.json') -Encoding UTF8
+    $failed = $false
+    try { & (Join-Path $root 'helpers\cisco-wlc\Export-CiscoWLCAPDevicesToWUG.ps1') -InputDirectory $wlcFull -WLCAddress '192.0.2.1' -PlanOutputPath $wlcPlanPath -ErrorAction Stop }
+    catch { $failed = $_.Exception.Message -match 'duplicate identity or device name' }
+    Assert-True $failed 'WLC accepted AP names that collide after sanitization.'
+
+    $pushInventory = @(
+        [pscustomobject]@{ APName = 'ap1'; APMac = '00:00:00:00:00:AA'; APIPAddress = '192.0.2.10'; IndexSuffix = '0.0.0.0.0.170' }
+        [pscustomobject]@{ APName = 'ap2'; APMac = '00:00:00:00:00:BB'; APIPAddress = ''; IndexSuffix = '0.0.0.0.0.187' }
+    )
+    foreach ($ap in $pushInventory) {
+        foreach ($property in @('ApUptime', 'AdminStatus', 'PowerStatus', 'CpuCurrentPct', 'CpuAvgPct', 'MemCurrentPct', 'MemAvgPct', 'PrimaryControllerAddress')) {
+            $ap | Add-Member -NotePropertyName $property -NotePropertyValue ''
+        }
+    }
+    $pushInventory | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $wlcSummary 'wireless-ap-inventory-summary.json') -Encoding UTF8
+    $wlcInventory = Join-Path $wlcSummary 'wireless-ap-inventory-summary.json'
+    @{ Version = 1; Controller = '192.0.2.1'; InventorySha256 = (Get-FileHash -LiteralPath $wlcInventory -Algorithm SHA256).Hash } |
+        ConvertTo-Json | Set-Content -LiteralPath (Join-Path $wlcSummary 'wireless-ap-inventory-provenance.json') -Encoding UTF8
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try {
+        $bytes = [Text.Encoding]::UTF8.GetBytes('CiscoWLC:192.0.2.1:00:00:00:00:00:BB')
+        $hash = [Convert]::ToBase64String($sha.ComputeHash($bytes)).TrimEnd('=').Replace('+', '-').Replace('/', '_')
+    }
+    finally { $sha.Dispose() }
+    $global:wlcOwnedMarker = 'WUGDiscovery.CiscoWLC/v1/' + $hash
+    $global:wlcCreatedMarker = $null
     $global:wlcCreates = [Collections.Generic.List[object]]::new()
     $global:wlcAssignments = [Collections.Generic.List[object]]::new()
     $global:wlcUpdates = [Collections.Generic.List[object]]::new()
     $global:wlcInterfaces = @{ '20' = @([pscustomobject]@{ interfaceId = '20-main'; address = '192.0.2.1'; hostName = '192.0.2.1' }) }
     $global:wlcFailDeviceLookup = $false
+    $global:wlcAmbiguous = $false
+    $global:wlcCreateFailure = $false
+    $global:wlcAttributeFailure = $false
+    $global:wlcAssignmentReadbackFailure = $false
+    $global:wlcAssignmentRows = @{
+        '20' = [pscustomobject]@{
+            id = 99; monitorTypeId = 123; enabled = $true
+            active = [pscustomobject]@{ argument = 'old'; comment = 'old'; interfaceId = '20-main'; pollingIntervalSeconds = 300 }
+        }
+    }
     $previousBaseUri = $global:WhatsUpServerBaseURI
     $global:WhatsUpServerBaseURI = 'https://wug.invalid'
-    function Get-WUGDevice { [CmdletBinding()] param($View) if ($global:wlcFailDeviceLookup) { throw 'lookup failed' }; [pscustomobject]@{ id = 20; displayName = 'ap2 (AP)'; hostName = 'ap2' } }
+    function Get-WUGDevice {
+        [CmdletBinding()] param($View)
+        if ($global:wlcFailDeviceLookup) { throw 'lookup failed' }
+        [pscustomobject]@{ id = 20; displayName = 'ap2 (AP)'; hostName = 'ap2' }
+        if ($global:wlcAmbiguous) { [pscustomobject]@{ id = 21; displayName = 'ap2'; hostName = 'other' } }
+    }
     function Get-WUGActiveMonitor {
         [CmdletBinding()] param($Search, $DeviceId, $MonitorTypeId, $AssignmentView, $EnabledOnly)
         if ($DeviceId) { [pscustomobject]@{ DeviceMonitorAssignmentId = 99; MonitorTypeId = 123 } }
-        else { [pscustomobject]@{ name = 'SNMP AP Admin Status'; id = 123 } }
+        else { [pscustomobject]@{ name = 'WUGDiscovery Cisco WLC AP Admin Status'; id = 123 } }
     }
     function Add-WUGDeviceTemplate {
-        [CmdletBinding()] param($displayName, $DeviceAddress, $Hostname, $Brand, $Note, $NoDefaultActiveMonitor, $CredentialSNMPv2, $ActiveMonitors)
+        [CmdletBinding()] param($displayName, $DeviceAddress, $Hostname, $Brand, $Note, $NoDefaultActiveMonitor, $CredentialSNMPv2, $ActiveMonitors, $Attributes)
         $global:wlcCreates.Add($PSBoundParameters)
+        if ($global:wlcCreateFailure) { throw 'HTTP 500: uncertain creation' }
+        $global:wlcCreatedMarker = $Attributes[0].value
+        $null = $global:wlcAssignmentRows.Remove('10')
         [pscustomobject]@{ idMap = @([pscustomobject]@{ resultId = 10 }) }
     }
     function Get-WUGDeviceInterface { [CmdletBinding()] param($DeviceId, $Search) $global:wlcInterfaces["$DeviceId"] }
@@ -2978,35 +3149,129 @@ function Connect-WUGDiscoveryServer { param($WUGServer, $WUGCredential) throw 'f
     function Add-WUGActiveMonitorToDevice {
         [CmdletBinding()] param($DeviceId, $MonitorId, $Argument, $Comment, $InterfaceId, $PollingIntervalSeconds)
         $global:wlcAssignments.Add($PSBoundParameters)
+        $global:wlcAssignmentRows["$DeviceId"] = [pscustomobject]@{
+            id = 98; monitorTypeId = $MonitorId; enabled = $true
+            active = [pscustomobject]@{ argument = $(if ($global:wlcAssignmentReadbackFailure) { 'wrong' } else { $Argument }); comment = $Comment; interfaceId = $InterfaceId; pollingIntervalSeconds = $PollingIntervalSeconds }
+        }
     }
     function Get-WUGAPIResponse {
-        [CmdletBinding()] param($Uri, $Method, $Body)
-        if ($Method -eq 'GET') {
-            return [pscustomobject]@{ data = [pscustomobject]@{ activeMonitors = @([pscustomobject]@{ name = 'SNMP AP Admin Status'; id = 123 }) }; paging = $null }
+        [CmdletBinding()] param($Uri, $Method, $Body, $MaxRetries)
+        if ($Method -eq 'GET' -and $Uri -like '*/device-groups/-1/devices/*') {
+            if ($global:wlcFailDeviceLookup) { throw 'lookup failed' }
+            $devices = @([pscustomobject]@{ id = 20; name = 'ap2 (AP)'; networkAddress = '192.0.2.1' })
+            if ($global:wlcCreatedMarker) { $devices += [pscustomobject]@{ id = 10; name = 'ap1 (AP)'; networkAddress = '192.0.2.10' } }
+            if ($global:wlcAmbiguous) { $devices += [pscustomobject]@{ id = 21; name = 'ap2 (AP)'; networkAddress = '192.0.2.1' } }
+            return [pscustomobject]@{ data = [pscustomobject]@{ devices = $devices }; paging = [pscustomobject]@{ size = $devices.Count; nextPageId = $null } }
         }
-        $global:wlcUpdates.Add([pscustomobject]@{ Uri = $Uri; Method = $Method; Body = ($Body | ConvertFrom-Json) })
+        if ($Method -eq 'GET' -and $Uri -match '/devices/(\d+)/attributes/') {
+            $marker = if ($Matches[1] -eq '20') { $global:wlcOwnedMarker } elseif ($Matches[1] -eq '10') { $global:wlcCreatedMarker } else { $null }
+            $attrs = @()
+            if ($marker) { $attrs = @([pscustomobject]@{ name = 'DiscoveryHelper.CiscoWLC.Identity'; value = $marker }) }
+            return [pscustomobject]@{ data = $attrs; paging = [pscustomobject]@{ size = $attrs.Count; nextPageId = $null } }
+        }
+        if ($Method -eq 'GET' -and $Uri -match '/devices/(\d+)/monitors/-') {
+            if ($Uri -notlike '*&view=status&*') { throw 'Assignment readback must request the status view, which includes enabled.' }
+            $assignments = @()
+            if ($global:wlcAssignmentRows.ContainsKey($Matches[1])) { $assignments = @($global:wlcAssignmentRows[$Matches[1]]) }
+            return [pscustomobject]@{ data = $assignments; paging = [pscustomobject]@{ size = $assignments.Count } }
+        }
+        if ($Method -eq 'GET') {
+            $oid = if ($global:wlcBadMonitor) { '1.2.3' } else { '1.3.6.1.4.1.9.9.513.1.1.1.1.38' }
+            $monitor = [pscustomobject]@{
+                name = 'WUGDiscovery Cisco WLC AP Admin Status'; id = 123
+                monitorTypeInfo = [pscustomobject]@{ classId = 'd6d02d69-a418-483a-93ea-20dd2af2d135' }
+                propertyBags = @(
+                    [pscustomobject]@{ name = 'SNMP:OID'; value = $oid }
+                    [pscustomobject]@{ name = 'SNMP:CheckType'; value = '0' }
+                    [pscustomobject]@{ name = 'SNMP:Constant-Value'; value = '1' }
+                    [pscustomobject]@{ name = 'SNMP:Instance'; value = '' }
+                )
+            }
+            return [pscustomobject]@{ data = [pscustomobject]@{ activeMonitors = @($monitor) }; paging = [pscustomobject]@{ size = 1 } }
+        }
+        $payload = $Body | ConvertFrom-Json
+        $global:wlcUpdates.Add([pscustomobject]@{ Uri = $Uri; Method = $Method; Body = $payload })
+        $global:wlcAssignmentRows['20'].active = $payload.active
         [pscustomobject]@{ data = [pscustomobject]@{ successful = 1 } }
     }
-    function Set-WUGDeviceAttribute { [CmdletBinding()] param($DeviceId, $Name, $Value) }
+    function Get-WUGDeviceAttribute { [CmdletBinding()] param($DeviceId, $Limit) }
+    function Set-WUGDeviceAttribute {
+        [CmdletBinding(SupportsShouldProcess)] param($DeviceId, $Name, $Value)
+        if ($global:wlcAttributeFailure) { Write-Error 'attribute failure' }
+        return [pscustomobject]@{ name = $Name; value = $Value }
+    }
     function Get-WUGCredential { [CmdletBinding()] param($Type, $SearchValue) [pscustomobject]@{ id = 77; name = $SearchValue } }
     function Set-WUGDeviceCredential { [CmdletBinding()] param($DeviceId, $CredentialId, [switch]$Assign) }
-    & (Join-Path $root 'helpers\cisco-wlc\Export-CiscoWLCAPDevicesToWUG.ps1') -InputDirectory $wlcFull `
-        -WLCAddress '192.0.2.1' -PollingIntervalSeconds 420 -SNMPCredentialName 'fixture' -ErrorAction Stop
+    $global:wlcOwnedMarker = $null
+    $failed = $false
+    try { & (Join-Path $root 'helpers\cisco-wlc\Export-CiscoWLCAPDevicesToWUG.ps1') -InputDirectory $wlcFull -WLCAddress '192.0.2.1' -ErrorAction Stop }
+    catch { $failed = $_.Exception.Message -match 'ownership' }
+    Assert-True ($failed -and $global:wlcCreates.Count -eq 0) 'WLC push accepted an unowned same-named device.'
+    $global:wlcOwnedMarker = 'WUGDiscovery.CiscoWLC/v1/' + $hash
+    $global:wlcBadMonitor = $true
+    $failed = $false
+    try { & (Join-Path $root 'helpers\cisco-wlc\Export-CiscoWLCAPDevicesToWUG.ps1') -InputDirectory $wlcFull -WLCAddress '192.0.2.1' -ErrorAction Stop }
+    catch { $failed = $_.Exception.Message -match "unexpected 'SNMP:OID'" }
+    Assert-True ($failed -and $global:wlcCreates.Count -eq 0) 'WLC push accepted an incompatible library monitor.'
+    $global:wlcBadMonitor = $false
+    $failed = $false
+    try { & (Join-Path $root 'helpers\cisco-wlc\Export-CiscoWLCAPDevicesToWUG.ps1') -InputDirectory $wlcFull -WLCAddress '192.0.2.2' -ErrorAction Stop }
+    catch { $failed = $_.Exception.Message -match 'provenance' }
+    Assert-True ($failed -and $global:wlcCreates.Count -eq 0) 'WLC push accepted inventory from another controller.'
+    $inventoryBytes = [IO.File]::ReadAllBytes($wlcInventory)
+    [IO.File]::AppendAllText($wlcInventory, ' ')
+    $failed = $false
+    try { & (Join-Path $root 'helpers\cisco-wlc\Export-CiscoWLCAPDevicesToWUG.ps1') -InputDirectory $wlcFull -WLCAddress '192.0.2.1' -ErrorAction Stop }
+    catch { $failed = $_.Exception.Message -match 'provenance' }
+    finally { [IO.File]::WriteAllBytes($wlcInventory, $inventoryBytes) }
+    Assert-True ($failed -and $global:wlcCreates.Count -eq 0) 'WLC push accepted altered inventory.'
+    & {
+        Set-StrictMode -Version Latest
+        & (Join-Path $root 'helpers\cisco-wlc\Export-CiscoWLCAPDevicesToWUG.ps1') -InputDirectory $wlcFull `
+            -WLCAddress '192.0.2.1' -PollingIntervalSeconds 420 -SNMPCredentialName 'fixture' -ErrorAction Stop
+    }
     Assert-True ($global:wlcCreates.Count -eq 1 -and -not $global:wlcCreates[0].ContainsKey('ActiveMonitors') -and
         $global:wlcCreates[0].CredentialSNMPv2 -eq 'fixture') 'WLC template prematurely assigned a monitor or omitted credentials.'
-    Assert-True ($global:wlcAssignments.Count -eq 1 -and $global:wlcAssignments[0].Argument -eq '6.1.2' -and
+    Assert-True ($global:wlcAssignments.Count -eq 1 -and $global:wlcAssignments[0].Argument -eq '0.0.0.0.0.170' -and
         $global:wlcAssignments[0].InterfaceId -eq '10-wlc' -and $global:wlcAssignments[0].PollingIntervalSeconds -eq 420) 'New AP assignment lost its instance, interface or polling interval.'
     Assert-True ($global:wlcUpdates.Count -eq 1 -and $global:wlcUpdates[0].Method -eq 'PUT' -and
-        $global:wlcUpdates[0].Body.active.argument -eq '6.3.4' -and $global:wlcUpdates[0].Body.active.interfaceId -eq '20-main' -and
+        $global:wlcUpdates[0].Body.active.argument -eq '0.0.0.0.0.187' -and $global:wlcUpdates[0].Body.active.interfaceId -eq '20-main' -and
         $global:wlcUpdates[0].Body.active.pollingIntervalSeconds -eq 420) 'Existing AP assignment was not reconciled.'
+    $global:wlcCreatedMarker = $null
+    $global:wlcAmbiguous = $true
+    $failed = $false
+    try { & (Join-Path $root 'helpers\cisco-wlc\Export-CiscoWLCAPDevicesToWUG.ps1') -InputDirectory $wlcFull -WLCAddress '192.0.2.1' -ErrorAction Stop }
+    catch { $failed = $_.Exception.Message -match 'Duplicate WUG device name' }
+    Assert-True ($failed -and $global:wlcCreates.Count -eq 1) 'WLC push accepted an ambiguous device name.'
+    $global:wlcAmbiguous = $false
+    $global:wlcCreateFailure = $true
+    $failed = $false
+    try { & (Join-Path $root 'helpers\cisco-wlc\Export-CiscoWLCAPDevicesToWUG.ps1') -InputDirectory $wlcFull -WLCAddress '192.0.2.1' -ErrorAction Stop }
+    catch { $failed = $_.Exception.Message -match 'push incomplete' }
+    Assert-True ($failed -and $global:wlcCreates.Count -eq 2) 'WLC push retried an uncertain creation or reported success.'
+    $global:wlcCreateFailure = $false
+    $global:wlcAssignmentReadbackFailure = $true
+    $failed = $false
+    try { & (Join-Path $root 'helpers\cisco-wlc\Export-CiscoWLCAPDevicesToWUG.ps1') -InputDirectory $wlcFull -WLCAddress '192.0.2.1' -ErrorAction Stop }
+    catch { $failed = $_.Exception.Message -match 'assignment\(s\)' }
+    Assert-True $failed 'WLC push ignored an unverified monitor assignment.'
+    $global:wlcAssignmentReadbackFailure = $false
+    $global:wlcCreatedMarker = $null
+    $global:wlcAttributeFailure = $true
+    $failed = $false
+    try { & (Join-Path $root 'helpers\cisco-wlc\Export-CiscoWLCAPDevicesToWUG.ps1') -InputDirectory $wlcFull -WLCAddress '192.0.2.1' -ErrorAction Stop }
+    catch { $failed = $_.Exception.Message -match 'attribute update' }
+    Assert-True $failed 'WLC push ignored a failed attribute update.'
+    $global:wlcAttributeFailure = $false
+    $global:wlcCreatedMarker = $null
     $global:wlcFailDeviceLookup = $true
     $failed = $false
     try {
         & (Join-Path $root 'helpers\cisco-wlc\Export-CiscoWLCAPDevicesToWUG.ps1') -InputDirectory $wlcFull `
             -WLCAddress '192.0.2.1' -ErrorAction Stop
     }
-    catch { $failed = $_.Exception.Message -match 'Failed to retrieve device list' }
-    Assert-True ($failed -and $global:wlcCreates.Count -eq 1) 'WLC push created devices after lookup failure.'
+    catch { $failed = $_.Exception.Message -match 'lookup failed' }
+    Assert-True ($failed -and $global:wlcCreates.Count -eq 4) 'WLC push created devices after lookup failure.'
     $global:WhatsUpServerBaseURI = $previousBaseUri
 
     $wlcSetupAst = Get-TestAst (Join-Path $discovery 'Setup-CiscoWLC-Discovery.ps1')
@@ -3051,6 +3316,12 @@ function Connect-WUGDiscoveryServer { param($WUGServer, $WUGCredential) throw 'f
         -WLCAddress '192.0.2.1' -LimitAPs 0 -PlanOutputPath $wlcPlanPath -ErrorAction Stop
     $emptyRows = @(foreach ($row in (Import-Clixml -LiteralPath $wlcPlanPath)) { $row })
     Assert-True ($emptyRows.Count -eq 0) 'Empty WLC inventory generated monitor items.'
+    @{ Version = 1; Controller = '192.0.2.1'; InventorySha256 = (Get-FileHash -LiteralPath $wlcInventory -Algorithm SHA256).Hash } |
+        ConvertTo-Json | Set-Content -LiteralPath (Join-Path $wlcSummary 'wireless-ap-inventory-provenance.json') -Encoding UTF8
+    $failed = $false
+    try { & (Join-Path $root 'helpers\cisco-wlc\Export-CiscoWLCAPDevicesToWUG.ps1') -InputDirectory $wlcFull -WLCAddress '192.0.2.1' -ErrorAction Stop }
+    catch { $failed = $_.Exception.Message -match 'No AP items found' }
+    Assert-True $failed 'WLC push accepted an empty inventory.'
     '{invalid' | Set-Content -LiteralPath (Join-Path $wlcSummary 'wireless-ap-inventory-summary.json') -Encoding UTF8
     $failed = $false
     try {
@@ -3678,9 +3949,62 @@ function Export-DiscoveryPlan {
     Remove-Variable -Name AzureFixtureCredentialFormat, AzureFixtureTarget -Scope Global
     Write-Output 'PASS: Azure setup REST credential formats and subscription selection'
 
+    & {
+        $azureAst = Get-TestAst (Join-Path $discovery 'Setup-Azure-Discovery.ps1')
+        $testFunction = $azureAst.Find({
+            param($node)
+            $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Invoke-AzureTemporaryCredentialTest'
+        }, $true)
+        Invoke-Expression $testFunction.Extent.Text
+        function Add-WUGCredential {
+            [CmdletBinding()] param($Name, $Description, $Type, $AzureSecureKey, $AzureTenantID, $AzureClientID)
+            $script:tempCred = [pscustomobject]@{ name = $Name; id = 'credential-1' }
+            if ($script:credentialCase -eq 'create-error') { throw 'uncertain create' }
+            if ($script:credentialCase -eq 'missing-id') { return [pscustomobject]@{ name = $Name } }
+            return $script:tempCred
+        }
+        function Get-WUGCredential {
+            [CmdletBinding()] param($CredentialId)
+            if ($script:credentialCase -eq 'read-error') { Write-Error 'read failed' }
+            return $script:tempCred
+        }
+        function Get-WUGAPIResponse {
+            [CmdletBinding()] param($Uri, $Method)
+            if ($script:credentialCase -eq 'lookup-error') { throw 'lookup failed' }
+            $items = @()
+            if ($script:tempCred) { $items = @($script:tempCred) }
+            if ($script:tempCred -and $script:credentialCase -eq 'duplicate') { $items = @($script:tempCred, $script:tempCred) }
+            if ($script:tempCred -and $script:credentialCase -eq 'id-mismatch') { $items = @([pscustomobject]@{ name = $script:tempCred.name; id = 'other-id' }) }
+            if ($script:credentialCase -eq 'malformed') { return [pscustomobject]@{ data = 'invalid'; paging = [pscustomobject]@{ size = 0; nextPageId = $null } } }
+            if ($script:credentialCase -eq 'page-cycle') { return [pscustomobject]@{ data = @($items); paging = [pscustomobject]@{ size = $items.Count; nextPageId = 'same-page' } } }
+            return [pscustomobject]@{ data = @($items); paging = [pscustomobject]@{ size = $items.Count } }
+        }
+        function Set-WUGCredential {
+            [CmdletBinding(SupportsShouldProcess)] param($CredentialId, [switch]$Remove)
+            $script:deleteCount++
+            if ($script:credentialCase -eq 'delete-failure') { return [pscustomobject]@{ success = $false } }
+            if ($script:credentialCase -ne 'still-present') { $script:tempCred = $null }
+            return [pscustomobject]@{ success = $true }
+        }
+        foreach ($case in @('success', 'create-error', 'missing-id', 'read-error', 'lookup-error', 'duplicate', 'id-mismatch', 'malformed', 'page-cycle', 'delete-failure', 'still-present')) {
+            $script:credentialCase = $case
+            $script:deleteCount = 0
+            $script:tempCred = $null
+            $failed = $false
+            try { Invoke-AzureTemporaryCredentialTest -TenantId 'tenant' -ClientId 'client' -ClientSecret 'secret' }
+            catch { $failed = $true }
+            Assert-True ($failed -eq ($case -ne 'success')) "Azure credential test returned an incorrect result for $case."
+            $expectedDeletes = if ($case -in @('lookup-error', 'duplicate', 'id-mismatch', 'malformed', 'page-cycle')) { 0 } else { 1 }
+            Assert-True ($script:deleteCount -eq $expectedDeletes) "Azure credential test performed unsafe cleanup for $case."
+        }
+        Remove-Variable -Name credentialCase, deleteCount, tempCred -Scope Script
+    }
+    Write-Output 'PASS: Azure temporary credential failure and cleanup'
+
     $testDir = Join-Path $fixture 'helpers\test'
     $setupDir = Join-Path $fixture 'helpers\discovery'
     $null = New-Item -ItemType Directory -Path $testDir, $setupDir -Force
+    Microsoft.PowerShell.Management\Copy-Item -LiteralPath (Join-Path $discovery 'DiscoveryCloudOptions.ps1') -Destination $setupDir
     Microsoft.PowerShell.Management\Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'Invoke-WUGDiscoveryRunner.ps1') -Destination (Join-Path $testDir 'Invoke-WUGDiscoveryRunner.ps1')
     $helpersAst = Get-TestAst (Join-Path $discovery 'DiscoveryHelpers.ps1')
     $exportFunction = $helpersAst.Find({
@@ -3690,7 +4014,7 @@ function Export-DiscoveryPlan {
     [IO.File]::WriteAllText((Join-Path $setupDir 'DiscoveryHelpers.ps1'), $exportFunction.Extent.Text)
     $stub = @(
         '[CmdletBinding()]'
-        'param([string[]]$Target,[int]$ApiPort=2375,[int]$MaxDevicesPerSite=100,[string]$Action,[string]$OutputPath,[string]$PlanOutputPath,[string]$SnmpProfile,[int]$SnmpVersion,[switch]$NonInteractive,[switch]$IncludeProtect,[switch]$UseSeparateProtectKey,[switch]$AllowApiKeyInMonitorLibrary,[switch]$SkipDashboardDeployment,[switch]$RequireCompletePush,[string]$WUGServer,[string[]]$RequiredVpnTunnels,[string[]]$RequiredHaMembers,[string[]]$RequiredLicenseStatuses)'
+        'param([string[]]$Target,[int]$ApiPort=2375,[int]$MaxDevicesPerSite=100,[string]$Action,[string]$OutputPath,[string]$PlanOutputPath,[string]$SnmpProfile,[int]$SnmpVersion,[switch]$NonInteractive,[switch]$IncludeProtect,[switch]$UseSeparateProtectKey,[switch]$AllowApiKeyInMonitorLibrary,[switch]$SkipDashboardDeployment,[switch]$RequireCompletePush,[string]$WUGServer,[string[]]$RequiredVpnTunnels,[string[]]$RequiredHaMembers,[string[]]$RequiredLicenseStatuses,[string[]]$Protocols,[int]$SnmpPort,[switch]$UseSsh,[string]$SshCredentialName,[switch]$NoDeepWalk,[int]$WalkMaxResources,[int]$SshPort,[int]$TimeoutSeconds,[int]$DiskWarnPercent,[int]$DiskFailPercent,[int]$PatchWarnDays,[int]$PatchFailDays,[int[]]$AllowedPort,[switch]$IncludeCostAndQuota,[string[]]$QuotaLocation,[string]$CostReportPath,[hashtable]$UnitPrice,[string]$MetricsTimespan,[int]$MaxPerformanceMonitorsPerDevice)'
         'if (-not $NonInteractive) { throw "Expected non-interactive" }'
         '$provider = (Split-Path -Leaf $MyInvocation.MyCommand.Path) -replace "^Setup-|-Discovery\.ps1$",""'
         '$deploymentProviders = @("AWS","Azure","Bigleaf","CiscoWLC","CUCM","Docker","F5","Fortinet","GCP","HyperV","MSCluster","MSSQL","Nutanix","NvidiaSmi","OCI","Proxmox","VMware","WindowsAttributes","WindowsDiskIO")'
@@ -3704,6 +4028,10 @@ function Export-DiscoveryPlan {
         '$extension = if ($Action -in @("Dashboard","DashboardAndPush")) { "html" } else { "json" }'
         'Set-Content -LiteralPath (Join-Path $OutputPath "result.$extension") -Value ($Target -join ",")'
         'Set-Content -LiteralPath (Join-Path $OutputPath "port.txt") -Value $ApiPort'
+        'Set-Content -LiteralPath (Join-Path $OutputPath "action.txt") -Value $Action'
+        'if ($provider -in @("NetworkNeighbors", "Redfish")) { Export-Clixml -InputObject @{ Protocols=@($Protocols); SnmpPort=$SnmpPort; UseSsh=[bool]$UseSsh; SshCredentialName=$SshCredentialName; NoDeepWalk=[bool]$NoDeepWalk; WalkMaxResources=$WalkMaxResources } -LiteralPath (Join-Path $OutputPath "network-options.clixml") }'
+        'if ($provider -eq "Linux") { Export-Clixml -InputObject @{ SshCredentialName=$SshCredentialName; SshPort=$SshPort; TimeoutSeconds=$TimeoutSeconds; DiskWarnPercent=$DiskWarnPercent; DiskFailPercent=$DiskFailPercent; PatchWarnDays=$PatchWarnDays; PatchFailDays=$PatchFailDays; AllowedPort=@($AllowedPort) } -LiteralPath (Join-Path $OutputPath "network-options.clixml") }'
+        'if ($provider -in @("AWS", "Azure")) { Export-Clixml -InputObject @{ IncludeCostAndQuota=[bool]$IncludeCostAndQuota; QuotaLocation=@($QuotaLocation); CostReportPath=$CostReportPath; UnitPrice=$UnitPrice; MetricsTimespan=$MetricsTimespan; MaxPerformanceMonitorsPerDevice=$MaxPerformanceMonitorsPerDevice; MaxPerformanceBound=$PSBoundParameters.ContainsKey("MaxPerformanceMonitorsPerDevice") } -LiteralPath (Join-Path $OutputPath "cloud-options.clixml") }'
         'if ($SnmpProfile) { Set-Content -LiteralPath (Join-Path $OutputPath "snmp-profile.txt") -Value "$SnmpProfile|$SnmpVersion" }'
         'if ((Split-Path -Leaf $MyInvocation.MyCommand.Path) -eq "Setup-UniFi-Discovery.ps1") { Set-Content -LiteralPath (Join-Path $OutputPath "unifi-limit.txt") -Value $MaxDevicesPerSite }'
         'Set-Content -LiteralPath (Join-Path $OutputPath "scope.txt") -Value $env:WUG_VAULT_SCOPE'
@@ -3719,9 +4047,18 @@ function Export-DiscoveryPlan {
     foreach ($name in @('AWS', 'Bigleaf', 'CUCM', 'CiscoWLC', 'GCP', 'MSSQL', 'NvidiaSmi', 'Certificates', 'ConfigDrift', 'Docker', 'F5', 'Fortinet', 'HyperV', 'Linux', 'MSCluster', 'NetworkNeighbors', 'Nutanix', 'Proxmox', 'Redfish', 'UniFi', 'VMware', 'WindowsAttributes', 'WindowsDiskIO')) {
         [IO.File]::WriteAllText((Join-Path $setupDir "Setup-$name-Discovery.ps1"), $stub)
     }
+    $windowsStub = $stub.Replace('[string[]]$Target,', '[string[]]$Target,[string[]]$CounterClass,[int]$MaxPerfMonitorsPerNode,[switch]$IncludeClusterPerformanceCounters,[string[]]$ExcludeDatabase,[string[]]$ExcludeInstance,[string[]]$IncludeCounter,[string[]]$IncludeInstanceCounter,[string[]]$IncludeAttribute,[string]$DiskType,')
+    $windowsStub += "`n" + 'Export-Clixml -InputObject @{ CounterClass=@($CounterClass); MaxPerfMonitorsPerNode=$MaxPerfMonitorsPerNode; MaxBound=$PSBoundParameters.ContainsKey("MaxPerfMonitorsPerNode"); IncludeClusterPerformanceCounters=[bool]$IncludeClusterPerformanceCounters; ExcludeDatabase=@($ExcludeDatabase); ExcludeInstance=@($ExcludeInstance); IncludeCounter=@($IncludeCounter); IncludeInstanceCounter=@($IncludeInstanceCounter); IncludeAttribute=@($IncludeAttribute); DiskType=$DiskType } -LiteralPath (Join-Path $OutputPath "windows-options.clixml")'
+    foreach ($name in @('MSCluster', 'MSSQL', 'WindowsAttributes', 'WindowsDiskIO')) {
+        [IO.File]::WriteAllText((Join-Path $setupDir "Setup-$name-Discovery.ps1"), $windowsStub)
+    }
     [IO.File]::WriteAllText((Join-Path $setupDir 'Setup-VMware-Discovery.ps1'), $stub.Replace('[string[]]$Target,', '[string]$Target,'))
     $awsStub = $stub.Replace('DeviceName=$t; DeviceIP=$t;', 'DeviceName="aws-resource"; DeviceIP="192.0.2.12";')
     [IO.File]::WriteAllText((Join-Path $setupDir 'Setup-AWS-Discovery.ps1'), $awsStub)
+    $certStub = $stub.Replace('[string[]]$Target,', '[string[]]$Target,[switch]$UseWUGDevices,[int[]]$Ports,[int]$ConnectTimeoutMs,[int]$WarningDays,[int]$CriticalDays,[int]$AlertDays,')
+    $certStub = $certStub.Replace('if (-not $NonInteractive)', 'if ($UseWUGDevices) { $Target = @("wug-device") }' + "`n" + 'if (-not $NonInteractive)')
+    $certStub += "`n" + 'Export-Clixml -InputObject @{ UseWUGDevices=[bool]$UseWUGDevices; Ports=@($Ports); ConnectTimeoutMs=$ConnectTimeoutMs; WarningDays=$WarningDays; CriticalDays=$CriticalDays; AlertDays=$AlertDays } -LiteralPath (Join-Path $OutputPath "certificate-options.clixml")'
+    [IO.File]::WriteAllText((Join-Path $setupDir 'Setup-Certificates-Discovery.ps1'), $certStub)
     $bigleafStub = $stub.Replace('[string[]]$Target,', '[string]$Target,')
     $bigleafStub = $bigleafStub.Replace('DeviceName=$t; DeviceIP=$t;', 'DeviceName="bigleaf-site"; DeviceIP="192.0.2.13";')
     [IO.File]::WriteAllText((Join-Path $setupDir 'Setup-Bigleaf-Discovery.ps1'), $bigleafStub)
@@ -3734,8 +4071,9 @@ function Export-DiscoveryPlan {
     $ociStub += "`n" + 'Set-Content -LiteralPath (Join-Path $OutputPath "region.txt") -Value $Region'
     $ociStub += "`n" + 'Set-Content -LiteralPath (Join-Path $OutputPath "edition.txt") -Value $PSVersionTable.PSEdition'
     [IO.File]::WriteAllText((Join-Path $setupDir 'Setup-OCI-Discovery.ps1'), $ociStub)
-    $driftStub = $stub.Replace('[string[]]$Target,', '[string[]]$Target,[string]$Profile,[string[]]$Command,[string[]]$PolicyPack,[string]$StorePath,')
-    $driftStub += "`n" + 'Export-Clixml -InputObject @{ Profile=$Profile; Command=$Command; PolicyPack=$PolicyPack; StorePath=$StorePath } -LiteralPath (Join-Path $OutputPath "config-options.clixml")'
+    $driftStub = $stub.Replace('[string[]]$Target,', '[string[]]$Target,[string]$FromWUGGroup,[string]$Profile,[string[]]$Command,[string[]]$PolicyPack,[string]$StorePath,[string[]]$IgnorePattern,[switch]$UseGolden,[switch]$UpdateBaseline,[switch]$ApproveBaseline,')
+    $driftStub = $driftStub.Replace('if (-not $NonInteractive)', 'if ($FromWUGGroup) { $Target = @("group-device") }' + "`n" + 'if (-not $NonInteractive)')
+    $driftStub += "`n" + 'Export-Clixml -InputObject @{ Profile=$Profile; Command=$Command; PolicyPack=$PolicyPack; StorePath=$StorePath; SshCredentialName=$SshCredentialName; SshPort=$SshPort; TimeoutSeconds=$TimeoutSeconds; IgnorePattern=@($IgnorePattern); UseGolden=[bool]$UseGolden; FromWUGGroup=$FromWUGGroup; WUGServer=$WUGServer; TargetBound=$PSBoundParameters.ContainsKey("Target"); UpdateBaseline=[bool]$UpdateBaseline; ApproveBaseline=[bool]$ApproveBaseline } -LiteralPath (Join-Path $OutputPath "config-options.clixml")'
     [IO.File]::WriteAllText((Join-Path $setupDir 'Setup-ConfigDrift-Discovery.ps1'), $driftStub)
     $fixtureScheduler = Join-Path $setupDir 'Register-DiscoveryScheduledTask.ps1'
     Microsoft.PowerShell.Management\Copy-Item -LiteralPath $scheduler -Destination $fixtureScheduler
@@ -4017,7 +4355,23 @@ param($Mode, $Provider, $Target, $Action, $TriggerType, $OutputPath, $ApiPort, $
     [switch]$AzureConfirmSubscriptionVisibility, $ProxmoxPinnedCertificateSha256, [switch]$UsePowerShellCore, $OCIRegion,
     [switch]$UseSystemVault, [switch]$SkipVaultPopulate, [switch]$IncludeProtect, [switch]$UseSeparateProtectKey,
     [switch]$AllowApiKeyInMonitorLibrary, [int]$UniFiMaxDevicesPerSite, $ConfigDriftProfile,
-    [string[]]$ConfigDriftCommand, [string[]]$ConfigDriftPolicyPack, $ConfigDriftStorePath, $WUGServer)
+    [string[]]$ConfigDriftCommand, [string[]]$ConfigDriftPolicyPack, $ConfigDriftStorePath, $WUGServer,
+    [string]$ConfigDriftSshCredentialName, [int]$ConfigDriftSshPort, [int]$ConfigDriftTimeoutSeconds,
+    [string[]]$ConfigDriftIgnorePattern, [switch]$ConfigDriftUseGolden, [string]$ConfigDriftFromWUGGroup,
+    [switch]$ConfigDriftUpdateBaseline, [switch]$ConfigDriftApproveBaseline,
+    [switch]$CertificatesUseWUGDevices, [int[]]$CertificatesPorts, [int]$CertificatesConnectTimeoutMs,
+    [int]$CertificatesWarningDays, [int]$CertificatesCriticalDays, [int]$CertificatesAlertDays,
+    [string[]]$NetworkNeighborsProtocols, [int]$NetworkNeighborsSnmpPort, [switch]$NetworkNeighborsUseSsh,
+    [string]$NetworkNeighborsSshCredentialName, [switch]$RedfishNoDeepWalk, [int]$RedfishWalkMaxResources,
+    [string]$LinuxSshCredentialName, [int]$LinuxSshPort, [int]$LinuxTimeoutSeconds,
+    [int]$LinuxDiskWarnPercent, [int]$LinuxDiskFailPercent, [int]$LinuxPatchWarnDays, [int]$LinuxPatchFailDays,
+    [int[]]$LinuxAllowedPort, [switch]$AWSIncludeCostAndQuota, [string]$AWSCostReportPath, [hashtable]$AWSUnitPrice,
+    [switch]$AzureIncludeCostAndQuota, [string[]]$AzureQuotaLocation, [string]$AzureCostReportPath, [hashtable]$AzureUnitPrice,
+    [string]$AzureMetricsTimespan, [int]$AzureMaxPerformanceMonitorsPerDevice,
+    [string[]]$MSClusterCounterClass, [int]$MSClusterMaxPerfMonitorsPerNode, [switch]$MSClusterIncludeClusterPerformanceCounters,
+    [string[]]$MSSQLExcludeDatabase, [string[]]$MSSQLExcludeInstance, [string[]]$MSSQLIncludeCounter,
+    [string[]]$MSSQLIncludeInstanceCounter, [string[]]$WindowsAttributesIncludeAttribute,
+    [string]$WindowsDiskIODiskType, [string[]]$WindowsDiskIOIncludeCounter, [string[]]$WindowsDiskIOExcludeInstance)
 if ($global:WizardRegistrationFailure) {
     Write-Error 'Fixture registration failure.' -ErrorAction Continue
     return
@@ -4047,8 +4401,8 @@ $global:WizardRegistrations[$Provider] = $row
                     return 'n'
                 }
                 if ($Prompt -match 'Choice \[Y/N, default: N\]') { return 'y' }
-                if ($Prompt -match 'Choice \[1-4, default: 3\]') { return '2' }
-                if ($Prompt -match 'Choice \[1-4, default: 2\]') { return '1' }
+                if ($Prompt -match 'Discovery action \[1-6, default: 2\]') { return '2' }
+                if ($Prompt -match 'Choice \[1-5, default: 2\]') { return '1' }
                 if ($Prompt -like '*Selection*') { return '2,7,10,16' }
                 if ($Prompt -like '*Subscription ID*') { return "sub 'one'" }
                 if ($Prompt -like '*F5 BIG-IP host*') { return 'f5.example' }
@@ -4097,7 +4451,15 @@ $global:WizardRegistrations[$Provider] = $row
 [CmdletBinding()]
 param($Target, $TenancyId, $TenantId, $SubscriptionFilter, $ApiPort, $AuthMethod, $Action, $OutputPath,
     [switch]$NonInteractive, [switch]$IncludeProtect, [switch]$UseSeparateProtectKey, $MaxDevicesPerSite,
-    $Profile, [string[]]$Command, [string[]]$PolicyPack, $StorePath, $PinnedCertificateSha256, $Region)
+    $Profile, [string[]]$Command, [string[]]$PolicyPack, $StorePath, $PinnedCertificateSha256, $Region,
+    [switch]$UseWUGDevices, [int[]]$Ports, [int]$ConnectTimeoutMs, [int]$WarningDays, [int]$CriticalDays, [int]$AlertDays,
+    [switch]$CollectCredentialsOnly, [string]$SnmpProfile, [int]$SnmpVersion, [string[]]$Protocols, [int]$SnmpPort,
+    [switch]$UseSsh, [string]$SshCredentialName, [switch]$NoDeepWalk, [int]$WalkMaxResources,
+    [int]$SshPort, [int]$TimeoutSeconds, [int]$DiskWarnPercent, [int]$DiskFailPercent,
+    [int]$PatchWarnDays, [int]$PatchFailDays, [int[]]$AllowedPort,
+    [switch]$IncludeCostAndQuota, [string[]]$QuotaLocation, [string]$CostReportPath, [hashtable]$UnitPrice,
+    [string]$MetricsTimespan, [int]$MaxPerformanceMonitorsPerDevice,
+    [string[]]$IgnorePattern, [switch]$UseGolden, [string]$FromWUGGroup)
 $name = (Split-Path -Leaf $MyInvocation.MyCommand.Path) -replace '^Setup-|-Discovery\.ps1$', ''
 $row = @{}
 foreach ($entry in $PSBoundParameters.GetEnumerator()) { $row[$entry.Key] = $entry.Value }
@@ -4110,8 +4472,11 @@ if ($name -eq 'OCI') {
         ConvertTo-Json | Set-Content -LiteralPath (Join-Path $OutputPath 'wizard-oci-test.json')
 }
 '@
-    foreach ($name in @('Azure','UniFi','GCP','LoadMaster','OCI','Proxmox','ConfigDrift')) {
+    foreach ($name in @('AWS','Azure','UniFi','GCP','LoadMaster','OCI','Proxmox','ConfigDrift','Certificates','NetworkNeighbors','Redfish','Linux')) {
         [IO.File]::WriteAllText((Join-Path $wizardDir "Setup-$name-Discovery.ps1"), $parityProviderStub)
+    }
+    foreach ($name in @('MSCluster', 'MSSQL', 'WindowsAttributes', 'WindowsDiskIO')) {
+        Microsoft.PowerShell.Management\Copy-Item -LiteralPath (Join-Path $discovery "Setup-$name-Discovery.ps1") -Destination $wizardDir
     }
     & {
         function Clear-Host {}
@@ -4119,6 +4484,11 @@ if ($name -eq 'OCI') {
             param($FilePath, $Verb, $ArgumentList, [switch]$Wait, [switch]$PassThru)
             if ($global:WizardElevationFailure) { return [pscustomobject]@{ ExitCode=1 } }
             $path = [regex]::Match([string]$ArgumentList, '-File "([^"]+)"').Groups[1].Value
+            if ($global:WizardDifferentElevatedUser) {
+                $content = [IO.File]::ReadAllText($path)
+                $content = [regex]::Replace($content, "(?m)^\`$expectedUserSid = '[^']+'", "`$expectedUserSid = 'S-1-0-0'")
+                [IO.File]::WriteAllText($path, $content)
+            }
             & $path
             return [pscustomobject]@{ ExitCode=0 }
         }
@@ -4131,9 +4501,61 @@ if ($name -eq 'OCI') {
             if ($Prompt -like '*LoadMaster host*') { return 'lb1.example,lb2.example' }
             if ($Prompt -like '*OCI tenancy OCID*') { return 'ocid1.tenancy.fixture' }
             if ($Prompt -like '*Proxmox host*') { return 'pve.example' }
-            if ($Prompt -like '*Configuration source host*') { return 'router.example' }
+            if ($Prompt -like '*Configuration source host*') {
+                if ($global:WizardParityCase -eq 'drift-group') { return '@wug:Core; Edge, routers' }
+                return 'router.example'
+            }
+            if ($Prompt -like '*Host(s) serving TLS*') { return '@wug' }
+            if ($Prompt -like '*Certificate ports*') { return '443,9644' }
+            if ($Prompt -like '*Certificate ConnectTimeoutMs*') { return '7000' }
+            if ($Prompt -like '*Certificate WarningDays*') { return '80' }
+            if ($Prompt -like '*Certificate CriticalDays*') { return '20' }
+            if ($Prompt -like '*Certificate AlertDays*') { return '10' }
+            if ($Prompt -like '*BMC address*') { return 'bmc.example' }
+            if ($Prompt -like '*Router/switch address*') { return 'router.example' }
+            if ($Prompt -like '*Neighbor protocols*') { return 'BGP,LLDP' }
+            if ($Prompt -like '*Neighbor SNMP port*') { return '1161' }
+            if ($Prompt -like '*Include SSH-assisted*') { return 'y' }
+            if ($Prompt -like '*Neighbor SSH vault entry*') { return 'Cisco.Ssh' }
+            if ($Prompt -like '*Skip the full Redfish walk*') { return 'y' }
+            if ($Prompt -like '*Maximum Redfish walk resources*') { return '200' }
+            if ($Prompt -like '*Linux host(s)*') { return 'linux.example' }
+            if ($Prompt -like '*Linux GPU host(s)*') { return 'gpu.example' }
+            if ($global:WizardParityCase -eq 'windows-options') {
+                if ($Prompt -like '*cluster node*' -or $Prompt -like '*SQL Server Windows host*' -or
+                    $Prompt -like '*Windows host*') { return 'windows.example' }
+                if ($Prompt -like '*Include cluster performance*') { return 'y' }
+                if ($Prompt -like '*Counter class wildcard*') { return '*CSV*' }
+                if ($Prompt -like '*Maximum performance monitors per node*') { return '0' }
+                if ($Prompt -like '*Disk type*') { return 'Physical' }
+                if ($Prompt -like '*MSSQL ExcludeDatabase*') { return 'tempdb' }
+                if ($Prompt -like '*MSSQL ExcludeInstance*') { return 'test' }
+                if ($Prompt -like '*MSSQL IncludeCounter*') { return 'TransactionsPersec' }
+                if ($Prompt -like '*MSSQL IncludeInstanceCounter*') { return 'PageLifeExpectancy' }
+                if ($Prompt -like '*WindowsAttributes IncludeAttribute*') { return 'OSName' }
+                if ($Prompt -like '*WindowsDiskIO IncludeCounter*') { return 'DiskReadsPersec' }
+                if ($Prompt -like '*WindowsDiskIO ExcludeInstance*') { return '_Total' }
+            }
+            if ($Prompt -like '*Linux SSH vault entry*') { return 'Linux.Custom' }
+            if ($Prompt -like '*Linux SshPort*') { return '2222' }
+            if ($Prompt -like '*Linux TimeoutSeconds*') { return '120' }
+            if ($Prompt -like '*Linux DiskWarnPercent*') { return '80' }
+            if ($Prompt -like '*Linux DiskFailPercent*') { return '90' }
+            if ($Prompt -like '*Linux PatchWarnDays*') { return '20' }
+            if ($Prompt -like '*Linux PatchFailDays*') { return '60' }
+            if ($Prompt -like '*Allowed listening ports*') { return '22,443' }
+            if ($global:WizardParityCase -eq 'cloud-options') {
+                if ($Prompt -like '*cost and quota reporting*') { return 'y' }
+                if ($Prompt -like '*Cost report path*') { return $global:WizardParityStore }
+                if ($Prompt -like '*DiskGBMonth unit price*') { return '0' }
+                if ($Prompt -like '*PublicIPMonth unit price*') { return '3.5' }
+                if ($Prompt -like '*Azure quota locations*') { return 'eastus,westus' }
+                if ($Prompt -like '*Azure metrics timespan*') { return 'PT6H' }
+                if ($Prompt -like '*Azure performance monitors per device*') { return '0' }
+            }
             if ($Prompt -eq '  Choice [default: 1]') {
                 $script:WizardAuthCount++
+                if ($global:WizardParityCase -like 'special-reconcile*') { return '2' }
                 if ($global:WizardParitySelection -eq '12') { return '1' }
                 if ($global:WizardParitySelection -eq '18') { return '1' }
                 return $(if ($script:WizardAuthCount -eq 1) { '2' } else { '1' })
@@ -4149,6 +4571,15 @@ if ($name -eq 'OCI') {
             if ($Prompt -like '*Include UniFi Protect*' -or $Prompt -like '*Use a separate UniFi*') { return 'y' }
             if ($Prompt -like '*UniFi maximum*') { return '250' }
             if ($Prompt -like '*ConfigDrift profile*') { return 'generic' }
+            if ($Prompt -like '*ConfigDrift SSH vault entry*') { return 'ConfigDrift.Custom' }
+            if ($Prompt -like '*ConfigDrift SSH port*') { return '2222' }
+            if ($Prompt -like '*ConfigDrift SSH timeout*') { return '120' }
+            if ($Prompt -like '*ConfigDrift ignore regex*') {
+                $script:WizardRegexCount++
+                if ($script:WizardRegexCount -eq 1) { return '^ignore[,;]this$' }
+                return ''
+            }
+            if ($Prompt -like '*Use the golden baseline*') { return 'y' }
             if ($Prompt -like '*ConfigDrift collection command*') {
                 $script:WizardCommandCount++
                 if ($script:WizardCommandCount -eq 1) { return '' }
@@ -4175,16 +4606,86 @@ if ($name -eq 'OCI') {
                 return $(if ($script:WizardPromptPhase -eq 1) { 'y' } else { 'n' })
             }
             if ($Prompt -match 'Choice \[Y/N, default: N\]') { return 'y' }
-            if ($Prompt -match 'Choice \[1-4, default: 3\]') { return '3' }
-            if ($Prompt -match 'Choice \[1-4, default: 2\]') { return '1' }
+            if ($Prompt -match 'Discovery action \[1-6, default: 2\]') {
+                if ($global:WizardParityCase -in @('special-azure', 'special-linux', 'special-nvidia', 'special-reconcile', 'special-reconcile-denied')) { return '6' }
+                if ($global:WizardParityCase -in @('action-default', 'cloud-options', 'windows-options', 'drift-group') -or $global:WizardParityCase -like 'baseline-*') { return '' }
+                if ($global:WizardParityCase -eq 'action-csv') { return '5' }
+                if ($global:WizardParityCase -eq 'action-invalid') {
+                    $script:WizardActionCount++
+                    return $(if ($script:WizardActionCount -eq 1) { 'invalid' } else { '' })
+                }
+                return '3'
+            }
+            if ($Prompt -like '* action number (blank skips)*') {
+                if ($global:WizardParityCase -like 'special-reconcile*') { return '3' }
+                return '1'
+            }
+            if ($Prompt -like '*Approve recurring LoadMaster health reconciliation*') {
+                return $(if ($global:WizardParityCase -eq 'special-reconcile') { 'y' } else { 'n' })
+            }
+            if ($Prompt -match 'Choice \[1-5, default: 2\]') {
+                if ($global:WizardParityCase -like 'baseline-*') { return '5' }
+                return '1'
+            }
+            if ($Prompt -match 'ConfigDrift baseline \[1\]') {
+                return $(if ($global:WizardParityCase -eq 'baseline-update') { '2' } else { '3' })
+            }
+            if ($Prompt -like '*Approve this ConfigDrift baseline change*') {
+                return $(if ($global:WizardParityCase -eq 'baseline-denied') { 'n' } else { 'y' })
+            }
             return ''
         }
         $global:WizardStrictFixture=$true; $global:WizardFixtureVaultAdmin=$true
+        foreach ($case in @('baseline-update', 'baseline-approve', 'baseline-denied')) {
+            $global:WizardParityCase=$case; $global:WizardParitySelection='23'; $global:WizardFixtureAdmin=$true
+            $global:WizardCredentials=@{}; $global:WizardRegistrations=@{}
+            $script:WizardPromptPhase=1; $script:WizardCommandCount=0; $script:WizardRegexCount=0
+            $null=& (Join-Path $wizardDir 'Start-WUGDiscoverySetup.ps1') -SkipWUG -SkipTest -VaultScope CurrentUser -OutputPath $output 6>&1 3>&1 | Out-String
+            if ($case -eq 'baseline-denied') { Assert-True ($global:WizardRegistrations.Count -eq 0) 'Wizard registered an unapproved baseline change.' }
+            elseif ($case -eq 'baseline-update') { Assert-True ($global:WizardRegistrations.ConfigDrift.ConfigDriftUpdateBaseline -and $global:WizardRegistrations.ConfigDrift.TriggerType -eq 'Once') 'Wizard lost one-time baseline update.' }
+            else { Assert-True ($global:WizardRegistrations.ConfigDrift.ConfigDriftApproveBaseline -and $global:WizardRegistrations.ConfigDrift.TriggerType -eq 'Once') 'Wizard lost one-time baseline approval.' }
+        }
+        foreach ($case in @('special-azure', 'special-linux', 'special-nvidia', 'special-reconcile', 'special-reconcile-denied')) {
+            foreach ($global:WizardFixtureAdmin in @($true, $false)) {
+                $global:WizardParityCase=$case
+                $global:WizardParitySelection=switch ($case) {
+                    'special-azure' { '2' } 'special-linux' { '22' } 'special-nvidia' { '16' } default { '12' }
+                }
+                $global:WizardCredentials=@{}; $global:WizardRegistrations=@{}
+                $script:WizardPromptPhase=1; $script:WizardAuthCount=0; $script:WizardIdCount=0
+                $log=& (Join-Path $wizardDir 'Start-WUGDiscoverySetup.ps1') -SkipWUG -SkipTest -VaultScope CurrentUser -OutputPath $output 6>&1 3>&1 | Out-String
+                if ($case -eq 'special-reconcile-denied') {
+                    Assert-True ($global:WizardRegistrations.Count -eq 0) 'Wizard registered unapproved LoadMaster reconciliation.'
+                }
+                else {
+                    $provider=switch ($case) { 'special-azure' { 'Azure' } 'special-linux' { 'Linux' } 'special-nvidia' { 'NvidiaSmi' } default { 'LoadMaster' } }
+                    $expected=switch ($case) { 'special-azure' { 'MetricsDashboard' } 'special-reconcile' { 'ReconcileHealth' } default { 'Validate' } }
+                    Assert-True ($global:WizardRegistrations[$provider].Action -eq $expected) "Wizard lost $case (admin=$global:WizardFixtureAdmin): $log"
+                }
+            }
+        }
+        foreach ($global:WizardFixtureAdmin in @($true, $false)) {
+            $global:WizardParityCase='drift-group'; $global:WizardParitySelection='23'
+            $global:WizardCredentials=@{}; $global:WizardRegistrations=@{}; $global:WizardRuns=@{}
+            $script:WizardPromptPhase=0; $script:WizardCommandCount=0; $script:WizardRegexCount=0
+            $null=& (Join-Path $wizardDir 'Start-WUGDiscoverySetup.ps1') -SkipWUG -VaultScope CurrentUser -OutputPath $output 6>&1 3>&1 | Out-String
+            Assert-True ($global:WizardRegistrations.ConfigDrift.ConfigDriftFromWUGGroup -ceq 'Core; Edge, routers' -and
+                $global:WizardRuns.ConfigDrift.FromWUGGroup -ceq 'Core; Edge, routers') "Wizard lost ConfigDrift group targeting (admin=$global:WizardFixtureAdmin)."
+        }
+        $global:WizardParityCase='windows-options'; $global:WizardParitySelection='13,14,25,26'
+        $global:WizardFixtureAdmin=$true; $global:WizardCredentials=@{}; $global:WizardRegistrations=@{}; $script:WizardPromptPhase=1
+        $null=& (Join-Path $wizardDir 'Start-WUGDiscoverySetup.ps1') -SkipWUG -SkipTest -VaultScope CurrentUser -OutputPath $output 6>&1 3>&1 | Out-String
+        Assert-True ($global:WizardRegistrations.Count -eq 4 -and $global:WizardRegistrations.MSCluster.MSClusterIncludeClusterPerformanceCounters -and
+            $global:WizardRegistrations.MSCluster.MSClusterCounterClass[0] -eq '*CSV*' -and
+            $global:WizardRegistrations.MSCluster.MSClusterMaxPerfMonitorsPerNode -eq 0 -and
+            $global:WizardRegistrations.MSSQL.MSSQLIncludeCounter[0] -eq 'TransactionsPersec' -and
+            $global:WizardRegistrations.WindowsAttributes.WindowsAttributesIncludeAttribute[0] -eq 'OSName' -and
+            $global:WizardRegistrations.WindowsDiskIO.WindowsDiskIODiskType -eq 'Physical') 'Wizard lost Windows tuning options.'
         $global:WizardParitySelection='2,9,10,12,17,18,23'
         $global:WizardParityCase=''; $global:WizardParityStore=Join-Path $fixture "wizard-baselines;comma,quote's"
         foreach ($global:WizardFixtureAdmin in @($true,$false)) {
             $global:WizardCredentials=@{}; $global:WizardRuns=@{}; $global:WizardRegistrations=@{}
-            $script:WizardAuthCount=0; $script:WizardCommandCount=0; $script:WizardIdCount=0; $script:WizardPromptPhase=0
+            $script:WizardAuthCount=0; $script:WizardCommandCount=0; $script:WizardRegexCount=0; $script:WizardIdCount=0; $script:WizardPromptPhase=0
             $parityOutput=Join-Path $fixture "wizard-parity-$global:WizardFixtureAdmin"
             $log=& (Join-Path $wizardDir 'Start-WUGDiscoverySetup.ps1') -SkipWUG -VaultScope LocalMachine -OutputPath $parityOutput 6>&1 3>&1 | Out-String
             Assert-True ($global:WizardRegistrations.Count -eq 7) "Wizard lost provider registrations (admin=$global:WizardFixtureAdmin): $log"
@@ -4206,7 +4707,11 @@ if ($name -eq 'OCI') {
             Assert-True ($drift.ConfigDriftProfile -eq 'generic' -and @($drift.ConfigDriftCommand).Count -eq 2 -and
                 $drift.ConfigDriftCommand[0] -ceq "printf 'first,second;third'" -and $drift.ConfigDriftCommand[1] -ceq 'echo $HOME; echo "done"' -and
                 @($drift.ConfigDriftPolicyPack).Count -eq 2 -and $drift.ConfigDriftStorePath -ceq $global:WizardParityStore -and
-                $global:WizardRuns.ConfigDrift.Command[0] -ceq $drift.ConfigDriftCommand[0]) 'Wizard lost ConfigDrift arguments through test or registration.'
+                $global:WizardRuns.ConfigDrift.Command[0] -ceq $drift.ConfigDriftCommand[0] -and
+                $drift.ConfigDriftSshCredentialName -eq 'ConfigDrift.Custom' -and $drift.ConfigDriftSshPort -eq 2222 -and
+                $drift.ConfigDriftTimeoutSeconds -eq 120 -and $drift.ConfigDriftUseGolden -and
+                $drift.ConfigDriftIgnorePattern[0] -ceq '^ignore[,;]this$' -and
+                $global:WizardCredentials.ContainsKey('ConfigDrift.Custom')) 'Wizard lost ConfigDrift arguments through test or registration.'
             Assert-True ($log -match 'requires at least one collection command' -and $log -match 'Enter an integer between') 'Wizard did not reject missing commands or invalid credential IDs.'
             foreach ($row in $global:WizardRegistrations.Values) {
                 Assert-True ($row.UseSystemVault -and $row.SkipVaultPopulate) 'Wizard lost LocalMachine vault flags in a registration path.'
@@ -4227,6 +4732,66 @@ if ($name -eq 'OCI') {
                     -not $global:WizardCredentials.ContainsKey('LoadMaster.lb1.example.Token')) 'LoadMaster API-key setup used the wrong vault name.'
             }
         }
+        foreach ($case in @('action-default', 'action-invalid', 'action-csv')) {
+            $global:WizardParityCase=$case; $global:WizardParitySelection='10'
+            $global:WizardFixtureAdmin=$true; $global:WizardCredentials=@{}; $global:WizardRegistrations=@{}
+            $script:WizardActionCount=0; $script:WizardPromptPhase=1
+            $log=& (Join-Path $wizardDir 'Start-WUGDiscoverySetup.ps1') -SkipWUG -SkipTest -VaultScope CurrentUser -OutputPath $output 6>&1 3>&1 | Out-String
+            $expectedAction = if ($case -eq 'action-csv') { 'ExportCSV' } else { 'Dashboard' }
+            Assert-True ($global:WizardRegistrations.GCP.Action -eq $expectedAction) "Wizard selected an unexpected action for $case."
+            if ($case -eq 'action-invalid') {
+                Assert-True ($log -match 'Select an action from 1 to 6') 'Wizard did not reject an invalid schedule action.'
+            }
+            foreach ($global:WizardFixtureAdmin in @($true, $false)) {
+                $global:WizardParityCase='action-default'; $global:WizardParitySelection='21'
+                $global:WizardCredentials=@{}; $global:WizardRegistrations=@{}; $global:WizardRuns=@{}
+                $script:WizardPromptPhase=0
+                $log=& (Join-Path $wizardDir 'Start-WUGDiscoverySetup.ps1') -SkipWUG -VaultScope CurrentUser -OutputPath $output 6>&1 3>&1 | Out-String
+                $schedule=$global:WizardRegistrations.Certificates; $test=$global:WizardRuns.Certificates
+                Assert-True ($schedule.CertificatesUseWUGDevices -and ($schedule.CertificatesPorts -join ',') -eq '443,9644' -and
+                    $schedule.CertificatesWarningDays -eq 80 -and $schedule.CertificatesCriticalDays -eq 20 -and
+                    $schedule.CertificatesAlertDays -eq 10 -and $schedule.CertificatesConnectTimeoutMs -eq 7000 -and
+                    $test.UseWUGDevices -and ($test.Ports -join ',') -eq '443,9644') "Wizard lost certificate options (admin=$global:WizardFixtureAdmin)."
+            }
+            foreach ($global:WizardFixtureAdmin in @($true, $false)) {
+                $global:WizardParityCase='action-default'; $global:WizardParitySelection='19,20'
+                $global:WizardCredentials=@{}; $global:WizardRegistrations=@{}; $global:WizardRuns=@{}
+                $script:WizardPromptPhase=0; $script:WizardAuthCount=0
+                $log=& (Join-Path $wizardDir 'Start-WUGDiscoverySetup.ps1') -SkipWUG -VaultScope CurrentUser -OutputPath $output 6>&1 3>&1 | Out-String
+                $neighbors=$global:WizardRegistrations.NetworkNeighbors; $redfish=$global:WizardRegistrations.Redfish
+                Assert-True (($neighbors.NetworkNeighborsProtocols -join ',') -eq 'BGP,LLDP' -and
+                    $neighbors.NetworkNeighborsSnmpPort -eq 1161 -and $neighbors.NetworkNeighborsUseSsh -and
+                    $neighbors.NetworkNeighborsSshCredentialName -eq 'Cisco.Ssh' -and
+                    $global:WizardRuns.NetworkNeighbors.SnmpPort -eq 1161 -and
+                    $redfish.RedfishNoDeepWalk -and $redfish.RedfishWalkMaxResources -eq 200 -and
+                    $global:WizardRuns.Redfish.NoDeepWalk) "Wizard lost network options (admin=$global:WizardFixtureAdmin)."
+            }
+            foreach ($global:WizardFixtureAdmin in @($true, $false)) {
+                $global:WizardParityCase='action-default'; $global:WizardParitySelection='22'
+                $global:WizardCredentials=@{}; $global:WizardRegistrations=@{}; $global:WizardRuns=@{}
+                $script:WizardPromptPhase=0
+                $log=& (Join-Path $wizardDir 'Start-WUGDiscoverySetup.ps1') -SkipWUG -VaultScope CurrentUser -OutputPath $output 6>&1 3>&1 | Out-String
+                $linux=$global:WizardRegistrations.Linux; $test=$global:WizardRuns.Linux
+                Assert-True ($linux.LinuxSshCredentialName -eq 'Linux.Custom' -and $linux.LinuxSshPort -eq 2222 -and
+                    $linux.LinuxTimeoutSeconds -eq 120 -and $linux.LinuxDiskWarnPercent -eq 80 -and $linux.LinuxDiskFailPercent -eq 90 -and
+                    $linux.LinuxPatchWarnDays -eq 20 -and $linux.LinuxPatchFailDays -eq 60 -and
+                    ($linux.LinuxAllowedPort -join ',') -eq '22,443' -and $test.SshPort -eq 2222 -and
+                    $global:WizardCredentials.ContainsKey('Linux.Custom')) "Wizard lost Linux options (admin=$global:WizardFixtureAdmin): registration=$($linux | Out-String) test=$($test | Out-String) log=$log"
+            }
+            foreach ($global:WizardFixtureAdmin in @($true, $false)) {
+                $global:WizardParityCase='cloud-options'; $global:WizardParitySelection='1,2'
+                $global:WizardCredentials=@{}; $global:WizardRegistrations=@{}; $global:WizardRuns=@{}
+                $script:WizardPromptPhase=0
+                $log=& (Join-Path $wizardDir 'Start-WUGDiscoverySetup.ps1') -SkipWUG -VaultScope CurrentUser -OutputPath $output 6>&1 3>&1 | Out-String
+                $aws=$global:WizardRegistrations.AWS; $azure=$global:WizardRegistrations.Azure
+                Assert-True ($aws.AWSIncludeCostAndQuota -and $aws.AWSCostReportPath -ceq $global:WizardParityStore -and
+                    $azure.AzureIncludeCostAndQuota -and ($azure.AzureQuotaLocation -join ',') -eq 'eastus,westus' -and
+                    $azure.AzureMetricsTimespan -eq 'PT6H' -and $azure.ContainsKey('AzureMaxPerformanceMonitorsPerDevice') -and
+                    $azure.AzureMaxPerformanceMonitorsPerDevice -eq 0 -and $global:WizardRuns.Azure.MetricsTimespan -eq 'PT6H' -and
+                    $aws.AWSUnitPrice.DiskGBMonth -eq 0 -and $aws.AWSUnitPrice.PublicIPMonth -eq 3.5 -and
+                    $azure.AzureUnitPrice.PublicIPMonth -eq 3.5 -and $global:WizardRuns.Azure.UnitPrice.DiskGBMonth -eq 0) "Wizard lost cloud options (admin=$global:WizardFixtureAdmin): $log"
+            }
+        }
         $global:WizardParitySelection='10'; $global:WizardParityCase=''; $global:WizardFixtureAdmin=$false
         $global:WizardElevationFailure=$true; $global:WizardCredentials=@{}; $global:WizardRegistrations=@{}
         $script:WizardPromptPhase=1
@@ -4243,6 +4808,18 @@ if ($name -eq 'OCI') {
                 $global:WizardRegistrations.Count -eq 0) 'Wizard swallowed a non-terminating direct registration error.'
         }
         finally { Remove-Variable WizardRegistrationFailure -Scope Global }
+        $global:WizardParityCase='action-default'; $global:WizardFixtureAdmin=$false
+        $global:WizardRegistrations=@{}; $script:WizardPromptPhase=1
+        $log=& (Join-Path $wizardDir 'Start-WUGDiscoverySetup.ps1') -SkipWUG -SkipTest -VaultScope CurrentUser -OutputPath $output 6>&1 3>&1 | Out-String
+        Assert-True ($global:WizardRegistrations.GCP.Action -eq 'Dashboard' -and $log -match 'Elevated registration complete') 'Wizard failed same-account CurrentUser elevated registration.'
+        $global:WizardFixtureAdmin=$false; $global:WizardDifferentElevatedUser=$true
+        $global:WizardRegistrations=@{}; $script:WizardPromptPhase=1
+        try {
+            $log=& (Join-Path $wizardDir 'Start-WUGDiscoverySetup.ps1') -SkipWUG -SkipTest -VaultScope CurrentUser -OutputPath $output 6>&1 3>&1 | Out-String
+            Assert-True ($global:WizardRegistrations.Count -eq 0 -and $log -match 'different user' -and
+                $log -notmatch 'Elevated registration complete') 'Wizard registered a CurrentUser vault task under another account.'
+        }
+        finally { Remove-Variable WizardDifferentElevatedUser -Scope Global }
         $oldOciFailure=$env:WUG_WIZARD_OCI_FAIL
         try {
             $env:WUG_WIZARD_OCI_FAIL='true'; $global:WizardParitySelection='17'; $script:WizardPromptPhase=0
@@ -4263,7 +4840,9 @@ if ($name -eq 'OCI') {
             $arguments = @{
                 Mode = $mode; OutputPath = $driftOutput; ConfigDriftProfile = 'generic'
                 ConfigDriftCommand = $expectedCommands; ConfigDriftPolicyPack = @('linux-ssh')
-                ConfigDriftStorePath = $driftStore
+                ConfigDriftStorePath = $driftStore; ConfigDriftSshCredentialName = 'ConfigDrift.Custom'
+                ConfigDriftSshPort = 2222; ConfigDriftTimeoutSeconds = 120
+                ConfigDriftIgnorePattern = @('^ignore[,;]this$'); ConfigDriftUseGolden = $true
             }
             if ($mode -eq 'Provider') { $arguments.Provider = 'ConfigDrift'; $arguments.Target = @('router'); $arguments.Action = 'Dashboard' }
             else { $arguments.RunnerProviders = @('ConfigDrift'); $arguments.ConfigDriftTarget = @('router') }
@@ -4283,14 +4862,340 @@ if ($name -eq 'OCI') {
             Assert-True ($options.Profile -eq 'generic' -and $options.StorePath -ceq $driftStore -and
                 $options.PolicyPack.Count -eq 1 -and $options.PolicyPack[0] -eq 'linux-ssh' -and
                 $options.Command.Count -eq $expectedCommands.Count -and
-                ($options.Command -join "`0") -ceq ($expectedCommands -join "`0")) "ConfigDrift $mode $method changed or omitted options: $($options | ConvertTo-Json -Compress)."
+                ($options.Command -join "`0") -ceq ($expectedCommands -join "`0") -and
+                $options.SshCredentialName -eq 'ConfigDrift.Custom' -and $options.SshPort -eq 2222 -and
+                $options.TimeoutSeconds -eq 120 -and $options.UseGolden -and
+                $options.IgnorePattern.Count -eq 1 -and $options.IgnorePattern[0] -ceq '^ignore[,;]this$') "ConfigDrift $mode $method changed or omitted options: $($options | ConvertTo-Json -Compress)."
         }
     }
     $blocked = $false
     try { & $fixtureScheduler -Mode Runner -RunnerProviders ConfigDrift -ConfigDriftTarget 'router' -ConfigDriftProfile generic -OutputPath $output }
     catch { $blocked = $_.Exception.Message -like '*requires -ConfigDriftCommand*' }
     Assert-True $blocked 'Scheduler accepted a ConfigDrift generic profile without a command.'
+    $blocked = $false
+    try { & $fixtureScheduler -Mode Provider -Provider ConfigDrift -Target 'router' -ConfigDriftIgnorePattern '[' -OutputPath $output }
+    catch { $blocked = $_.Exception.Message -match 'Invalid ConfigDrift ignore regex' }
+    Assert-True $blocked 'Scheduler accepted an invalid ConfigDrift ignore regex.'
     Write-Output 'PASS: ConfigDrift scheduler and runner options'
+
+    foreach ($mode in @('Provider', 'Runner')) {
+        foreach ($method in @('wrapper', 'encoded', 'runnow')) {
+            $groupOutput = Join-Path $fixture "drift-group-$mode-$method"
+            $arguments = @{ Mode=$mode; OutputPath=$groupOutput; ConfigDriftFromWUGGroup="Core; Edge, router's"; WUGServer='wug.example' }
+            if ($mode -eq 'Provider') { $arguments.Provider='ConfigDrift' }
+            else { $arguments.RunnerProviders=@('ConfigDrift') }
+            if ($method -eq 'encoded') { $arguments.UseEncodedCommand=$true }
+            if ($method -eq 'runnow') { $arguments.RunNow=$true }
+            & $fixtureScheduler @arguments
+            if ($method -ne 'runnow') {
+                $stdout=Join-Path $fixture "drift-group-$mode-$method-out.txt"
+                $stderr=Join-Path $fixture "drift-group-$mode-$method-err.txt"
+                $process=Start-Process -FilePath 'powershell.exe' -ArgumentList $global:WUGDiscoveryTestTaskArguments `
+                    -RedirectStandardOutput $stdout -RedirectStandardError $stderr -Wait -PassThru -NoNewWindow
+                if ($process.ExitCode -ne 0) { throw "ConfigDrift group $mode $method failed: $(Get-Content -LiteralPath $stderr -Raw)" }
+            }
+            $files=@(Get-ChildItem -LiteralPath $groupOutput -Filter 'config-options.clixml' -File -Recurse)
+            Assert-True ($files.Count -eq 1) "ConfigDrift group $mode $method did not invoke setup."
+            $options=Import-Clixml -LiteralPath $files[0].FullName
+            Assert-True ($options.FromWUGGroup -ceq "Core; Edge, router's" -and $options.WUGServer -eq 'wug.example' -and
+                -not $options.TargetBound) "ConfigDrift group $mode $method lost targeting or server."
+        }
+    }
+    $blocked=$false
+    try { & $fixtureScheduler -Mode Provider -Provider ConfigDrift -Target router -ConfigDriftFromWUGGroup group -OutputPath $output }
+    catch { $blocked=$true }
+    Assert-True $blocked 'Scheduler accepted both ConfigDrift targets and a WUG group.'
+    Write-Output 'PASS: ConfigDrift WUG-group targeting'
+
+    foreach ($mode in @('Provider', 'Runner')) {
+        foreach ($method in @('wrapper', 'encoded')) {
+            foreach ($kind in @('Update', 'Approve')) {
+                $baselineOutput=Join-Path $fixture "baseline-$mode-$method-$kind"
+                $arguments=@{ Mode=$mode; OutputPath=$baselineOutput; TriggerType='Once' }
+                $arguments["ConfigDrift${kind}Baseline"]=$true
+                if ($mode -eq 'Provider') { $arguments.Provider='ConfigDrift'; $arguments.Target=@('router') }
+                else { $arguments.RunnerProviders=@('ConfigDrift'); $arguments.ConfigDriftTarget=@('router') }
+                if ($method -eq 'encoded') { $arguments.UseEncodedCommand=$true }
+                if ($method -eq 'runnow') { $arguments.RunNow=$true }
+                & $fixtureScheduler @arguments
+                if ($method -ne 'runnow') {
+                    $stdout=Join-Path $fixture "baseline-$mode-$method-$kind-out.txt"
+                    $stderr=Join-Path $fixture "baseline-$mode-$method-$kind-err.txt"
+                    $process=Start-Process -FilePath 'powershell.exe' -ArgumentList $global:WUGDiscoveryTestTaskArguments `
+                        -RedirectStandardOutput $stdout -RedirectStandardError $stderr -Wait -PassThru -NoNewWindow
+                    if ($process.ExitCode -ne 0) { throw "ConfigDrift baseline $mode $method $kind failed: $(Get-Content -LiteralPath $stderr -Raw)" }
+                }
+                $files=@(Get-ChildItem -LiteralPath $baselineOutput -Filter 'config-options.clixml' -File -Recurse)
+                Assert-True ($files.Count -eq 1) "ConfigDrift baseline $mode $method $kind did not invoke setup."
+                $options=Import-Clixml -LiteralPath $files[0].FullName
+                Assert-True ($options."${kind}Baseline" -and -not $options."$(if ($kind -eq 'Update') { 'Approve' } else { 'Update' })Baseline") "ConfigDrift baseline $mode $method $kind lost its explicit action."
+            }
+        }
+    }
+    $blocked=$false
+    try { & $fixtureScheduler -Mode Provider -Provider ConfigDrift -Target router -ConfigDriftUpdateBaseline -TriggerType Hourly -OutputPath $output }
+    catch { $blocked=$true }
+    Assert-True $blocked 'Scheduler accepted a recurring ConfigDrift baseline update.'
+    $blocked=$false
+    try { & $fixtureScheduler -Mode Provider -Provider ConfigDrift -Target router -ConfigDriftApproveBaseline -TriggerType Once -RunNow -OutputPath $output }
+    catch { $blocked=$true }
+    Assert-True $blocked 'Scheduler accepted RunNow for a baseline change that would run again on its trigger.'
+    Write-Output 'PASS: explicitly approved one-time ConfigDrift baseline actions'
+
+    $loadMasterActionStub = $stub.Replace('[string[]]$Target,', '[string[]]$Target,[string]$AuthMethod,[int[]]$WUGRestCredentialId,')
+    [IO.File]::WriteAllText((Join-Path $setupDir 'Setup-LoadMaster-Discovery.ps1'), $loadMasterActionStub)
+    foreach ($case in @(
+        @('Azure', 'MetricsDashboard'), @('Azure', 'TestCredential'), @('CiscoWLC', 'ExportToWUG'), @('Linux', 'Validate'), @('NvidiaSmi', 'Validate'),
+        @('LoadMaster', 'PlanWUGDevices'), @('LoadMaster', 'MatchWUGDevices'), @('LoadMaster', 'ReconcileHealth'))) {
+        foreach ($method in @('wrapper', 'encoded', 'runnow')) {
+            $provider=$case[0]; $action=$case[1]
+            $actionOutput=Join-Path $fixture "special-$provider-$action-$method"
+            $arguments=@{ Mode='Provider'; Provider=$provider; Target=@('host.example'); Action=$action; OutputPath=$actionOutput }
+            if ($action -eq 'ReconcileHealth') { $arguments.AuthMethod='Password'; $arguments.WUGRestCredentialId=@(101) }
+            if ($action -eq 'TestCredential') {
+                $arguments.Target = @('11111111-1111-1111-1111-111111111111')
+                $arguments.ApproveTemporaryCredentialTest = $true
+            }
+            if ($action -eq 'ExportToWUG') { $arguments.ApproveWLCExport = $true }
+            if ($method -eq 'encoded') { $arguments.UseEncodedCommand=$true }
+            if ($method -eq 'runnow') { $arguments.RunNow=$true }
+            & $fixtureScheduler @arguments
+            if ($method -ne 'runnow') {
+                $stdout=Join-Path $fixture "special-$provider-$action-$method-out.txt"
+                $stderr=Join-Path $fixture "special-$provider-$action-$method-err.txt"
+                $process=Start-Process -FilePath 'powershell.exe' -ArgumentList $global:WUGDiscoveryTestTaskArguments `
+                    -RedirectStandardOutput $stdout -RedirectStandardError $stderr -Wait -PassThru -NoNewWindow
+                if ($process.ExitCode -ne 0) { throw "$provider $action $method failed: $(Get-Content -LiteralPath $stderr -Raw)" }
+            }
+            $files=@(Get-ChildItem -LiteralPath $actionOutput -Filter 'action.txt' -File -Recurse)
+            Assert-True ($files.Count -eq 1 -and (Get-Content -LiteralPath $files[0].FullName -Raw).Trim() -eq $action) "$provider $action $method lost the action."
+        }
+    }
+    $blocked=$false
+    try { & $fixtureScheduler -Mode Provider -Provider AWS -Target all -Action Validate -OutputPath $output }
+    catch { $blocked=$true }
+    Assert-True $blocked 'Scheduler accepted a provider-specific action for the wrong provider.'
+    $blocked=$false
+    try { & $fixtureScheduler -Mode Provider -Provider Azure -Target '11111111-1111-1111-1111-111111111111' -Action TestCredential -OutputPath $output }
+    catch { $blocked=$true }
+    Assert-True $blocked 'Scheduler accepted an unapproved recurring credential test.'
+    $blocked=$false
+    try { & $fixtureScheduler -Mode Provider -Provider CiscoWLC -Target 'wlc.example' -Action ExportToWUG -OutputPath $output }
+    catch { $blocked=$true }
+    Assert-True $blocked 'Scheduler accepted an unapproved recurring WLC export.'
+    $blocked=$false
+    try { & $fixtureScheduler -Mode Provider -Provider CiscoWLC -Target 'wlc-a','wlc-b' -Action ExportToWUG -ApproveWLCExport -OutputPath $output }
+    catch { $blocked=$true }
+    Assert-True $blocked 'Scheduler accepted a multi-controller export without separate schedules.'
+    Write-Output 'PASS: provider-specific actions through scheduler paths'
+
+    foreach ($provider in @('MSCluster', 'MSSQL', 'WindowsAttributes', 'WindowsDiskIO')) {
+        foreach ($mode in @('Provider', 'Runner')) {
+            foreach ($method in @('wrapper', 'encoded', 'runnow')) {
+                $windowsOptionsOutput = Join-Path $fixture "windows-options-$provider-$mode-$method"
+                $arguments = @{ Mode = $mode; OutputPath = $windowsOptionsOutput }
+                if ($mode -eq 'Provider') { $arguments.Provider = $provider; $arguments.Target = @('win1') }
+                else { $arguments.RunnerProviders = @($provider); $arguments["${provider}Target"] = @('win1') }
+                switch ($provider) {
+                    'MSCluster' { $arguments.MSClusterCounterClass = @('*CSV*'); $arguments.MSClusterMaxPerfMonitorsPerNode = 0; $arguments.MSClusterIncludeClusterPerformanceCounters = $true }
+                    'MSSQL' { $arguments.MSSQLExcludeDatabase = @('db,one'); $arguments.MSSQLExcludeInstance = @('inst;one'); $arguments.MSSQLIncludeCounter = @('TransactionsPersec'); $arguments.MSSQLIncludeInstanceCounter = @('PageLifeExpectancy') }
+                    'WindowsAttributes' { $arguments.WindowsAttributesIncludeAttribute = @('OSName') }
+                    'WindowsDiskIO' { $arguments.WindowsDiskIODiskType = 'Physical'; $arguments.WindowsDiskIOIncludeCounter = @('DiskReadsPersec'); $arguments.WindowsDiskIOExcludeInstance = @('_Total') }
+                }
+                if ($method -eq 'encoded') { $arguments.UseEncodedCommand = $true }
+                if ($method -eq 'runnow') { $arguments.RunNow = $true }
+                & $fixtureScheduler @arguments
+                if ($method -ne 'runnow') {
+                    $stdout = Join-Path $fixture "windows-options-$provider-$mode-$method-stdout.txt"
+                    $stderr = Join-Path $fixture "windows-options-$provider-$mode-$method-stderr.txt"
+                    $process = Start-Process -FilePath 'powershell.exe' -ArgumentList $global:WUGDiscoveryTestTaskArguments `
+                        -RedirectStandardOutput $stdout -RedirectStandardError $stderr -Wait -PassThru -NoNewWindow
+                    if ($process.ExitCode -ne 0) { throw "$provider $mode $method failed: $(Get-Content -LiteralPath $stderr -Raw)" }
+                }
+                $files = @(Get-ChildItem -LiteralPath $windowsOptionsOutput -Filter 'windows-options.clixml' -File -Recurse)
+                Assert-True ($files.Count -eq 1) "$provider $mode $method did not invoke the setup."
+                $options = Import-Clixml -LiteralPath $files[0].FullName
+                $valid = switch ($provider) {
+                    'MSCluster' { $options.CounterClass.Count -eq 1 -and $options.CounterClass[0] -eq '*CSV*' -and $options.MaxBound -and $options.MaxPerfMonitorsPerNode -eq 0 -and $options.IncludeClusterPerformanceCounters }
+                    'MSSQL' { $options.ExcludeDatabase.Count -eq 1 -and $options.ExcludeDatabase[0] -ceq 'db,one' -and $options.ExcludeInstance[0] -ceq 'inst;one' -and $options.IncludeCounter[0] -eq 'TransactionsPersec' -and $options.IncludeInstanceCounter[0] -eq 'PageLifeExpectancy' }
+                    'WindowsAttributes' { $options.IncludeAttribute.Count -eq 1 -and $options.IncludeAttribute[0] -eq 'OSName' }
+                    'WindowsDiskIO' { $options.DiskType -eq 'Physical' -and $options.IncludeCounter[0] -eq 'DiskReadsPersec' -and $options.ExcludeInstance[0] -eq '_Total' }
+                }
+                Assert-True $valid "$provider $mode $method changed or omitted tuning options: $($options | ConvertTo-Json -Compress)."
+            }
+        }
+    }
+    Write-Output 'PASS: Windows provider tuning through all scheduler paths'
+
+    foreach ($method in @('wrapper', 'encoded', 'runnow')) {
+        $awsRegionOutput = Join-Path $fixture "aws-regions-$method"
+        $arguments = @{
+            Mode = 'Runner'; RunnerProviders = @('AWS')
+            AWSRegion = @('us-east-1', 'eu-west-1'); OutputPath = $awsRegionOutput
+        }
+        if ($method -eq 'encoded') { $arguments.UseEncodedCommand = $true }
+        if ($method -eq 'runnow') { $arguments.RunNow = $true }
+        & $fixtureScheduler @arguments
+        if ($method -ne 'runnow') {
+            $stdout = Join-Path $fixture "aws-regions-$method-stdout.txt"
+            $stderr = Join-Path $fixture "aws-regions-$method-stderr.txt"
+            $process = Start-Process -FilePath 'powershell.exe' -ArgumentList $global:WUGDiscoveryTestTaskArguments `
+                -RedirectStandardOutput $stdout -RedirectStandardError $stderr -Wait -PassThru -NoNewWindow
+            if ($process.ExitCode -ne 0) { throw "AWS $method failed: $(Get-Content -LiteralPath $stderr -Raw)" }
+        }
+        $results = @(Get-ChildItem -LiteralPath $awsRegionOutput -Filter 'result.html' -File -Recurse)
+        Assert-True ($results.Count -eq 1 -and (Get-Content -LiteralPath $results[0].FullName -Raw).Trim() -eq 'us-east-1,eu-west-1') "AWS regions were lost in $method."
+    }
+    $safeDefaultOutput = Join-Path $fixture 'provider-safe-default'
+    & $fixtureScheduler -Mode Provider -Provider F5 -Target 'fixture' -OutputPath $safeDefaultOutput -RunNow
+    Assert-True (@(Get-ChildItem -LiteralPath $safeDefaultOutput -Filter 'result.html' -File -Recurse).Count -eq 1 -and
+        @(Get-ChildItem -LiteralPath $safeDefaultOutput -Filter 'push.txt' -File -Recurse).Count -eq 0) 'Provider scheduler defaulted to a WUG push.'
+    Write-Output 'PASS: AWS runner regions and provider scheduling safety'
+
+    foreach ($provider in @('AWS', 'Azure')) {
+        foreach ($mode in @('Provider', 'Runner')) {
+            foreach ($method in @('wrapper', 'encoded', 'runnow')) {
+                $cloudOutput = Join-Path $fixture "cloud-options-$provider-$mode-$method"
+                $reportPath = Join-Path $fixture "cost;report,$provider.html"
+                $arguments = @{ Mode = $mode; OutputPath = $cloudOutput }
+                if ($mode -eq 'Provider') { $arguments.Provider = $provider; $arguments.Target = @('target'); $arguments.Action = 'Dashboard' }
+                else {
+                    $arguments.RunnerProviders = @($provider)
+                    if ($provider -eq 'Azure') { $arguments.AzureTarget = 'target' }
+                    else { $arguments.AWSRegion = @('us-east-1') }
+                }
+                $arguments["${provider}IncludeCostAndQuota"] = $true
+                $arguments["${provider}CostReportPath"] = $reportPath
+                $arguments["${provider}UnitPrice"] = @{ DiskGBMonth = 0; PublicIPMonth = 3.5 }
+                if ($provider -eq 'Azure') {
+                    $arguments.AzureQuotaLocation = @('eastus', 'westus')
+                    $arguments.AzureMetricsTimespan = 'PT6H'
+                    $arguments.AzureMaxPerformanceMonitorsPerDevice = 0
+                }
+                if ($method -eq 'encoded') { $arguments.UseEncodedCommand = $true }
+                if ($method -eq 'runnow') { $arguments.RunNow = $true }
+                & $fixtureScheduler @arguments
+                if ($method -ne 'runnow') {
+                    $stdout = Join-Path $fixture "cloud-options-$provider-$mode-$method-out.txt"
+                    $stderr = Join-Path $fixture "cloud-options-$provider-$mode-$method-err.txt"
+                    $process = Start-Process -FilePath 'powershell.exe' -ArgumentList $global:WUGDiscoveryTestTaskArguments `
+                        -RedirectStandardOutput $stdout -RedirectStandardError $stderr -Wait -PassThru -NoNewWindow
+                    if ($process.ExitCode -ne 0) { throw "$provider $mode $method failed: $(Get-Content -LiteralPath $stderr -Raw)" }
+                }
+                $optionsFile = @(Get-ChildItem -LiteralPath $cloudOutput -Filter 'cloud-options.clixml' -File -Recurse)
+                Assert-True ($optionsFile.Count -eq 1) "$provider $mode $method did not invoke the setup."
+                $options = Import-Clixml -LiteralPath $optionsFile[0].FullName
+                Assert-True ($options.IncludeCostAndQuota -and $options.CostReportPath -ceq $reportPath) "$provider $mode $method lost cost options."
+                Assert-True ($options.UnitPrice.Count -eq 2 -and $options.UnitPrice.DiskGBMonth -eq 0 -and
+                    $options.UnitPrice.PublicIPMonth -eq 3.5) "$provider $mode $method lost unit prices."
+                if ($provider -eq 'Azure') {
+                    Assert-True (($options.QuotaLocation -join ',') -eq 'eastus,westus' -and $options.MetricsTimespan -eq 'PT6H' -and
+                        $options.MaxPerformanceBound -and $options.MaxPerformanceMonitorsPerDevice -eq 0) "Azure $mode $method lost metrics or quota options."
+                }
+            }
+        }
+    }
+    $blocked = $false
+    try { & $fixtureScheduler -Mode Provider -Provider Azure -Target '11111111-2222-3333-4444-555555555555' `
+        -AzureSubscriptionFilter 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee' -WUGRestCredentialId 101 `
+        -AzureConfirmSubscriptionVisibility -AzureIncludeCostAndQuota -Action PushToWUG -OutputPath $output }
+    catch { $blocked = $_.Exception.Message -like '*cost reporting requires a dashboard*' }
+    Assert-True $blocked 'Azure scheduler accepted cost reporting with a push-only action.'
+    $blocked = $false
+    try { & (Join-Path $testDir 'Invoke-WUGDiscoveryRunner.ps1') -RunAWS $true -AWSCostReportPath 'cost.html' -OutputPath $output }
+    catch { $blocked = $_.Exception.Message -like '*requires -AWSIncludeCostAndQuota*' }
+    Assert-True $blocked 'AWS runner accepted a cost report path without enabling cost reporting.'
+    foreach ($invalidPrice in @(@{ DiskGBMonth = -1 }, @{ Unknown = 1 }, @{ PublicIPMonth = 'NaN' })) {
+        $blocked = $false
+        try { & $fixtureScheduler -Mode Provider -Provider AWS -Target 'all' -AWSIncludeCostAndQuota -AWSUnitPrice $invalidPrice -OutputPath $output }
+        catch { $blocked = $true }
+        Assert-True $blocked 'Scheduler accepted invalid cloud unit prices.'
+    }
+    Write-Output 'PASS: AWS and Azure cost, quota and metrics forwarding'
+
+    foreach ($mode in @('Provider', 'Runner')) {
+        foreach ($method in @('wrapper', 'encoded', 'runnow')) {
+            $certificateOutput = Join-Path $fixture "certificate-$mode-$method"
+            $arguments = @{
+                Mode = $mode; OutputPath = $certificateOutput; CertificatesUseWUGDevices = $true
+                CertificatesPorts = @(443, 9644); CertificatesConnectTimeoutMs = 7000
+                CertificatesWarningDays = 80; CertificatesCriticalDays = 20; CertificatesAlertDays = 10
+            }
+            if ($mode -eq 'Provider') { $arguments.Provider = 'Certificates'; $arguments.Action = 'Dashboard' }
+            else { $arguments.RunnerProviders = @('Certificates') }
+            if ($method -eq 'encoded') { $arguments.UseEncodedCommand = $true }
+            if ($method -eq 'runnow') { $arguments.RunNow = $true }
+            & $fixtureScheduler @arguments
+            if ($method -ne 'runnow') {
+                $stdout = Join-Path $fixture "certificate-$mode-$method-stdout.txt"
+                $stderr = Join-Path $fixture "certificate-$mode-$method-stderr.txt"
+                $process = Start-Process -FilePath 'powershell.exe' -ArgumentList $global:WUGDiscoveryTestTaskArguments `
+                    -RedirectStandardOutput $stdout -RedirectStandardError $stderr -Wait -PassThru -NoNewWindow
+                if ($process.ExitCode -ne 0) { throw "Certificate $mode $method failed: $(Get-Content -LiteralPath $stderr -Raw)" }
+            }
+            $optionsFile = @(Get-ChildItem -LiteralPath $certificateOutput -Filter 'certificate-options.clixml' -File -Recurse)
+            Assert-True ($optionsFile.Count -eq 1) "Certificate $mode $method did not invoke the setup."
+            $options = Import-Clixml -LiteralPath $optionsFile[0].FullName
+            Assert-True ($options.UseWUGDevices -and ($options.Ports -join ',') -eq '443,9644' -and
+                $options.ConnectTimeoutMs -eq 7000 -and $options.WarningDays -eq 80 -and
+                $options.CriticalDays -eq 20 -and $options.AlertDays -eq 10) "Certificate $mode $method lost options."
+        }
+    }
+    $blocked = $false
+    try { & $fixtureScheduler -Mode Provider -Provider Certificates -Target 'example' -CertificatesUseWUGDevices -OutputPath $output }
+    catch { $blocked = $_.Exception.Message -like '*either explicit certificate targets*' }
+    Assert-True $blocked 'Scheduler accepted both certificate target sources.'
+    Write-Output 'PASS: certificate options across provider and runner scheduling'
+
+    foreach ($provider in @('NetworkNeighbors', 'Redfish', 'Linux')) {
+        foreach ($mode in @('Provider', 'Runner')) {
+            foreach ($method in @('wrapper', 'encoded', 'runnow')) {
+                $networkOutput = Join-Path $fixture "network-$provider-$mode-$method"
+                $arguments = @{ Mode = $mode; OutputPath = $networkOutput }
+                if ($mode -eq 'Provider') { $arguments.Provider = $provider; $arguments.Target = @('target'); $arguments.Action = 'Dashboard' }
+                else { $arguments.RunnerProviders = @($provider); $arguments["${provider}Target"] = @('target') }
+                if ($provider -eq 'NetworkNeighbors') {
+                    $arguments.NetworkNeighborsProtocols = @('BGP', 'LLDP')
+                    $arguments.NetworkNeighborsSnmpPort = 1161
+                    $arguments.NetworkNeighborsUseSsh = $true
+                    $arguments.NetworkNeighborsSshCredentialName = 'Cisco.Ssh'
+                }
+                elseif ($provider -eq 'Redfish') { $arguments.RedfishNoDeepWalk = $true; $arguments.RedfishWalkMaxResources = 200 }
+                else {
+                    $arguments.LinuxSshCredentialName = 'Linux.Custom'
+                    $arguments.LinuxSshPort = 2222; $arguments.LinuxTimeoutSeconds = 120
+                    $arguments.LinuxDiskWarnPercent = 80; $arguments.LinuxDiskFailPercent = 90
+                    $arguments.LinuxPatchWarnDays = 20; $arguments.LinuxPatchFailDays = 60
+                    $arguments.LinuxAllowedPort = @(22, 443)
+                }
+                if ($method -eq 'encoded') { $arguments.UseEncodedCommand = $true }
+                if ($method -eq 'runnow') { $arguments.RunNow = $true }
+                & $fixtureScheduler @arguments
+                if ($method -ne 'runnow') {
+                    $stdout = Join-Path $fixture "network-$provider-$mode-$method-out.txt"
+                    $stderr = Join-Path $fixture "network-$provider-$mode-$method-err.txt"
+                    $process = Start-Process -FilePath 'powershell.exe' -ArgumentList $global:WUGDiscoveryTestTaskArguments `
+                        -RedirectStandardOutput $stdout -RedirectStandardError $stderr -Wait -PassThru -NoNewWindow
+                    if ($process.ExitCode -ne 0) { throw "$provider $mode $method failed: $(Get-Content -LiteralPath $stderr -Raw)" }
+                }
+                $optionsFile = @(Get-ChildItem -LiteralPath $networkOutput -Filter 'network-options.clixml' -File -Recurse)
+                Assert-True ($optionsFile.Count -eq 1) "$provider $mode $method did not invoke the setup."
+                $options = Import-Clixml -LiteralPath $optionsFile[0].FullName
+                if ($provider -eq 'NetworkNeighbors') {
+                    Assert-True (($options.Protocols -join ',') -eq 'BGP,LLDP' -and $options.SnmpPort -eq 1161 -and
+                        $options.UseSsh -and $options.SshCredentialName -eq 'Cisco.Ssh') "$provider $mode $method lost options."
+                }
+                elseif ($provider -eq 'Redfish') { Assert-True ($options.NoDeepWalk -and $options.WalkMaxResources -eq 200) "$provider $mode $method lost options." }
+                else {
+                    Assert-True ($options.SshCredentialName -eq 'Linux.Custom' -and $options.SshPort -eq 2222 -and
+                        $options.TimeoutSeconds -eq 120 -and $options.DiskWarnPercent -eq 80 -and $options.DiskFailPercent -eq 90 -and
+                        $options.PatchWarnDays -eq 20 -and $options.PatchFailDays -eq 60 -and
+                        ($options.AllowedPort -join ',') -eq '22,443') "$provider $mode $method lost options."
+                }
+            }
+        }
+    }
+    Write-Output 'PASS: neighbor, Redfish and Linux options across provider and runner scheduling'
 
     foreach ($skip in @($false, $true)) {
         $hypervisorOutput = Join-Path $fixture "hypervisor-report-$skip"
@@ -4645,6 +5550,10 @@ function Get-Module {
 function Resolve-DiscoveryCredential {
     param($ProviderLabel, $CredType, $Name, [switch]$NonInteractive)
     $script:fixtureVault = $Name
+    if ($Name -like 'LoadMaster.*') {
+        if ($CredType -eq 'BearerToken') { return "fixture-token-$Name" }
+        return [PSCredential]::new("fixture-user-$Name", (ConvertTo-SecureString 'fixture-password' -AsPlainText -Force))
+    }
     if ($CredType -eq 'BearerToken') { return 'fixture-token' }
     return [PSCredential]::new('fixture-user', (ConvertTo-SecureString 'fixture-password' -AsPlainText -Force))
 }
@@ -4653,15 +5562,16 @@ function Invoke-Discovery {
     if ($Target -eq 'failed') { throw 'Fixture discovery failure' }
     $expectedSuffix = if ($ProviderName -eq 'LoadMaster' -and $Credential.ApiKey) { 'ApiKey' } elseif ($ProviderName -eq 'Proxmox') { 'Token' } else { 'Credential' }
     $expectedVault = if ($ProviderName -eq 'Bigleaf') { 'Bigleaf.Credential' } else { "$ProviderName.$Target.$expectedSuffix" }
-    if ($script:fixtureVault -ne $expectedVault) { throw "Wrong vault name: $script:fixtureVault" }
+    if ($ProviderName -ne 'LoadMaster' -and $script:fixtureVault -ne $expectedVault) { throw "Wrong vault name: $script:fixtureVault" }
     if ($ProviderName -eq 'Nutanix' -and ($Credential.Username -ne 'fixture-user' -or $Credential.Password -ne 'fixture-password')) { throw 'Nutanix credential not forwarded' }
-    if ($ProviderName -eq 'LoadMaster' -and $Credential.ApiKey -and $Credential.ApiKey -ne 'fixture-token') { throw 'LoadMaster token not forwarded' }
-    if ($ProviderName -eq 'LoadMaster' -and -not $Credential.ApiKey -and ($Credential.UserName -ne 'fixture-user' -or $Credential.Password -isnot [securestring])) { throw 'LoadMaster password credential not forwarded' }
+    if ($ProviderName -eq 'LoadMaster' -and $Credential.ApiKey -and $Credential.ApiKey -ne "fixture-token-$expectedVault") { throw 'LoadMaster token not forwarded' }
+    if ($ProviderName -eq 'LoadMaster' -and -not $Credential.ApiKey -and ($Credential.UserName -ne "fixture-user-$expectedVault" -or $Credential.Password -isnot [securestring])) { throw 'LoadMaster password credential not forwarded' }
     if ($ProviderName -eq 'LoadMaster') { Set-Content -LiteralPath (Join-Path $OutputPath 'lm-port.txt') -Value $ApiPort }
     if ($ProviderName -eq 'Proxmox' -and $Credential.ApiToken -ne 'fixture-token') { throw 'Proxmox token not forwarded' }
     if ($ProviderName -in @('Bigleaf','HyperV','VMware') -and $Credential.PSCredential.UserName -ne 'fixture-user') { throw 'Host credential not forwarded' }
-    return [pscustomobject]@{ DeviceName=$Target; DeviceIP=$Target; ProviderName=$ProviderName; Name='Monitor'; ItemType='ActiveMonitor'; MonitorType='test'; UniqueKey="${ProviderName}:${Target}"; Tags=@(); MonitorParams=@{} }
+    return [pscustomobject]@{ DeviceName=$Target; DeviceIP=$Target; ProviderName=$ProviderName; Name="Monitor-$Target"; ItemType='ActiveMonitor'; MonitorType='test'; UniqueKey="${ProviderName}:${Target}"; Tags=@(); MonitorParams=@{}; Attributes=@{ 'LoadMaster.DeviceType'='Appliance'; 'LoadMaster.ApiHost'="$Target"; 'LoadMaster.Hostname'="$Target" } }
 }
+function Export-DiscoveryRunnerPlan { param($Plan, $Path) Export-Clixml -InputObject @($Plan) -LiteralPath $Path }
 '@
     [IO.File]::AppendAllText((Join-Path $setupDir 'DiscoveryHelpers.ps1'), "`n$directFixture")
     foreach ($provider in @('Bigleaf', 'HyperV', 'LoadMaster', 'Nutanix', 'Proxmox', 'VMware')) {
@@ -4677,13 +5587,15 @@ function Export-HypervDiscoveryDashboardHtml {
     [IO.File]::AppendAllText((Join-Path $setupDir 'DiscoveryProvider-LoadMaster.ps1'), @'
 
 function Export-LoadMasterDashboardHtml {
-    param($LMHost, $LMPort, $ApiKey, $Credential, $OutputPath, $Title)
+    param($LMHost, $LMPort, $ApiKey, $Credential, $OutputPath, $Title, [switch]$IgnoreCertErrors)
     if (-not (Get-Command -Name 'Export-DynamicDashboardHtml' -ErrorAction SilentlyContinue)) { throw 'Shared dashboard generator was not loaded' }
-    if ($LMHost -ne 'lb.example' -or $LMPort -notin @(443, 10443) -or
-        ($ApiKey -ne 'fixture-token' -and $Credential.UserName -ne 'fixture-user')) { throw 'Incorrect LoadMaster dashboard settings' }
+    if ($LMHost -notin @('lb.example', 'lb2.example') -or $LMPort -notin @(443, 10443) -or
+        ($ApiKey -ne "fixture-token-LoadMaster.$LMHost.ApiKey" -and $Credential.UserName -ne "fixture-user-LoadMaster.$LMHost.Credential")) { throw 'Incorrect LoadMaster dashboard settings' }
     Set-Content -LiteralPath $OutputPath -Value $LMPort
+    Set-Content -LiteralPath "$OutputPath.host" -Value $LMHost
 }
 '@)
+    Microsoft.PowerShell.Management\Copy-Item -LiteralPath (Join-Path $discovery 'Setup-LoadMaster-Discovery.ps1') -Destination (Join-Path $setupDir 'Setup-LoadMaster-Discovery.ps1') -Force
     $reportsDir = Join-Path (Join-Path $fixture 'helpers') 'reports'
     $null = New-Item -ItemType Directory -Path $reportsDir -Force
     [IO.File]::WriteAllText((Join-Path $reportsDir 'Export-DynamicDashboardHtml.ps1'), @'
@@ -4710,13 +5622,17 @@ function Export-DynamicDashboardHtml {
     }
     $directCollisionOutput = Join-Path $fixture 'direct-provider-collision'
     & {
-        function Get-Date { [datetime]'2030-01-02T03:04:05' }
+        function Get-Date {
+            param($Format)
+            $date = [datetime]'2030-01-02T03:04:05'
+            if ($Format) { return $date.ToString($Format) }
+            return $date
+        }
         foreach ($run in 1, 2) {
             & $runnerScript -RunLoadMaster $true -LoadMasterTarget 'lb.example' -OutputPath $directCollisionOutput -NonInteractive -SkipDashboard
         }
     }
-    Assert-True (@(Get-ChildItem -LiteralPath $directCollisionOutput -Filter 'LoadMaster-plan-*.json' -File).Count -eq 2 -and
-        @(Get-ChildItem -LiteralPath $directCollisionOutput -Filter 'LoadMaster-plan-*.csv' -File).Count -eq 2) 'Same-second direct-provider plans overwrote each other.'
+    Assert-True (@(Get-ChildItem -LiteralPath $directCollisionOutput -Filter 'monitor-plan.clixml' -File -Recurse).Count -eq 2) 'Same-second LoadMaster runner plans overwrote each other.'
     $directRunNow = Join-Path $fixture 'direct-provider-run-now'
     & $fixtureScheduler -Mode Runner -RunnerProviders HyperV,LoadMaster,Nutanix -HyperVTarget 'hyperv.example' -LoadMasterTarget 'lb.example' -NutanixTarget 'nx.example' `
         -OutputPath $directRunNow -RunNow
@@ -4725,10 +5641,10 @@ function Export-DynamicDashboardHtml {
     Assert-True ($directRunNowRows.Count -eq 3 -and @($directRunNowRows | Where-Object { $_.DeviceIP -eq 'nx.example' }).Count -eq 1) 'RunNow omitted direct-provider targets.'
     $passwordOutput = Join-Path $fixture 'loadmaster-password-runner'
     & $runnerScript -RunLoadMaster $true -LoadMasterTarget 'lb.example' -LoadMasterAuthMethod Password -OutputPath $passwordOutput -NonInteractive
-    Assert-True (@(Get-ChildItem -LiteralPath $passwordOutput -Filter 'LoadMaster-Dashboard.html' -File).Count -eq 1) 'Password runner omitted the LoadMaster dashboard.'
+    Assert-True (@(Get-ChildItem -LiteralPath $passwordOutput -Filter 'LoadMaster-Dashboard.html' -File -Recurse).Count -eq 1) 'Password runner omitted the LoadMaster dashboard.'
     $passwordRunNow = Join-Path $fixture 'loadmaster-password-run-now'
     & $fixtureScheduler -Mode Runner -RunnerProviders LoadMaster -LoadMasterTarget 'lb.example' -LoadMasterAuthMethod Password -OutputPath $passwordRunNow -RunNow
-    Assert-True (@(Get-ChildItem -LiteralPath $passwordRunNow -Filter 'LoadMaster-Dashboard.html' -File).Count -eq 1) 'Scheduled RunNow omitted the password-authenticated LoadMaster dashboard.'
+    Assert-True (@(Get-ChildItem -LiteralPath $passwordRunNow -Filter 'LoadMaster-Dashboard.html' -File -Recurse).Count -eq 1) 'Scheduled RunNow omitted the password-authenticated LoadMaster dashboard.'
     foreach ($method in @('wrapper', 'encoded', 'runnow')) {
         $lmOutput = Join-Path $fixture "loadmaster-port-$method"
         $arguments = @{ Mode = 'Runner'; RunnerProviders = @('LoadMaster'); LoadMasterTarget = 'lb.example'; LoadMasterApiPort = 10443; OutputPath = $lmOutput }
@@ -4742,10 +5658,46 @@ function Export-DynamicDashboardHtml {
                 -RedirectStandardOutput $stdout -RedirectStandardError $stderr -Wait -PassThru -NoNewWindow
             if ($process.ExitCode -ne 0) { throw "LoadMaster port fixture $method failed: $(Get-Content -LiteralPath $stderr -Raw)" }
         }
-        $dash = @(Get-ChildItem -LiteralPath $lmOutput -Filter 'LoadMaster-Dashboard.html' -File)
+        $dash = @(Get-ChildItem -LiteralPath $lmOutput -Filter 'LoadMaster-Dashboard.html' -File -Recurse)
+        $portFile = @(Get-ChildItem -LiteralPath $lmOutput -Filter 'lm-port.txt' -File -Recurse)
         Assert-True ($dash.Count -eq 1 -and (Get-Content -LiteralPath $dash[0].FullName -Raw).Trim() -eq '10443' -and
-            (Get-Content -LiteralPath (Join-Path $lmOutput 'lm-port.txt') -Raw).Trim() -eq '10443') "LoadMaster $method lost its custom API port."
+            $portFile.Count -eq 1 -and (Get-Content -LiteralPath $portFile[0].FullName -Raw).Trim() -eq '10443') "LoadMaster $method lost its custom API port."
     }
+    foreach ($auth in @('ApiKey', 'Password')) {
+        $multiOutput = Join-Path $fixture "loadmaster-multi-$auth"
+        & (Join-Path $setupDir 'Setup-LoadMaster-Discovery.ps1') -Target @('lb.example', 'lb2.example') `
+            -AuthMethod $auth -Action Dashboard -OutputPath $multiOutput -SkipDashboardDeployment -NonInteractive
+        $dashboards = @(Get-ChildItem -LiteralPath $multiOutput -Filter 'LoadMaster-Dashboard-*.html' -File)
+        $hosts = @($dashboards | ForEach-Object { (Get-Content -LiteralPath "$($_.FullName).host" -Raw).Trim() })
+        Assert-True ($dashboards.Count -eq 2 -and $hosts -contains 'lb.example' -and $hosts -contains 'lb2.example') "LoadMaster standalone $auth lost a dashboard or host."
+        $reverseOutput = Join-Path $fixture "loadmaster-multi-reversed-$auth"
+        & (Join-Path $setupDir 'Setup-LoadMaster-Discovery.ps1') -Target @('lb2.example', 'lb.example') `
+            -AuthMethod $auth -Action Dashboard -OutputPath $reverseOutput -SkipDashboardDeployment -NonInteractive
+        $reverseNames = @(Get-ChildItem -LiteralPath $reverseOutput -Filter 'LoadMaster-Dashboard-*.html' -File | Select-Object -ExpandProperty Name | Sort-Object)
+        Assert-True ((@($dashboards.Name | Sort-Object) -join ',') -eq ($reverseNames -join ',')) 'LoadMaster dashboard names changed with target order.'
+    }
+    foreach ($method in @('wrapper', 'encoded', 'runnow')) {
+        $multiOutput = Join-Path $fixture "loadmaster-multi-runner-$method"
+        $arguments = @{ Mode = 'Runner'; RunnerProviders = @('LoadMaster'); LoadMasterTarget = @('lb.example', 'lb2.example'); OutputPath = $multiOutput }
+        if ($method -eq 'encoded') { $arguments.UseEncodedCommand = $true }
+        if ($method -eq 'runnow') { $arguments.RunNow = $true }
+        & $fixtureScheduler @arguments
+        if ($method -ne 'runnow') {
+            $stdout = Join-Path $fixture "lm-multi-$method-out.txt"
+            $stderr = Join-Path $fixture "lm-multi-$method-err.txt"
+            $process = Start-Process -FilePath 'powershell.exe' -ArgumentList $global:WUGDiscoveryTestTaskArguments `
+                -RedirectStandardOutput $stdout -RedirectStandardError $stderr -Wait -PassThru -NoNewWindow
+            if ($process.ExitCode -ne 0) { throw "LoadMaster multi-host $method failed: $(Get-Content -LiteralPath $stderr -Raw)" }
+        }
+        $dashboards = @(Get-ChildItem -LiteralPath $multiOutput -Filter 'LoadMaster-Dashboard-*.html' -File -Recurse)
+        $hosts = @($dashboards | ForEach-Object { (Get-Content -LiteralPath "$($_.FullName).host" -Raw).Trim() })
+        Assert-True ($dashboards.Count -eq 2 -and $hosts -contains 'lb.example' -and $hosts -contains 'lb2.example') "LoadMaster multi-host $method lost a dashboard."
+    }
+    $blocked = $false
+    try { & $fixtureScheduler -Mode Runner -RunnerProviders LoadMaster -LoadMasterTarget @('lb.example', 'lb2.example') -LoadMasterAuthMethod Password -LoadMasterWUGRestCredentialId 101 -PushToWUG -OutputPath $output }
+    catch { $blocked = $_.Exception.Message -like '*LoadMaster runner push requires*' }
+    Assert-True $blocked 'LoadMaster runner accepted a multi-host push with one credential ID.'
+    Write-Output 'PASS: LoadMaster multi-host reporting, credentials and push safeguards'
     [IO.File]::WriteAllText((Join-Path $setupDir 'Setup-LoadMaster-Discovery.ps1'), @'
 [CmdletBinding()]
 param([string[]]$Target, $Action, $OutputPath, $PlanOutputPath, $ApiPort, $AuthMethod, [int[]]$WUGRestCredentialId, [switch]$RequireCompletePush, [switch]$NonInteractive, $WUGServer)
@@ -5208,8 +6160,8 @@ finally {
 # SIG # Begin signature block
 # MIImYwYJKoZIhvcNAQcCoIImVDCCJlACAQExCzAJBgUrDgMCGgUAMGkGCisGAQQB
 # gjcCAQSgWzBZMDQGCisGAQQBgjcCAR4wJgIDAQAABBAfzDtgWUsITrck0sYpfvNR
-# AgEAAgEAAgEAAgEAAgEAMCEwCQYFKw4DAhoFAAQUrIKrEkoBaIqTIslCEmZh+tV9
-# 2wyggh+aMIIFjTCCBHWgAwIBAgIQDpsYjvnQLefv21DiCEAYWjANBgkqhkiG9w0B
+# AgEAAgEAAgEAAgEAAgEAMCEwCQYFKw4DAhoFAAQU2sJdN1FzZxw0fFD/77LM5ttA
+# pTWggh+aMIIFjTCCBHWgAwIBAgIQDpsYjvnQLefv21DiCEAYWjANBgkqhkiG9w0B
 # AQwFADBlMQswCQYDVQQGEwJVUzEVMBMGA1UEChMMRGlnaUNlcnQgSW5jMRkwFwYD
 # VQQLExB3d3cuZGlnaWNlcnQuY29tMSQwIgYDVQQDExtEaWdpQ2VydCBBc3N1cmVk
 # IElEIFJvb3QgQ0EwHhcNMjIwODAxMDAwMDAwWhcNMzExMTA5MjM1OTU5WjBiMQsw
@@ -5382,33 +6334,33 @@ finally {
 # IlNlY3RpZ28gUHVibGljIENvZGUgU2lnbmluZyBDQSBSMzYCEAec4OTRFH+FzTlz
 # z3YtN+swCQYFKw4DAhoFAKB4MBgGCisGAQQBgjcCAQwxCjAIoAKAAKECgAAwGQYJ
 # KoZIhvcNAQkDMQwGCisGAQQBgjcCAQQwHAYKKwYBBAGCNwIBCzEOMAwGCisGAQQB
-# gjcCARUwIwYJKoZIhvcNAQkEMRYEFPhabvaFBXn7n25eDhD7GOu5n+r+MA0GCSqG
-# SIb3DQEBAQUABIICAHpSaATlEq4UcoqPqZ4B6oI4OgZ8T9l7BqZrvRaZZOETmsyV
-# +HdxLzI87swsoTfoDm9daw6Ao40TD9OWjIWxQ0HapUP28Rp98Lr8+LmoBFD3Guph
-# CAjXziLh5YBONS9+zuIMu9eGe21gqDBnzkOB/H80ulBICzyZv9bu5tFMoQZs2Vw3
-# /w5UmcrMccpQ+DYvbYalURS9i5RA6CwE5mKJnU3EMkUJVIi+WPaI0h3KumYvZeF7
-# Tl98YsZl2p9FjK+lM5J4l7Yd3ezA89gZcAkrDnfVdSAScFckZhV9p3tPzOZ5wdUY
-# HLYNFSVjBFdVQWpdS97pQu7tT+5khAD7MteYrB7M5bOu0e3FNhCGCQzCNy1aN18c
-# s3xengYp9MDbWQtsAlFCYFmVdESq0X2TA1xLhfbiZd45Hsw0ezZYHRgV3mghzfJe
-# 63iWXWiZ7H1Tc9KjO0HX/fof0Z9VW7RwycRCj9O0QTKXnL2qHKHJTEuxeg54P3CB
-# 1rGBSDTGZE40EoRreFy/rnwCt6Avl5qzU/L3OBSF2eJxehrx0DdLFJaNg71LUdBm
-# sjpqiwgOvtf2HvlV402IgpS6b/nFcv7tDFjLs/S5UuEQ/Rv7PdwzpwXgNI7J6V8J
-# wXJpqvohpcWwderCjWAxMBeNSdVJXIiXEI6Oc1YUiIX4nxgsnMjw0g5K0vzZoYID
+# gjcCARUwIwYJKoZIhvcNAQkEMRYEFIWb/yqeMW4E3kinkJB9dMu01CUlMA0GCSqG
+# SIb3DQEBAQUABIICACpWTcHZmR0zJT3AghiqpBse0/QjpcmavszaK42602oo2T6y
+# VYUWr/pkWXB+TxMoLlS3GhohIQ5X6uzBP22BrWwGNfytsapEi/1dqbHn/9150jg+
+# OLiEeG/NmpWTMaVfD1UDrDFczPxxLkZmczItAvJpPI9Kj6wBtz7cGSlY+7JH87qP
+# F8pJ8x0P/5cVBAH3wJuPBHc9pInh5NxgphQ2/o3iRh2TWxR7U4Kdf5NykL7Iojfg
+# AObX1CLdFErqtaKkcuw+v6fl9HTCmI9Sqkw3/Oz7QFEqMfDxyoTz67vx+DUbtaKn
+# SzSnez8Df8pphr3yVOMASN/Zqug7ARhUnZwkDNByjqTUlJINNZN5obPI799wCy+z
+# hKboA4r6WBk888+CBNij4p20YYMqqZEqVVM+ByKG8og+rRZhRqmOjxO9718vX3D9
+# 0gqHqhwYILjmnCzzN9mpFMc4VeNvOCaFT/nze0eNuvsrJQi4OJdXlzY7LtO7GEiP
+# 2HUPGBdOx5+ffZ4Tem4c6ps4qU8UyyRmEjBzG/Crf/CuTPxreWT8Wha1SPeB2Bkk
+# Tp+6TGz07Gd2LP6PxIGLTKLJL5p6Mf7xBQOVMM5RlGuMUIGwDvlTrlXKisN9vjyU
+# iPvfoYp2B7E2XoBrBDhY6b/jJsbnb29srEsBHiAYlaXjqTKjXiRnq4VXxwYQoYID
 # JjCCAyIGCSqGSIb3DQEJBjGCAxMwggMPAgEBMH0waTELMAkGA1UEBhMCVVMxFzAV
 # BgNVBAoTDkRpZ2lDZXJ0LCBJbmMuMUEwPwYDVQQDEzhEaWdpQ2VydCBUcnVzdGVk
 # IEc0IFRpbWVTdGFtcGluZyBSU0E0MDk2IFNIQTI1NiAyMDI1IENBMQIQCE/cM09+
 # RU7bww+P+ZIYNTANBglghkgBZQMEAgEFAKBpMBgGCSqGSIb3DQEJAzELBgkqhkiG
-# 9w0BBwEwHAYJKoZIhvcNAQkFMQ8XDTI2MTIwMjIyMzAxMlowLwYJKoZIhvcNAQkE
-# MSIEILAi9qSqy9+d8JQL8K7ZceDGQ9NwbQmWAnLG6N5fE2JCMA0GCSqGSIb3DQEB
-# AQUABIICAAW2LkBjnE4RYKQbgsgdW2W+D3nvAvdzl+X4lS/MKJYFf0TF3hO697rK
-# O0dG/2YWlVFzKAjoEZO3CX4v3fXLozI0OKkHut/OtkKhSRKdBftcA7vua/Z/R6dQ
-# WRwZutZwCHUtT77eZcL1tzQhmeWHBTSngAlt0u2KhXhWPTLpJZdiY29KzQmUwVny
-# KugLOGybRYO5ezaxJM9Ut9rnzFWWEsMd2jF6V7JKqit3Di416X0J/DKISnBRIskh
-# Ef8kjPHCXVQzZdyLSBfgII8ULyd7RDOR1GNMjQ7mgYQzJMA2JZ83MYBrxJ4BUNnX
-# AQmuVAfho1qcBFzuNOpB8zXV0MqaMJMurMQscCC2dNnLjwuTmETdx3DPJFDURvgB
-# lZqSgNjZEIsEkegczVGd9od3eYVUe4Hl2zAUJl4e+fBbItpRx/XZegw8FklLycuN
-# K3T4u/1H63tK6f9G5sxqCqbCvjKxDO+50ofIauGaT7CsGJL2tBFLGsCb48ApPeJz
-# WDKxjgslOt862tzl/9Nj28Y3xPQDEZs6YkKPkoNS6ZAXYkVArzpC/L0CLWbsvzDk
-# 0DAcWVzlCASKQkN8MuwbX8oWdJvcsNkH+IsrPWDCKuRHnF1F/dV4ZQQzI6SZs+dJ
-# SBvYHd/0ccfjcZodXf6gy/4f5ac/ucFYwDyrjOKXMbtf3lmybjIk
+# 9w0BBwEwHAYJKoZIhvcNAQkFMQ8XDTI2MTIxMjAwMTQyOVowLwYJKoZIhvcNAQkE
+# MSIEII4n3v8jqSbX2SKJl8/eJzn5xxH0/bidLB+EgY2S92WiMA0GCSqGSIb3DQEB
+# AQUABIICAIZf0YcQv4wa3Jg3Zx7arpfwQZ6E3byUU4ADQPwX425Nc4QGr8bqJcyu
+# sMumnyPWd/gapaYI3ahgQJDKoPuXorOeqzvW6Hb3/056Zna7gF2d2SPyDVB/JKdn
+# t50PJZ5T8niOJja8JNTCrGmQ+cu8xlzlBgAiDV7I5n7sAO1nP/WNcw7+Xx9FCCKB
+# 9ECx1hy4WkzvQNcYJeizi7KAVfoTz3dg6R8SJFCGA6ha4dwR1VkMYVY+8bjZTylo
+# 1eK8pFl1vylZifiA40ijP06WN9hh5SS/1FxGrvrxzAXZp4XnTwQMQJ29MsehQ5PA
+# 9rAUj02LHosWs6dR+n0nKlk9w+SsigtGKPAIVCVo0JS/3bmItbZrv62APnioIrVh
+# NQPFj+oCmxq8bCHaCaebK+eiGxo847mtUONgi8PGzwu2F+8zH0erps7nKhToDNvy
+# q0Lh6GkqbrBJlbkqgC3wO5CPOA2MUWwWzV3FmJxzjHV/C7+lKHMs8000aBHotCyj
+# EoOHk6guRYf16gDtj8SZ+1VgsMpbZl4qNmSs8keoObHhkdDxaHd1rO7Bb5xG1M+M
+# 6w7lR+UMhWl2gBvUpWfhu/vNQjaaGnLE3LDXqAKC0+ZoTLsVlpAaZgjSep9mV0dq
+# qTLr/TOprYchIUHpOr+truQCifDSWOQ/DqVjzb06sXEQBONgUx1o
 # SIG # End signature block

@@ -123,6 +123,11 @@ if ($ScriptArgs) {
                     $json = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($val))
                     $decoded = ConvertFrom-Json -InputObject ('{"value":' + $json + '}') -ErrorAction Stop
                     $splat[$key] = $decoded.value
+                    if ($key -in @('UnitPrice', 'AWSUnitPrice', 'AzureUnitPrice') -and $decoded.value -is [PSCustomObject]) {
+                        $rates = @{}
+                        foreach ($property in $decoded.value.PSObject.Properties) { $rates[$property.Name] = $property.Value }
+                        $splat[$key] = $rates
+                    }
                 }
                 catch { throw "Invalid encoded script argument '$key': $($_.Exception.Message)" }
             }
@@ -177,8 +182,8 @@ exit $exitCode
 # SIG # Begin signature block
 # MIImiAYJKoZIhvcNAQcCoIImeTCCJnUCAQExDzANBglghkgBZQMEAgEFADB5Bgor
 # BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCAa0jdvzDxGYkEu
-# bupN1aQ2U9E+904eH+Ch7PFMrjCfE6CCH5owggWNMIIEdaADAgECAhAOmxiO+dAt
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCBC2k/f3lVMOQkX
+# 3S6JbKmNbmdKrnIA8p1hDqK63J+gs6CCH5owggWNMIIEdaADAgECAhAOmxiO+dAt
 # 5+/bUOIIQBhaMA0GCSqGSIb3DQEBDAUAMGUxCzAJBgNVBAYTAlVTMRUwEwYDVQQK
 # EwxEaWdpQ2VydCBJbmMxGTAXBgNVBAsTEHd3dy5kaWdpY2VydC5jb20xJDAiBgNV
 # BAMTG0RpZ2lDZXJ0IEFzc3VyZWQgSUQgUm9vdCBDQTAeFw0yMjA4MDEwMDAwMDBa
@@ -351,34 +356,34 @@ exit $exitCode
 # Z28gTGltaXRlZDErMCkGA1UEAxMiU2VjdGlnbyBQdWJsaWMgQ29kZSBTaWduaW5n
 # IENBIFIzNgIQB5zg5NEUf4XNOXPPdi036zANBglghkgBZQMEAgEFAKCBhDAYBgor
 # BgEEAYI3AgEMMQowCKACgAChAoAAMBkGCSqGSIb3DQEJAzEMBgorBgEEAYI3AgEE
-# MBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCCc
-# ETGo20ZHHHzGA5M6kkzLPe3qMRbH376WD4yc5y1K4zANBgkqhkiG9w0BAQEFAASC
-# AgC0eh+Zaaeebbd0LnAMIEBeG6JQunGfYhl7mffo4TxJeP2CtoodslphmaJwgBAR
-# fqGIzx71+Xr/e7zDg6fiHFZrKmTl2H8XksCwaIWt/2A4OcpIc1ojdbaQA5OP+UQ4
-# fIcFb3sG+fMQ4h8eE/mbUumlde/5PCiVY6YBZsZ+jEr7Ae3Ptd3Z7gH4oFbvnqrP
-# h16lPxfPEM4fKejkqpzUKVhXenYfcOeFe8zuLRNdWrydgO9GZsn45oTVSjDjtPke
-# sjUMzlXtX1Q5ElT7kkiqq1GlGJSTnAdwmbaU7GBalqgmS48LowDUsIsJ+5nHg8gt
-# J0d4UWKx7K3QqPkm584jSFHtS9RT4+cGqjgl4aN20sgWWLagzAiISLpn+nHvp7t6
-# 2QEoiiuuOCinoeJ/R/np2yn6G0rmUbVEV2L84zaf7BkcW11Ts1k80QQKs5zBeG9U
-# W77+GdiBNgm0wohBWchx9FhEicQoYAgUKovaftjwPp+kZcKmOSavtVhCnSBNx34r
-# 8ACm64gf0NAOkKzklyn1HaEYYqrnTjSELDNp4trK4Xc/QZe1kGGRbi6U7eH24cii
-# G1Mw/VRUpxIHQ8c3H/ZvJQj2M213CyJwU5EDZZ/WE8hYzHHJ/FPdRDTbo2tctDwu
-# KixxNIgZC1tZfrlTlyOK8ATvGjrCUa+9UXMSGw5xK7aN9qGCAyYwggMiBgkqhkiG
+# MBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCBe
+# 2kf3yQsh/N99cgCe1L9oURSUeAl61yy8UtlB/aMOrTANBgkqhkiG9w0BAQEFAASC
+# AgAsbeRv96yE0J63h3iU8nxNnMz7+VlLS14rrdX6XRfOncUzetx0oZhQgKoNLja2
+# aIAp6/tgT5nNR4i1faIU9PwnHTi9eJ0Qm466m4q8lkrtX0tJB7cNG05KmID8Gm3N
+# 7v1usz0d5zNq0+LIMPKr0CfR5OIqLScKxmS3kyqUwClnB3QkPVIUyyQHPColOfsX
+# +rxF3U+lsznxUPwcrKtc9XULR1yhgwG41GCZFf+J0cxmmJIkSmmeOH1UT6Rx7xoY
+# 9mrGgKKWWs43uGeV/CWZ2g5TkvsE7m8nvQE+bUS4MV8nIZp52D64ZZl8yBKOUfGh
+# E/CK7zBY87OFKspaWqllN8/Q5ZW5uk5PNY1RYMcmo+lA66IC9dcG7LgqeuQ102gi
+# sYte4Ri3J/8MadKiLYDWjRSe9PNb62SjxDqyDvs0Oh5yB/USaGrEmGmtR9YAx2FM
+# 5uqvoAz19Q0Nb4IIYjmZmnhV+3ZQNwryBjREQam9xKimKQyrvbbfAHp2iz0lI4JE
+# VZn410djssY/5Q6xVwksECBqU91cRn5htV+xtUPPbQDdC6AbmKr15pWMm6Nio5uG
+# TD9rksuXb3B7WRg5LiZ1vNwKG3Xb0FKL3a3HgjhDv1zGLkP/mlCWSTBOih58qy1i
+# /9i6bhmlaUocHB62hFOOZB2dgs32Ia+Xmz2dCNYDFDFO9qGCAyYwggMiBgkqhkiG
 # 9w0BCQYxggMTMIIDDwIBATB9MGkxCzAJBgNVBAYTAlVTMRcwFQYDVQQKEw5EaWdp
 # Q2VydCwgSW5jLjFBMD8GA1UEAxM4RGlnaUNlcnQgVHJ1c3RlZCBHNCBUaW1lU3Rh
 # bXBpbmcgUlNBNDA5NiBTSEEyNTYgMjAyNSBDQTECEAhP3DNPfkVO28MPj/mSGDUw
 # DQYJYIZIAWUDBAIBBQCgaTAYBgkqhkiG9w0BCQMxCwYJKoZIhvcNAQcBMBwGCSqG
-# SIb3DQEJBTEPFw0yNjEyMDExMjQ2NDBaMC8GCSqGSIb3DQEJBDEiBCDAS14i+TD3
-# nWcQbzQUF+yZYZDs5q1w4RfiMnlYlHEEgjANBgkqhkiG9w0BAQEFAASCAgCFZuCV
-# 3hZ1OPC2RyTNopy2rbgLqg946L/wmHGv3gCDl10CCd3kYnpVpQEjF+BARSxcc/M6
-# c/LPayxWxPHzTG3oGjWCvhh40E35vK6HePuEiH3Hgy9+tL7eeMZrXdkqeTjNXLwI
-# 23QasJkCkBwGkSo3ZyUexQZIoFh7eAVrffVRPb/NCI7KZfV7+Uq2PynlAAmoo7Q+
-# NBFCZeLGDMN4uPmpBcUgSalkGniF+oOA4035nO8LX5n9lu0hCzQBz/ZUAc2XTsud
-# Rpv4SIjpW7TqOSa+i2NcwGdZL2Slsa7KxAsBV+3aZV5DdCkJ+Z+PEfmf4eghki8x
-# dvlsNEHfKbcGCmxDSWtxwo3Qgm+SuMDdCOv2/pFOQ7MhdDE3EYXMy758j7+5fBan
-# xlWFEfFvCrQhKHbXmGti+JrDutFkzG66a7K5XY3iINpENY0H29KZ8shAxh018RTF
-# 1gq1QsMApI9b0Iw67cW7QIuUTJtHvxLrRjagXMHZFyjL7b74Hp+OJHzpFHL3E8pD
-# bzhKkGJlLifyBLOycAbfYTwnk0ABIWCfDg4bI6tVfKvC1hR77LKPuklYh84jFs1z
-# q7YUQ5i62gp31wfrNvY9M/PwBTjOMZdsMu7++ZUYkLrxCkD3mxczsAcMcMhG91cI
-# Nm/ZbCsLxyzmoWpgFv4Ax0Mapfa+sVlrI0mkKw==
+# SIb3DQEJBTEPFw0yNjEyMTExNjAyMDZaMC8GCSqGSIb3DQEJBDEiBCA/OvfGRT+D
+# a+CUtc0Vy13/JKSvVRHymGpnMV3W68eJczANBgkqhkiG9w0BAQEFAASCAgBNwROO
+# IF4BWtXTXYpPRivCs3lW5b9Mq+ZtOwNN7zakrEPk5GLq/49oNVP6VFKQLmkhcGZU
+# E+HoTfOvy9/SJkRvHj9hsdK03bhQN0O/3uuD//x5u3eTqUUxuGZT3iISdSLiaOkb
+# wLg38bBiwGkmk3r49oeOah7I3NUC7/umnYYO6u4dhGB1pY55qeQUuPYG4hNAbwil
+# dmM5dzcReieJQYMveh0leKFKUjaIPC5jL0VLra2PsV4/+0wBBsuiAf6/zVkv37We
+# sa0zHuZBztbUg5kHMb7Jf1gJ8GuI/RKPMdmh/PTkGbZt0j/DQQDw1EWpReYM8YGi
+# cJZ4Ju7kLjlqCZVbvFSntScTb5Nj61KrmPwYmmz15CYq3m8l0GmWZbTPLXyJRZVF
+# VBOk24YDdwhuF89wnG/zO9UWFhC4DQ63edaK5WS6ukbM1u1M1n4dAX9mM8xgSBiY
+# ekuO+zJSyhKycybzLTANXwfNY8uc7F8G5vK1fSP2hEOKKxCwDPdiG2nWfEDkr4tI
+# +trOoFAGGgvwIVm5+vOEgsWCAN4+9V+dEArCluDCgBUu4gYD50IHxko5FDIsVpZe
+# S0Wj7qEo9ft/jIm9v5UL8LH24ZzRxeiiA1KbYRfLG7Yk5Paw9Zm70xwogPLdqBZF
+# N6zcnRrDJkYh4Vlc9wVEIJ1YZEZO8J+HCvJjeA==
 # SIG # End signature block

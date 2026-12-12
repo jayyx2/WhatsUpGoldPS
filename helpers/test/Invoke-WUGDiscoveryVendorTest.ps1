@@ -611,8 +611,9 @@ finally {
 
 . (Join-Path (Split-Path (Split-Path $PSScriptRoot -Parent) -Parent) 'functions\Add-WUGDeviceTemplate.ps1')
 function Get-WUGAPIResponse {
-    [CmdletBinding()] param($Uri, $Method, $Body)
+    [CmdletBinding()] param($Uri, $Method, $Body, $MaxRetries)
     $script:templateBody = $Body | ConvertFrom-Json
+    $script:templateRetries = $MaxRetries
     return [pscustomobject]@{ data = [pscustomobject]@{ idMap = @([pscustomobject]@{ resultId = 7 }) } }
 }
 $global:WhatsUpServerBaseURI = 'https://mock'
@@ -622,13 +623,14 @@ $template = $script:templateBody.templates[0]
 Assert-Test ($template.activeMonitors[0].pollingInterval -eq '300') 'Active template pollingInterval was not serialized in seconds.'
 Assert-Test ($template.performanceMonitors[0].pollingInterval -eq '5') 'Performance template pollingInterval was not serialized in minutes.'
 Assert-Test (-not $template.performanceMonitors[0].PSObject.Properties['pollingIntervalMinutes']) 'Template used an unsupported pollingIntervalMinutes field.'
+Assert-Test ($script:templateRetries -eq 0) 'Device template creation allowed unsafe transient retries.'
 Write-Output 'PASS: template polling intervals use WUG API fields'
 
 # SIG # Begin signature block
 # MIImiAYJKoZIhvcNAQcCoIImeTCCJnUCAQExDzANBglghkgBZQMEAgEFADB5Bgor
 # BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCBQKUtRTKbIjP1w
-# uB3uV2oZ13Nwq7lb6cNVfjPNTqJjwKCCH5owggWNMIIEdaADAgECAhAOmxiO+dAt
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCBDcRf8Vy6oNQVK
+# ijjHf3/6rM2WHDZUUbO96AylkwBy16CCH5owggWNMIIEdaADAgECAhAOmxiO+dAt
 # 5+/bUOIIQBhaMA0GCSqGSIb3DQEBDAUAMGUxCzAJBgNVBAYTAlVTMRUwEwYDVQQK
 # EwxEaWdpQ2VydCBJbmMxGTAXBgNVBAsTEHd3dy5kaWdpY2VydC5jb20xJDAiBgNV
 # BAMTG0RpZ2lDZXJ0IEFzc3VyZWQgSUQgUm9vdCBDQTAeFw0yMjA4MDEwMDAwMDBa
@@ -801,34 +803,34 @@ Write-Output 'PASS: template polling intervals use WUG API fields'
 # Z28gTGltaXRlZDErMCkGA1UEAxMiU2VjdGlnbyBQdWJsaWMgQ29kZSBTaWduaW5n
 # IENBIFIzNgIQB5zg5NEUf4XNOXPPdi036zANBglghkgBZQMEAgEFAKCBhDAYBgor
 # BgEEAYI3AgEMMQowCKACgAChAoAAMBkGCSqGSIb3DQEJAzEMBgorBgEEAYI3AgEE
-# MBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCCJ
-# iu1JyxZKHHtLqmPKyTV4KP/tdEqm4Cagu/CZbscLXzANBgkqhkiG9w0BAQEFAASC
-# AgBRHkR7ShrUrTwEI7FKlF8sUce5YKWJe1tHrMGEBHjoIf9t7NC5m3vmj9Dj90jj
-# MjoMQomst3P9dxGvI2wahBbFKdUUJxxhBkEGGdBXPM6Dp6aI13kJAlADXAlrnugI
-# 1jPweOXTHNUt/kgYVuF6MT/vxcBLO3AKxXilKDI+O3c7SqUXJaRDraMKXZoRA9HI
-# oYMG+B3Y4a1C12CEKIZi9jfBCl4N6MJvKVmjzxdDqkLa12tf6rBCp/q5D1sSGnir
-# NCohQYy3JyLh14ST+uQpU6JfyLhg1ptZyjrfA+DVPVsN1ID0P9ig1ewu3nwmztwi
-# Kf+u9fgvGXZpZOWY2Kf2o3piZ34n35NVzvSA1kk0BcxwT8jnVrHM/rMrEqF16QQy
-# BZO4lPIB3w6vxzAaQTRQtPuxt/N5QP8+MoNgKYuFkGQmV2DuC0C8GQpF86MepdS3
-# Rw/LcO0HtF3Q5NgXX5vfZrf5RA6TEy/ElW1JYxiAbGEVCKWU/lJBGvGFGOsalxjx
-# RGApcxZLFErv/thuak+s94xvCQXS4S90kL8mshj8hYH3JxNEvfpruMhDHFBb/DsJ
-# +zY9tA37k3g8RNJmbiWxMqFnc67MDN9kpogA7qicM0AOdVzbmRzJhAIdhDlmWEeH
-# YA/xe6X28mx2a0H6rdk0fUWROyBNNPCg3eM66ecTU2mcs6GCAyYwggMiBgkqhkiG
+# MBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCAg
+# TUDVVNS1r3pQ+MpP5uTaP+Wp1PGOXt9pitA75alvrjANBgkqhkiG9w0BAQEFAASC
+# AgBqUGQbXXvLomt+ZuQdwtG8Wnn75sffh18XyYD8keMGRvNyqBmT1kzIcd/cN1kk
+# 9b96VIMRmAiSCf7Z7k1Pt1C0byTkDAlJ/WGg5P07C42rH3Ww52tz1FHm7cvURY+v
+# M3UpSJhqr74E7BKv+McaVk8Hr6sVpluwe9wMrJ+4tkUHqesiBegpiVQiLyORGAjz
+# uYiZZw6xQkBtymXeJ1y0UfwTrIZOrfqvtgGPfpn7hit6jmBFEu0kdbjPAaxvsKCY
+# C9clNb+U7vt4kDZbICbBaZgkCn80ISh0XH+Gn9lfgxP6ExjmkWGuOvKirv32pdK1
+# ZIEZ4+T4OEHDgBTcVf4COTRE64hOOBsXEcLwqjpa30zCYFKfSfT/xpDLYKODvs1f
+# o61E6cymG/bbfoxDOU80oJ8O+uPRcAqR1lXJNaB7gqID71yzk8QYxWDeeEBYfjW/
+# R5PPOh/ZGjuVdh6qe9U/czED7LlQqqWtfKKhM2yOreq5L04Q0tzKfSzHvq84s088
+# pG4nCtu8rB1CZdE8LhkIE3MqZjWtuOaln3j4hrK90QcD4CkY7FDC9d5E+cPBCwm0
+# muC7m+H3PV0/zlQj/RHovqWZKv18YltekJ+ZX/2mF6OQHl3X5s0lWLlx5rhHcrws
+# wDzaBHaK63Tnmh3Uo6cZOW2XmdvwxBiTXCU10dRJu2oOr6GCAyYwggMiBgkqhkiG
 # 9w0BCQYxggMTMIIDDwIBATB9MGkxCzAJBgNVBAYTAlVTMRcwFQYDVQQKEw5EaWdp
 # Q2VydCwgSW5jLjFBMD8GA1UEAxM4RGlnaUNlcnQgVHJ1c3RlZCBHNCBUaW1lU3Rh
 # bXBpbmcgUlNBNDA5NiBTSEEyNTYgMjAyNSBDQTECEAhP3DNPfkVO28MPj/mSGDUw
 # DQYJYIZIAWUDBAIBBQCgaTAYBgkqhkiG9w0BCQMxCwYJKoZIhvcNAQcBMBwGCSqG
-# SIb3DQEJBTEPFw0yNjEyMDEwMDU1MzlaMC8GCSqGSIb3DQEJBDEiBCAfBJXgznlf
-# I7x1TQDEDPl0hYP3ruSm0ph+0Fc/2aJu5DANBgkqhkiG9w0BAQEFAASCAgB/tYfA
-# 0CRqE5bIyS+jhS1iYu3Cp/Rt2fFkOHFEV9f3dLmCMuwdYhKdEKnUA/dQxCKokuHJ
-# nKWnyHytsG1m9Nbci+L/1isDYfGlikWUQZH/DGPxij6Vu/AJVkjQtZXURFDW+jVK
-# wHlBAW3KC+KpeabCjyBW8bVRAbT56Qlgjh9Z7K7Fsj+tgQUzGwyz4TtCMzDZW1St
-# wbPuLWFD/J1KUBq2nt8yojHoJtyS+1Ikzsy9S9gnZT8GQkC3mWlLWrPDHfnl6q+G
-# j1FX/FytBoqHoJyni1l4zRjCllzNgfsKvB2gwD9OSIpAMwbbAH6pHZieM5YaWueq
-# 40ORcAM/zT+97ZpSjHOAfKwe8XRkfOOsynM/wTxOmWefFWzNlY9Z83OWMGT0yRue
-# J+OzBLCzkd4wKZBZW69/4miqBIaQ6I8JDI08dYSqLNQq+OcMRY9bahdIE6fYyYa5
-# acVEdio1VTmSKW+HqBKy6NBL86NErrKs85HEd7zrqn4JKXn2pstl0nYsZ5+nRg87
-# zoUOnViNQcqDOVAgOi2HxA7TpHYEyJ16xKJ0O5TNHOxVa4+f5Fa/01ojxegOYUGw
-# pfAWkblNqZUmgD7Liuylm438stMYVwwYxqhW37KE0kgC+32s34Drp2bewWqocIAm
-# OUeywJREt3LESe2x3gopOAwbM5k88H9QTMtQpA==
+# SIb3DQEJBTEPFw0yNjEyMTExNjE1NTRaMC8GCSqGSIb3DQEJBDEiBCAAPX50lBZS
+# hR/Q+78x2o1FdCg/Udoh+BopMU2s5XwFgDANBgkqhkiG9w0BAQEFAASCAgAGo4K5
+# Xox9o8PcPAgrXsP0/fhT7OebEgVs74MYIfREoy+nyJjdfECfJjaeoMc+WtI6UoGM
+# GAVoDx2eSyNsyTxIwuqo8+INiqmhc4wSer4ds4Xgu+cW4Hhm8bLP94I/31mkrRSw
+# v2lxP7q5BKSl1qdgWEtNjeo2tWRzcBEvCTj9WkKX6nYQgQQE+nSxKqBYYN5M0vs2
+# 3TSlHaSRv3xSxHNGIUfYDNP0AeVsAJYRZDdZ/rB9MTIVPtBqQpKFSUh7tLyy+6R2
+# prQz81UbFrndyb09TZXElhePhxW61Zn3tb3J5mK4G5vklryCFhsqAW1uPsscDcFG
+# Ne++BUzlZ+nWjx9tLEgz3U3z0W2XlB3Y90+odRVN0CKUqVoKTsKmhaxeY7qPY8M1
+# RKzGlBmdq6GdL3bHtipsMLDaFTG9dkKTnl+KFXvYdRDYfKyHFS4pofpKHWq9n+N9
+# idIh2TlcFcLkwdTwteCCq2/T/Dx2hLZyOt+8EjWE97gC1Jy4DTx1AjUckbBZp3re
+# CrMWvu6MirZp/FW3EfzBDdXJyXdxsoqVLv2gnCDA1oqxgjxMmrEF67OMGsPgrF3L
+# XqRMv/wQs8CG0Yohdu3KDK08HXQBz9eqfzzt+66UPj46UtFZGaHVbmTKkDi3TKep
+# 7UMseXSNaqA1MD5bA8qc43Qyy0JfL6MwcOU77g==
 # SIG # End signature block

@@ -73,6 +73,8 @@ vault scope as the registered task and restores the caller's scope afterward.
 Scheduled provider pushes use strict completeness checks where supported;
 some providers intentionally reject a strict push until their safety gaps are
 resolved. Dashboard and export schedules remain available.
+Provider schedules default to Dashboard; select a push action explicitly. Runner
+schedules can select AWS regions with `-AWSRegion` instead of scanning all regions.
 The wizard collects Cisco WLC and CUCM SNMP credentials even when testing is
 skipped. A saved credential with a different SNMP version is not removed or
 replaced; choose a different vault entry instead.
@@ -95,16 +97,57 @@ direct and UAC-elevated task registration:
   device limit. Push schedules require explicit acknowledgement of API-key
   storage in the WUG monitor library.
 * **ConfigDrift:** vendor profile, collection commands, policy packs, and baseline
-  store path. Enter commands individually; quotes and separators are preserved.
+  store path, SSH vault entry, connection settings, ignore regexes, and optional
+  golden-baseline mode. Golden mode creates and approves a missing golden
+  baseline on first use; review this before enabling it. Enter commands and
+  regexes individually; quotes and separators are preserved.
+  Enter `@wug:group name` to resolve targets from a WUG group, or use
+  `-ConfigDriftFromWUGGroup` with the scheduler or runner instead of targets.
+  One-time tasks can explicitly update or approve baselines after confirmation;
+  recurring tasks and `-RunNow` reject these changes. A manually restarted
+  one-time task can apply the change again.
   Linux and generic profiles require a command. Do not put credentials in commands,
   which are stored in task arguments.
 * **Fortinet:** required VPN tunnels, HA members, and license statuses.
+* **Certificates:** explicit hosts or `@wug` for WUG device addresses, custom
+  ports, connection timeout, and expiry thresholds. Provider and Runner
+  schedules accept `-CertificatesUseWUGDevices`, `-CertificatesPorts`,
+  `-CertificatesConnectTimeoutMs`, `-CertificatesWarningDays`,
+  `-CertificatesCriticalDays`, and `-CertificatesAlertDays`.
+* **Network Neighbors:** protocol selection, SNMP port, and optional SSH vault
+  credentials. **Redfish:** shallow discovery and the deep-walk resource limit.
+  Their corresponding Provider and Runner schedule options use the
+  `NetworkNeighbors` and `Redfish` prefixes.
+* **Linux:** choose an SSH vault entry, SSH port, timeout, disk and patch
+  thresholds, and allowed listening ports. Runner and scheduler parameters use
+  the `Linux` prefix (for example, `-LinuxSshPort` and `-LinuxAllowedPort`).
+* **AWS and Azure:** opt into cost reporting and select a report path. Azure
+  also supports quota locations, metric timespan, and a per-device performance
+  monitor cap (`0` means unlimited). Use the `AWS` or `Azure` prefix for runner
+  and scheduler options. Azure cost reporting with a WUG push requires a
+  dashboard action.
+  Optional unit prices (`DiskGBMonth`, `PublicIPMonth`, `LoadBalancerMonth`)
+  can be entered in the wizard or supplied as a hashtable using
+  `-AWSUnitPrice` or `-AzureUnitPrice`. Zero is a valid rate; estimates use only
+  the rates supplied.
+* **Windows:** cluster counter classes and limits, SQL filters and counters,
+  inventory attribute selection, and disk type, counters and instance filters
+  are available in the wizard and as provider-prefixed runner and scheduler
+  options. Disk schedules require `Logical` or `Physical`, not `All`.
 * **OCI:** region selection and PowerShell 7 for both discovery tests and tasks.
   If a shared push action is selected, the wizard asks for an OCI reporting action
   or skips OCI explicitly; it does not enable the unsupported push path.
 
 Discovery tests remain dashboard-only and do not push to WUG. They receive the
 selected provider options, including Proxmox pins and UniFi/ConfigDrift settings.
+Scheduling defaults to dashboards only; a push must be selected explicitly.
+JSON and CSV exports are also available as scheduled actions.
+The provider-specific action menu offers Azure metrics dashboards and explicitly
+approved temporary credential tests, explicitly approved Cisco WLC exports,
+Linux/NVIDIA validation, and LoadMaster planning, matching, or explicitly
+approved health reconciliation.
+Elevated registration with a CurrentUser vault must use the same Windows account;
+otherwise rerun the wizard as the intended account or use a LocalMachine vault.
 Failed tests prevent push task preparation. Missing prerequisites or declined
 confirmations leave that provider unscheduled and report why; existing WUG
 credentials are neither created nor rotated by this configuration step.
@@ -183,11 +226,13 @@ AWS defaults to REST collection across enabled regions; AWS.Tools modules are
 not required for this runner path. Bigleaf uses its account-wide API and vault
 credential. Both retain their opt-in strict push paths.
 
-For reporting, HyperV, LoadMaster, Nutanix, Proxmox and VMware each require
-one explicit host via `-HyperVTarget`, `-LoadMasterTarget`, `-NutanixTarget`,
-`-ProxmoxTarget` or `-VMwareTarget`, respectively. The runner resolves the
-vault entry for that host instead of using an example address. HyperV, Nutanix,
-VMware and Proxmox reporting use their setup scripts and native dashboards;
+For reporting, HyperV, Nutanix, Proxmox and VMware each require one explicit
+host via their corresponding target option. LoadMaster reporting accepts
+multiple hosts via `-LoadMasterTarget`, and resolves each host's own vault
+entry. Its setup script creates a separate, stably named dashboard per host;
+the runner does not deploy reporting dashboards to a local WUG installation.
+LoadMaster runner pushes remain limited to one host and one WUG credential ID.
+HyperV, LoadMaster, Nutanix, VMware and Proxmox reporting use their setup scripts and native dashboards;
 VMware uses REST by default and does not require PowerCLI. HyperV dashboards
 may reconnect to hosts for detailed VM metrics. Proxmox runner reporting uses
 the target's vaulted API token, fetches live dashboard metrics, redacts monitor
@@ -334,6 +379,15 @@ Jump to any provider:
 .\Register-DiscoveryScheduledTask.ps1 -Mode Provider -Provider Azure -Target '<tenant-id>' -Action Dashboard -UseSystemVault -SkipVaultPopulate -TriggerType Daily -TimeOfDay '02:00' -RunNow
 .\Register-DiscoveryScheduledTask.ps1 -Mode Runner -RunnerProviders Azure -AzureTarget '<tenant-id>' -AzureSubscriptionFilter '<subscription-id>' -RunNow
 ```
+
+For an explicitly approved recurring WUG credential create/read/delete test:
+```powershell
+.\Register-DiscoveryScheduledTask.ps1 -Mode Provider -Provider Azure -Target '<tenant-id>' -Action TestCredential -ApproveTemporaryCredentialTest -TriggerType Daily -TimeOfDay '02:00'
+```
+The selected vault must contain both the Azure service principal and `WUG.Server`.
+Each run creates a uniquely named temporary credential and verifies its removal.
+A cleanup error reports its name and, when available, ID for manual inspection.
+This tests WUG credential storage, not Azure service-principal authentication.
 
 For runner reporting, `-AzureTarget` identifies the tenant vault credential;
 `-AzureSubscriptionFilter` is optional and defaults to all subscriptions visible
@@ -521,18 +575,26 @@ helper does not silently transfer ownership between scopes.
 The Proxmox provider can generate a credential-backed PowerShell monitor plan
 using `Invoke-Discovery -Options @{ CredentialBackedMonitors = $true } -IgnoreCertErrors $false`.
 These monitors read the full Proxmox token from the assigned WUG REST
-credential at poll time. A pinned active monitor was validated on an isolated
-WUG test device; performance monitors and full provisioning remain unverified,
-and the setup script cannot yet push them. Conversion rejects monitor URLs
+credential at poll time. Isolated WUG tests verified active and performance
+polling, strict provisioning/readback, and zero-write repeat provisioning.
+Conversion rejects monitor URLs
 outside the selected HTTPS API host and port, non-GET methods, and disabled
 certificate validation. The certificate must be trusted by discovery and the
 WUG poller unless an explicitly verified leaf fingerprint is supplied with
 `PinnedCertificateSha256` in the provider options. Pinning does not enable push.
 
-Preflight also requires an existing PowerShell active monitor to declare REST
-API credential support. An isolated active-monitor test confirmed poller access
-when this type is declared, but the current PowerShell active-monitor creator
-does not include it. Automated creation must be updated before enabling push.
+Preflight also requires PowerShell monitors to declare REST API credential
+support; strict provisioning creates this declaration and validates existing
+library definitions instead of adopting incompatible monitors.
+
+Live validation exercised all 11 guest metrics for one VM and one container,
+16 node metrics, seven storage scopes and cluster checks by executing the
+generated credential-backed scripts against a pinned API on PowerShell 5.1.
+A separate isolated WUG test recorded all 22 metrics for that VM/container
+pair and both health checks reported Up.
+A separate NFS-backed VM migration preserved WUG identities and produced a
+fresh WUG CPU sample. This is not a live container-migration test or a claim
+that every metric has been verified across migration.
 
 Proxmox can reuse VMIDs after guests are removed, so a VMID alone is not a
 safe long-term device identity. Proxmox VE 9.3 adds a cluster ID to
@@ -577,8 +639,33 @@ time and a JSON array of service health keys; these fields survive plan exports.
 Real servers reported under a SubVS are included using that SubVS's identity
 and endpoint. Missing or inconsistent SubVS real-server counts and nested
 SubVS hierarchies are reported as inventory issues and stop reconciliation.
-The SubVS real-server path has offline regression coverage but has not been
-verified against a live appliance containing a SubVS.
+The SubVS real-server path has offline regression coverage and a live WUG
+backend connection sample. Aggregate SubVS performance monitors are generated
+only when `stats.Vs` contains an unambiguous finite numeric entry for that SubVS's own
+index. Otherwise discovery warns and records
+`LoadMaster.PerformanceSource = Unavailable`, while preserving health and
+available backend monitors. Parent-VS totals and sums of backend counters
+must not be presented as true SubVS aggregates.
+
+On the tested appliance, real HTTPS traffic incremented parent-VS and backend
+counters, but REST v1 and v2 returned no SubVS statistics row; `vstotals`
+reported SubVS health counts, not traffic counters. SNMP is a possible separate
+source, not an automatic fallback: the
+[B100-MIB VS table](https://mibs.observium.org/mib/B100-MIB/) includes service
+indices, connection and byte counters. Before using it for a SubVS, verify
+SNMP reachability from the poller and a distinct row matching that SubVS index
+and identity. Enable SNMP and apply its settings in the appliance UI first;
+the API's enabled flag alone does not establish polling readiness. On tested
+firmware `7.2.64.0.64abfcf.DEV`, standard `sysObjectID` and `sysUpTime` GETs
+succeeded with `snmpd` running before and after each request. A subsequent
+GET for B100-MIB `numServices` (`1.3.6.1.4.1.12196.13.0.2.0`) timed out,
+and the process disappeared even though the enabled flag remained true.
+Reapplying unchanged SNMP parameters through the UI restored the process
+and standard GET responses. Stop vendor-MIB polling on an affected appliance
+and resolve the agent failure with Progress support or a supported firmware
+fix before retrying. This is not evidence that SubVS counters are absent;
+their SNMP availability remains unverified. Discovery
+does not enable SNMP or alter appliance access controls.
 Zero reported issues does not prove inventory completeness; reconciliation
 rejects detected gaps but cannot guarantee complete coverage. A transition to Disabled or Unchecked is not yet represented as
 not monitored by WUG's binary active-monitor result: Up means only that the
@@ -819,11 +906,25 @@ controls their monitor assignments. Multiple controllers use stable, separate
 `controller-<hash>` directories under `OutputPath`. To use `ExportToWUG` with
 those outputs, provide the same controller list; for a single controller,
 point `OutputPath` at its controller directory.
+Discovery records the controller and inventory hash; export refuses missing,
+modified, or differently scoped inventory. It requires valid AP MAC/index pairs
+and checks a controller-and-MAC ownership marker before updating WUG devices.
+Legacy same-named devices without that marker are not adopted automatically.
+Export verifies the dedicated SNMP monitor definition and assignment readback,
+and reports attribute or device failures. Inspect WUG before retrying uncertain
+creates. Inventory provenance detects accidental file mix-ups, not malicious
+changes by someone able to edit both the inventory and its provenance.
 
 ### Step 3 — Schedule
 ```powershell
 .\Register-DiscoveryScheduledTask.ps1 -Mode Provider -Provider CiscoWLC -Target '192.168.75.33' -Action Dashboard -UseSystemVault -SkipVaultPopulate -TriggerType Daily -TimeOfDay '02:00' -RunNow
+# After discovering this controller into the specified path:
+.\Register-DiscoveryScheduledTask.ps1 -Mode Provider -Provider CiscoWLC -Target '192.168.75.33' -Action ExportToWUG -ApproveWLCExport -OutputPath 'C:\ProgramData\WhatsUpGoldPS\Output\wlc1' -UseSystemVault -SkipVaultPopulate -TriggerType Daily -TimeOfDay '03:00'
 ```
+Use one controller and its specific discovery output path per export task. A
+separate discovery run must refresh that inventory; export does not rediscover it.
+WLC provisioning and scheduling have offline coverage but have not been tested
+end-to-end against live controller inventory.
 
 **Dashboards:** `C:\ProgramData\WhatsUpGoldPS\Output\summary\dashboards\wireless-dashboard-*.html`
 

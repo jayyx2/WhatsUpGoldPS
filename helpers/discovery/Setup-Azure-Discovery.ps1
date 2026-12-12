@@ -221,6 +221,85 @@ catch { Write-Warning "Could not load WhatsUpGoldPS module: $_ — WUG actions w
 $apiResponsePath = Join-Path $scriptDir '..\..\functions\Get-WUGAPIResponse.ps1'
 if (Test-Path $apiResponsePath) { . $apiResponsePath }
 
+function Invoke-AzureTemporaryCredentialTest {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)][string]$TenantId,
+        [Parameter(Mandatory = $true)][string]$ClientId,
+        [Parameter(Mandatory = $true)][string]$ClientSecret
+    )
+
+    $name = 'Azure Discovery Test ' + [guid]::NewGuid().ToString('N')
+    $testError = $null
+    $createdId = $null
+    $findTemporaryCredential = {
+        $matches = [System.Collections.Generic.List[object]]::new()
+        $nextPage = $null
+        $seenPages = @{}
+        do {
+            $uri = "$($global:WhatsUpServerBaseURI)/api/v1/credentials/-?limit=250&search=$([uri]::EscapeDataString($name))"
+            if ($nextPage) { $uri += "&pageId=$([uri]::EscapeDataString($nextPage))" }
+            $page = Get-WUGAPIResponse -Uri $uri -Method GET -ErrorAction Stop
+            if (-not $page -or -not $page.PSObject.Properties['data'] -or $page.data -isnot [array] -or
+                -not $page.PSObject.Properties['paging'] -or -not $page.paging -or
+                -not $page.paging.PSObject.Properties['size'] -or
+                ($page.PSObject.Properties['success'] -and $page.success -eq $false) -or
+                ($page.PSObject.Properties['errors'] -and @($page.errors | Where-Object { $_ }).Count)) {
+                throw 'Credential lookup returned an incomplete response.'
+            }
+            $size = 0
+            if (-not [int]::TryParse([string]$page.paging.size, [ref]$size) -or $size -ne $page.data.Count -or
+                @($page.data | Where-Object { $null -eq $_ }).Count) {
+                throw 'Credential lookup returned an inconsistent page.'
+            }
+            foreach ($credential in @($page.data)) {
+                if ($credential -and $credential.name -ceq $name) { $matches.Add($credential) }
+            }
+            $nextPage = if ($page.paging.PSObject.Properties['nextPageId']) { $page.paging.nextPageId } else { $null }
+            if (-not $nextPage -and $size -eq 250) { throw 'Credential lookup ended on a full page without a continuation.' }
+            if ($nextPage) {
+                if ($seenPages.ContainsKey([string]$nextPage)) { throw 'Credential lookup repeated a page.' }
+                $seenPages[[string]$nextPage] = $true
+            }
+        } while ($nextPage)
+        $matches.ToArray()
+    }
+    if (@(& $findTemporaryCredential).Count) {
+        throw "Temporary credential name '$name' already exists; no credential was created."
+    }
+    try {
+        $result = Add-WUGCredential -Name $name -Description 'Temporary Azure discovery credential test' `
+            -Type azure -AzureSecureKey $ClientSecret -AzureTenantID $TenantId -AzureClientID $ClientId -ErrorAction Stop
+        if ($result -and $result.PSObject.Properties['id']) { $createdId = [string]$result.id }
+        if (-not $createdId) { throw 'Credential creation did not return an ID.' }
+        $verified = @(Get-WUGCredential -CredentialId $createdId -ErrorAction Stop)
+        if ($verified.Count -ne 1 -or $verified[0].name -cne $name -or [string]$verified[0].id -cne $createdId) {
+            throw 'The created credential could not be verified by ID and name.'
+        }
+    }
+    catch { $testError = $_.Exception.Message }
+    finally {
+        try {
+            $matches = @(& $findTemporaryCredential)
+            if ($matches.Count -gt 1) { throw 'Multiple credentials matched the temporary name.' }
+            if ($matches.Count -eq 1) {
+                $id = [string]$matches[0].id
+                if (-not $id -or ($createdId -and $id -cne $createdId)) { throw 'Temporary credential ID is missing or inconsistent.' }
+                $removed = Set-WUGCredential -CredentialId $id -Remove -Confirm:$false -ErrorAction Stop
+                if (-not $removed -or $removed.success -ne $true) { throw "Deletion of credential ID '$id' was not confirmed." }
+                if (@(& $findTemporaryCredential).Count -ne 0) { throw "Credential ID '$id' is still present after deletion." }
+            }
+            elseif ($createdId -and -not $testError) { throw 'Created credential was not found during cleanup.' }
+        }
+        catch {
+            $cleanupError = $_.Exception.Message
+            throw "Azure credential test failed or cleanup is uncertain. Check WUG for temporary credential '$name'$(if ($createdId) { " (ID $createdId)" }). Cleanup error: $cleanupError. Test error: $testError"
+        }
+    }
+    if ($testError) { throw "Azure credential test failed: $testError. Temporary credential '$name' was not found after cleanup." }
+    Write-Verbose "Azure temporary credential '$name' was verified and removed."
+}
+
 # ==============================================================================
 # STEP 1: Gather target info
 # ==============================================================================
@@ -304,10 +383,19 @@ if (-not $SubscriptionFilter -or $SubscriptionFilter -eq 'all') { $SubscriptionF
 $wugConnected = $false
 if (-not $RequireCompletePush -and $Action -and ($Action -eq 'PushToWUG' -or $Action -eq 'DashboardAndPush' -or $Action -eq 'TestCredential')) {
     if ($WUGCredential) {
-        Connect-WUGServer -serverUri $WUGServer -Credential $WUGCredential -IgnoreSSLErrors
+        Connect-WUGServer -serverUri $WUGServer -Credential $WUGCredential -IgnoreSSLErrors -DoNotSave -ErrorAction Stop
     }
     else {
-        Connect-WUGServer -AutoConnect -IgnoreSSLErrors
+        $wugConnection = Resolve-DiscoveryCredential -Name 'WUG.Server' -CredType WUGServer -NonInteractive
+        if (-not $wugConnection -or -not $wugConnection.Server -or -not $wugConnection.Credential) {
+            throw 'A WUG.Server connection is required in the selected discovery vault.'
+        }
+        if ($PSBoundParameters.ContainsKey('WUGServer') -and $WUGServer -ine $wugConnection.Server) {
+            throw 'The selected vault WUG.Server does not match -WUGServer. WUG was not changed.'
+        }
+        Connect-WUGServer -serverUri $wugConnection.Server -Port $wugConnection.Port `
+            -Protocol $wugConnection.Protocol -Credential $wugConnection.Credential `
+            -IgnoreSSLErrors:$wugConnection.IgnoreSSL -DoNotSave -ErrorAction Stop
     }
     $wugConnected = $true
 }
@@ -339,8 +427,13 @@ else {
     Write-Warning "No valid Azure service principal credential available."
     return
 }
-if ($RequireCompletePush -and $azTenantId -ine $TenantId) {
+if (($RequireCompletePush -or $Action -eq 'TestCredential') -and $azTenantId -ine $TenantId) {
     throw 'The Azure vault credential tenant does not match the requested tenant; WUG was not changed.'
+}
+if ($Action -eq 'TestCredential') {
+    Invoke-AzureTemporaryCredentialTest -TenantId $azTenantId -ClientId $azAppId -ClientSecret $plainAzSecret -ErrorAction Stop
+    Write-Host 'Azure temporary credential was verified and removed.' -ForegroundColor Green
+    return
 }
 
 $discoveryArgs = @{
@@ -1486,116 +1579,16 @@ switch ($currentChoice) {
         }
     }
     '7' {
-        # ==================================================================
-        # TEST CREDENTIAL: Add Azure credential to WUG, verify, then remove
-        # ==================================================================
-        Write-Host ""
-        Write-Host "=== Azure Credential Test ===" -ForegroundColor Cyan
-        Write-Host "  This will:" -ForegroundColor White
-        Write-Host "    1. Create a test Azure credential in WUG" -ForegroundColor White
-        Write-Host "    2. Verify it was created successfully" -ForegroundColor White
-        Write-Host "    3. Delete the test credential" -ForegroundColor White
-        Write-Host ""
-
         if (-not $wugConnected) {
             if ($WUGCredential) {
-                Connect-WUGServer -serverUri $WUGServer -Credential $WUGCredential -IgnoreSSLErrors
+                Connect-WUGServer -serverUri $WUGServer -Credential $WUGCredential -IgnoreSSLErrors -ErrorAction Stop
             }
             else {
-                Connect-WUGServer -AutoConnect -IgnoreSSLErrors
+                Connect-WUGServer -AutoConnect -IgnoreSSLErrors -ErrorAction Stop
             }
         }
-
-        $testCredName = "Azure Test - $(Get-Date -Format 'yyyyMMdd-HHmmss')"
-        $testPassed = $true
-
-        # Step 1: Create test Azure credential
-        Write-Host ""
-        Write-Host "Step 1: Creating test Azure credential '$testCredName'..." -ForegroundColor Cyan
-        # Use pre-extracted SP credentials (supports both PSCredential and Hashtable formats)
-        $testCredId = $null
-
-        try {
-            $testResult = Add-WUGCredential -Name $testCredName `
-                -Description 'Temporary test credential -- safe to delete' `
-                -Type azure `
-                -AzureSecureKey $plainAzSecret `
-                -AzureTenantID $azTenantId `
-                -AzureClientID $azAppId
-
-            if ($testResult) {
-                if ($testResult.PSObject.Properties['data']) {
-                    $testCredId = $testResult.data.idMap.resultId
-                }
-                elseif ($testResult.PSObject.Properties['resourceId']) {
-                    $testCredId = $testResult.resourceId
-                }
-                elseif ($testResult.PSObject.Properties['id']) {
-                    $testCredId = $testResult.id
-                }
-            }
-            $plainTestSecret = $null
-
-            if ($testCredId) {
-                Write-Host "  PASS: Created credential ID: $testCredId" -ForegroundColor Green
-            }
-            else {
-                Write-Host "  FAIL: Credential created but could not extract ID from response." -ForegroundColor Red
-                Write-Host "  Response: $($testResult | ConvertTo-Json -Depth 3 -Compress)" -ForegroundColor DarkGray
-                $testPassed = $false
-            }
-        }
-        catch {
-            Write-Host "  FAIL: $($_)" -ForegroundColor Red
-            $testPassed = $false
-            $plainTestSecret = $null
-        }
-
-        # Step 2: Verify credential exists
-        if ($testCredId) {
-            Write-Host ""
-            Write-Host "Step 2: Verifying credential exists..." -ForegroundColor Cyan
-            try {
-                $verifyCred = Get-WUGCredential -CredentialId $testCredId
-                if ($verifyCred) {
-                    Write-Host "  PASS: Found credential '$($verifyCred.name)' (type: $($verifyCred.type))" -ForegroundColor Green
-                }
-                else {
-                    Write-Host "  FAIL: Credential ID $testCredId not found." -ForegroundColor Red
-                    $testPassed = $false
-                }
-            }
-            catch {
-                Write-Host "  FAIL: Could not verify credential: $_" -ForegroundColor Red
-                $testPassed = $false
-            }
-        }
-
-        # Step 3: Delete test credentials
-        Write-Host ""
-        Write-Host "Step 3: Deleting test credentials..." -ForegroundColor Cyan
-        if ($testCredId) {
-            try {
-                $delResult = Set-WUGCredential -CredentialId $testCredId -Remove -Confirm:$false
-                Write-Host "  PASS: Deleted Azure credential $testCredId" -ForegroundColor Green
-            }
-            catch {
-                Write-Host "  FAIL: Could not delete Azure credential $testCredId`: $_" -ForegroundColor Red
-                Write-Host "  Manual cleanup: Set-WUGCredential -CredentialId '$testCredId' -Remove" -ForegroundColor Yellow
-                $testPassed = $false
-            }
-        }
-        # Summary
-        Write-Host ""
-        if ($testPassed) {
-            Write-Host "=== ALL TESTS PASSED ===" -ForegroundColor Green
-            Write-Host "  Azure credentials can be created, verified, and deleted in WUG." -ForegroundColor White
-            Write-Host "  You can safely use option [1] to push resources to WhatsUp Gold." -ForegroundColor White
-        }
-        else {
-            Write-Host "=== SOME TESTS FAILED ===" -ForegroundColor Red
-            Write-Host "  Review the errors above and check WUG API configuration." -ForegroundColor Yellow
-        }
+        Invoke-AzureTemporaryCredentialTest -TenantId $azTenantId -ClientId $azAppId -ClientSecret $plainAzSecret -ErrorAction Stop
+        Write-Host 'Azure temporary credential was verified and removed.' -ForegroundColor Green
     }
     '8' {
         # ----------------------------------------------------------------
@@ -1690,8 +1683,8 @@ Write-Host "Re-run anytime to discover new Azure resources." -ForegroundColor Cy
 # SIG # Begin signature block
 # MIImiAYJKoZIhvcNAQcCoIImeTCCJnUCAQExDzANBglghkgBZQMEAgEFADB5Bgor
 # BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCAw7f50HzeLpJOK
-# k6EbvPil8KW+RQuTiYm2X0DkoRZKl6CCH5owggWNMIIEdaADAgECAhAOmxiO+dAt
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCBlDkzSwzZRF5dR
+# IDerj49hMjoIalBYzME4ZNwKlQJ4t6CCH5owggWNMIIEdaADAgECAhAOmxiO+dAt
 # 5+/bUOIIQBhaMA0GCSqGSIb3DQEBDAUAMGUxCzAJBgNVBAYTAlVTMRUwEwYDVQQK
 # EwxEaWdpQ2VydCBJbmMxGTAXBgNVBAsTEHd3dy5kaWdpY2VydC5jb20xJDAiBgNV
 # BAMTG0RpZ2lDZXJ0IEFzc3VyZWQgSUQgUm9vdCBDQTAeFw0yMjA4MDEwMDAwMDBa
@@ -1864,34 +1857,34 @@ Write-Host "Re-run anytime to discover new Azure resources." -ForegroundColor Cy
 # Z28gTGltaXRlZDErMCkGA1UEAxMiU2VjdGlnbyBQdWJsaWMgQ29kZSBTaWduaW5n
 # IENBIFIzNgIQB5zg5NEUf4XNOXPPdi036zANBglghkgBZQMEAgEFAKCBhDAYBgor
 # BgEEAYI3AgEMMQowCKACgAChAoAAMBkGCSqGSIb3DQEJAzEMBgorBgEEAYI3AgEE
-# MBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCBa
-# Pmm6Rm4O0Mpi9rPt1LUlxHSyZgebLSjzSY2AoFMmDjANBgkqhkiG9w0BAQEFAASC
-# AgBXf/9Rr6tY5QSrE30cgLYwqyA9PiagegCxJldBT6Zu+XUAItYwn+//4WbsQy9e
-# BEEl5kvo9lgZ1yGeBnOxw3thcs5T7lvyJvNvrb/L630ouk/4U2jQzqAU4ehohMx1
-# XZ0yg4cjqPLJlu0mRkmXlfP3CxxnYsuYHlwK4JBPOVn5nifLBhjCBUDKVfrcZIEM
-# c432dQ8ePMLgs7ntUY6hXrXRxu3TfjPjlscRzyMED+7X7zhCqke/TZyw9BJRoRkZ
-# pm/3AQw2nDpf1ll7HPI+J57vl/wTmIkVuQWma7Oqk9M3ZqNUljpAJ5/RVj9dqMKo
-# u6R6gSmZNgCdKppKHjRIn+a0rvAHuj5i7WPDTB+73ZkTQFAeKVfniuazdPkN0CWa
-# uryS4m6cDTRY24BUZ5Y4WwZrubTX0w7L12LPg9+JNqZyHFnPRuu6hZgf0wDSn/f+
-# vzSiSjP9uwTztYZAOs6MQEgQhnhU13YVI2VVxmiKaMaqXSv7ZYPTdEPtMro73Kk1
-# gaKRfOezMTemFrB8PiPQbHfaFuPYYmXkp9vNRpFr7pbk62zVczuJzIq2Duwe8HKr
-# 3+6v+IBjgamQOLwURCqU5YmvXWxs3Ubcsu5Qr6wnGhZkyVPSiWoCtiXvL2t+a+g+
-# qpaOqsIEfB/QTaF9bg5GmkCFl1uDBtUiO9g9YgcPPTqs7aGCAyYwggMiBgkqhkiG
+# MBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCBN
+# 9A8xlxLQAEXaabPcmxFWvFE/wARSKxBnJeyWkZSS3zANBgkqhkiG9w0BAQEFAASC
+# AgBqoqLw0aV1v4cJT4MRRfKIjbiKJ82+zYtCaX335ERuAZdxIzMrxKC5gC+spGp/
+# lXbA8J+vSB0L5kACmmcJJh9g9lPbntYFJEfFQIQ2l+PUPa4QFCGGJFp7Ye+8me3d
+# lxdjqnTUNXoSSLqGh1+Wq64WN3x+4vnF9Y/YrvzSpG3ggb3ggTDa+Pa7l7YkEaaJ
+# SPlZ3yB1lntSqi2SZwhbePvYAVzQurBqEKf9KE2PZHQ5CWmqNFub3ddXKEyPVUQA
+# /TS4MMcoSXEKdIauC8H3S4J4Mu3Wn5BooI8BbSydunDTUgduIa1W15DtdllkvQvj
+# dFmUhTvE4pY3oV+Kb4hZLg5VkLKksVkrvGMdXNKdFRdCToNLYvWHGhpOSVlAZHVZ
+# VzEXdeZ1vSOuvCWTo9vCMJjX+GIpFVpLny0ruVpl6iY2dwHdT+e41aceR1JSd5ft
+# ta6CQHVofO3987METY65eY6MjSkxWbZ8SVFMM0Cl4mi8XzyxwdH7vxgsLNlS3xan
+# mHc34s6oqtigQ1+hszmXXOuyZC3J1likKSAUwT8GgLMEG3tijHcwTUY8myRuSFnQ
+# LA50s2CwrAbz1xYFvCwcq+lUjiXdjQTKMBOTiWOj2BKxoKHs6XkxEkdH6r6GNWO/
+# hROxWc2ujE3jUxwC6ITriRI7lrf1G8dNxEjqMzAhq8p2kKGCAyYwggMiBgkqhkiG
 # 9w0BCQYxggMTMIIDDwIBATB9MGkxCzAJBgNVBAYTAlVTMRcwFQYDVQQKEw5EaWdp
 # Q2VydCwgSW5jLjFBMD8GA1UEAxM4RGlnaUNlcnQgVHJ1c3RlZCBHNCBUaW1lU3Rh
 # bXBpbmcgUlNBNDA5NiBTSEEyNTYgMjAyNSBDQTECEAhP3DNPfkVO28MPj/mSGDUw
 # DQYJYIZIAWUDBAIBBQCgaTAYBgkqhkiG9w0BCQMxCwYJKoZIhvcNAQcBMBwGCSqG
-# SIb3DQEJBTEPFw0yNjEyMDIxOTU4MzdaMC8GCSqGSIb3DQEJBDEiBCAy8IPwRrny
-# aHQKoG/gbgGHSjqpZaeOhexNVHvs4VakDDANBgkqhkiG9w0BAQEFAASCAgBXA09B
-# hSuJwRKdGLcI1UP3f4ee0ERFG4YT57a08xFJe1+ROMAWLUJp3Rvq+0hcBkilFQg4
-# j0sEb+0UTvfjOCau2RSk0bS/y4+k+xzh//yrLvVtharNIczlV1PsU5l8M+OMnmRe
-# HjjQF7UgqH7bJyMa68of1OH2c+bZJZMY12GxDvaBU7DTmPdQUobj3N5rzySBssmG
-# GrcM5JqxaNr/AutpcOJIJcH+ucelrBJQgSxbjbAoHIUGyWE9o0yr6baW9rQgC8O+
-# bDNeXLCvZ/JFCtfjx2N3RaK0ozGjxi8bAw5pJA5+QPwJxQqfGZcS0LndyHaczC7K
-# 7PPUWCFrDYCN6VCPZoFHTsWf2z0L4MfFjF6rwteYlFSi4Qftv2ugvmWxgim0Y0xO
-# BRsMNWw7mxKaLkUdWafe/NaUP+M+s8tGUicvlhHavIHQaiNVUMolbSXL2upi2j+S
-# HwbCfj57NWGMTLF2rSqOeMeleOeVA+0MOiNggAS14GFKJva5EPxHZE1h4AzxuCNj
-# KPbNN1nhuWrv3LnGCGDRlq5wKqTGU19nndICVPxF8Pb18DsRUxDEfHqYchirZOm9
-# S+siXL2x7ZyfGkU6xFGuwk7bO7MA3YwZ0gpd4/KzwUYFbhllCXoU1rI4XM/06gWT
-# rT/K3O7Q7nA91lfuIIk//Ay+OhiK41BlFSCNoQ==
+# SIb3DQEJBTEPFw0yNjEyMTExNjUyNTRaMC8GCSqGSIb3DQEJBDEiBCB1WBINUaB8
+# gZ2XieGmCXdd391e/fs+bx+ZxBZgb4R/DjANBgkqhkiG9w0BAQEFAASCAgCScYDN
+# hze2lJ+lEmIbfMRXIG1OtpMMWVKATBMjuKKdNfS0AiW91OAQFQc54CRGWJqYL1Rd
+# vPhXWBZnsIIv64lEvo3mD1CiBz7BtrkMh5E9enPdeUmtx2okuHWww/L0XPrOHJrP
+# qFuC+EiyaJ3RmAcucd73PKK+25x3Emx8+5210FHaRRYF8ROgwtKyNAQQSO2ZIacs
+# 5MsUcK+lyxwY+1NrfDiQxnAN3jG+6yzIp7urp4SwwOTeyZ+NvkV0njMjwGj/RsQM
+# tn/4nxuATtEnMu2jIwgNUFEol8GJyeknDv6E16WPskRF2W3paERNBSu3q5kKY/LI
+# hGe3wzCWOw2m6R/D+BTsGVMP3KwlP+ddYovOWa3XyFEpIDFLB3KxBYDBIjKiQuNi
+# Ky0b6mFG6b1QxviQ4jysT7cbw4wN8T7w4TJRY4lwFomeqA3NbWAQkRfZvqanyi41
+# vZzKmsBPdM8jSVtCnnVkGg/xUCuhTTmwOW5AWB3/F6Ia0p99w4tgq87TjzTezQ7w
+# W08RdJ1aHmru+CCkl6xj1upI9/34bBFJ24SZpsbIyxtT12yJ9kvk4g+4Gh+R5SA9
+# 8Bo8RxlHAfJpLrHQiZHhClhRv+fYGuxCIDtX5nRy2JafnPQO6U9GYr4BOrndxi6u
+# 3MZ8nveJfdFiDHrUM8MmQraKVTTfbDWqBhVX+Q==
 # SIG # End signature block

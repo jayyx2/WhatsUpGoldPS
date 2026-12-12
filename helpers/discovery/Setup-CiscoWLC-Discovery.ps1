@@ -529,6 +529,10 @@ if ($Target -and $Target.Count -gt 1) {
 
 if ($Target -and $Action -ne 'ExportToWUG') {
     if ($PlanOutputPath -and $Target.Count -ne 1) { throw 'Cisco WLC monitor plan export requires exactly one controller per run.' }
+    $inventoryProvenance = Join-Path $summaryDir 'wireless-ap-inventory-provenance.json'
+    if (Test-Path -LiteralPath $inventoryProvenance) {
+        Remove-Item -LiteralPath $inventoryProvenance -Force -ErrorAction Stop
+    }
     Write-Host "Mode: Direct SNMP bulk walks" -ForegroundColor Green
     Write-Host "Target: $($Target -join ', ')" -ForegroundColor Yellow
 
@@ -644,11 +648,21 @@ if ($Target -and $Action -ne 'ExportToWUG') {
     Write-Host "`nStep 3: Building summaries..." -ForegroundColor Cyan
     $buildScript = Join-Path (Split-Path $scriptDir -Parent) 'cisco-wlc\Build-Wireless-Summaries.ps1'
     if (Test-Path $buildScript) {
-        & $buildScript -InputDirectory $fullDir -OutputDirectory $summaryDir
+        & $buildScript -InputDirectory $fullDir -OutputDirectory $summaryDir -ErrorAction Stop
+        $inventoryPath = Join-Path $summaryDir 'wireless-ap-inventory-summary.json'
+        if (-not (Test-Path -LiteralPath $inventoryPath -PathType Leaf)) {
+            throw "AP inventory was not generated: $inventoryPath"
+        }
+        $provenance = [ordered]@{
+            Version = 1
+            Controller = [string]$Target[0]
+            InventorySha256 = (Get-FileHash -LiteralPath $inventoryPath -Algorithm SHA256 -ErrorAction Stop).Hash
+        }
+        $provenance | ConvertTo-Json | Set-Content -LiteralPath $inventoryProvenance -Encoding UTF8 -ErrorAction Stop
         Write-Host "  [+] Summaries built" -ForegroundColor Green
     }
     else {
-        Write-Warning "Build-Wireless-Summaries.ps1 not found"
+        throw "Build-Wireless-Summaries.ps1 not found at $buildScript"
     }
 
     if ($PlanOutputPath) {
@@ -751,11 +765,11 @@ if ($Action -in @('PushToWUG', 'DashboardAndPush')) {
             $apSplat = @{
                 InputDirectory = $fullDir
                 WLCAddress = $wlcAddress
-                WUGServer = "https://$WUGServer`:9644"
                 DeviceGroupId = $DeviceGroupId
                 PollingIntervalSeconds = $PollingIntervalSeconds
                 Verbose = $VerbosePreference -ne 'SilentlyContinue'
             }
+            if ($PSBoundParameters.ContainsKey('WUGServer') -or $WUGCredential) { $apSplat['WUGServer'] = "https://$WUGServer`:9644" }
             
             if ($WUGCredential) {
                 $apSplat['WUGCredential'] = $WUGCredential
@@ -771,7 +785,7 @@ if ($Action -in @('PushToWUG', 'DashboardAndPush')) {
             }
         }
         else {
-            Write-Warning "AP device export script not found at $apExportScript"
+            throw "AP device export script not found at $apExportScript"
         }
     }
 }
@@ -784,10 +798,9 @@ if ($Action -eq 'ExportToWUG') {
     Write-Host "`nMode: Export to WhatsUp Gold (No Discovery)" -ForegroundColor Green
     
     # Verify output directory exists with summary data
-    if (-not (Test-Path $summaryDir)) {
-        Write-Warning "Summary directory not found: $summaryDir"
-        Write-Host "Run discovery first (e.g., with -Action 'Dashboard' or 'PushToWUG')" -ForegroundColor Yellow
-        exit 1
+    $inventoryPath = Join-Path $summaryDir 'wireless-ap-inventory-summary.json'
+    if (-not (Test-Path -LiteralPath $inventoryPath -PathType Leaf)) {
+        throw "AP inventory not found: $inventoryPath. Run discovery first."
     }
     
     # For each WLC target, create/update AP devices in WUG
@@ -799,11 +812,11 @@ if ($Action -eq 'ExportToWUG') {
             $apSplat = @{
                 InputDirectory = $fullDir
                 WLCAddress = $wlcAddress
-                WUGServer = "https://$WUGServer`:9644"
                 DeviceGroupId = $DeviceGroupId
                 PollingIntervalSeconds = $PollingIntervalSeconds
                 Verbose = $VerbosePreference -ne 'SilentlyContinue'
             }
+            if ($PSBoundParameters.ContainsKey('WUGServer') -or $WUGCredential) { $apSplat['WUGServer'] = "https://$WUGServer`:9644" }
             
             if ($WUGCredential) {
                 $apSplat['WUGCredential'] = $WUGCredential
@@ -819,7 +832,7 @@ if ($Action -eq 'ExportToWUG') {
             }
         }
         else {
-            Write-Warning "AP device export script not found at $apExportScript"
+            throw "AP device export script not found at $apExportScript"
         }
     }
 }
@@ -829,8 +842,8 @@ Write-Host "`n=== Discovery Complete ===" -ForegroundColor Cyan
 # SIG # Begin signature block
 # MIImiAYJKoZIhvcNAQcCoIImeTCCJnUCAQExDzANBglghkgBZQMEAgEFADB5Bgor
 # BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCCVzjk6dgzK3z2H
-# iXM+G/8nyvbjluOJyp07b3+710DR3aCCH5owggWNMIIEdaADAgECAhAOmxiO+dAt
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCBbEM1/oQPP7e7w
+# ppkiU6M/6n1cNcQvewxkeCUhHaL2EqCCH5owggWNMIIEdaADAgECAhAOmxiO+dAt
 # 5+/bUOIIQBhaMA0GCSqGSIb3DQEBDAUAMGUxCzAJBgNVBAYTAlVTMRUwEwYDVQQK
 # EwxEaWdpQ2VydCBJbmMxGTAXBgNVBAsTEHd3dy5kaWdpY2VydC5jb20xJDAiBgNV
 # BAMTG0RpZ2lDZXJ0IEFzc3VyZWQgSUQgUm9vdCBDQTAeFw0yMjA4MDEwMDAwMDBa
@@ -1003,34 +1016,34 @@ Write-Host "`n=== Discovery Complete ===" -ForegroundColor Cyan
 # Z28gTGltaXRlZDErMCkGA1UEAxMiU2VjdGlnbyBQdWJsaWMgQ29kZSBTaWduaW5n
 # IENBIFIzNgIQB5zg5NEUf4XNOXPPdi036zANBglghkgBZQMEAgEFAKCBhDAYBgor
 # BgEEAYI3AgEMMQowCKACgAChAoAAMBkGCSqGSIb3DQEJAzEMBgorBgEEAYI3AgEE
-# MBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCA9
-# zohiOmJh/fNzJB+CWOuOFwRhMV2iVgnOoTTxxA10ZzANBgkqhkiG9w0BAQEFAASC
-# AgDV9CjTc8fq5TZlZKdzL6DB14xfmkJNiZIAxFCXI2kWIAFheFGzjkgl6uMKA/eh
-# H3wdZlwQQa5Jxj6Xy1h5ioVHdvkJqFKecDKmLL2WCR55qg1D6YWbdVuEObQVfYSP
-# gDrnmB9Ngy3zFdgc7TaEEBYDT6d+haV69JQi7uVqcwMvLuYOGlz8gL255oPMfpN6
-# OoPppBqDWYgGy2o95FBVRGgnUx0F5ddVSQBjCqWE1cNjfZ5+gClu1GTOGeLDA7pm
-# iVwywEyeByRIecGaEK7nUeDmvnUIM/fJIzN3ZJ94wtMlavhf4xgwL3Pu6pg7lkoC
-# k+Uop/Zkao2mfJ/muT2sn0FVEVFqhScL8hwHEJ/UAfrJkOfw4EusGCoK0q59lic+
-# WdWXGiEvhKB5rcd7hvaolemJbreMGo+CRFW+1+/NDGHhNwtMvP8hdx9VBs27ks/a
-# CzuI9LmB7XWU+jNAyPtAPet/ukesDshcU/WhZ3Rhp1RH7wnj+V8Cq7J/Qo5MlL3f
-# mqQqkPE/CBrCGTX4G6t9ngiR8pcxnRxXsV136w7knpIsOXBkXjBpw5pJ291evaOQ
-# xig99/GSH/aoZIDLrt44wG/yDLn/fK+29YGpKZBHIi5G5ZRokfzk2c1K6Zu5bYjj
-# vP5Jk2dU4GrjCX5Qhu5+M6LEBqVn1fX1bvvt/HlBXr8G56GCAyYwggMiBgkqhkiG
+# MBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCA0
+# bdBNMw5irpB8vuLIg2fYJmlnnY/MJym5vO1G3Qxr0DANBgkqhkiG9w0BAQEFAASC
+# AgBRyJGgQ1KJTFQBhWl5g8MQwCA54Jp92LlUdfLmzl6P20FPPfh+Ti67kGlntM/K
+# QAoZO8G7bdln3AR/4gF+8TW9Z9Xj003Ht9CMJv0oPa+4MQ/nmqvDhga/pozTaKww
+# HKTGA8oef413ADcjShWXzriMWlIQxVVrwWIWyVUrS7zeb4KfLYWIP/1uWa97qGcb
+# IPiD8e9KWGC+Qmjo8Qg6PCQ/PUrh7rghwloCmsHei2p4OFPYrdnzW1it7uJw+KWs
+# /asfawuQG3UpLdu9vU/sGhQPSi0Um7SmXS0SjZrCSLCeVVGijraYoL88Re+gTh2Q
+# mtMveldu1GPPAYmjtj26FA4tUp71kvR9/jPJIg3vFfAa9qyQwfC46iebCOMyuQ/+
+# M8IiD8BZWgJsDUcTBallrG2P6ljkQ3p9vVz8NaewYOniQmLo0elIt80tnWasL829
+# SIi07T8XyOW/coTZ/0KRZ9P3gTq4VFltsG7hT3+NfWmxB1vjxOipddxqaZ/CKRkO
+# f1dHwXtTHYIF6REe0kBJZ9qnRm9RToDXr3VscwEtL/uENatepN8hXoXSSvRoI6GS
+# yvtIXP1lYQQV4WPrUt9EotTWvNLoFQvU4/VkJn7soHXEvWnV1gHCGN035qEc//fU
+# baEakG/qcR66B/OHKzUL2lIsz545FPaweuZ4lgVopHeIeaGCAyYwggMiBgkqhkiG
 # 9w0BCQYxggMTMIIDDwIBATB9MGkxCzAJBgNVBAYTAlVTMRcwFQYDVQQKEw5EaWdp
 # Q2VydCwgSW5jLjFBMD8GA1UEAxM4RGlnaUNlcnQgVHJ1c3RlZCBHNCBUaW1lU3Rh
 # bXBpbmcgUlNBNDA5NiBTSEEyNTYgMjAyNSBDQTECEAhP3DNPfkVO28MPj/mSGDUw
 # DQYJYIZIAWUDBAIBBQCgaTAYBgkqhkiG9w0BCQMxCwYJKoZIhvcNAQcBMBwGCSqG
-# SIb3DQEJBTEPFw0yNjEyMDExMjQ2NDhaMC8GCSqGSIb3DQEJBDEiBCAnZggXZDAP
-# 6vabuvclSZuDk7qreMUB4aAFNUHaghfrmzANBgkqhkiG9w0BAQEFAASCAgAepHsj
-# 3mBRhyKdW0/0Qb6VShySbQnHNBeULx60H+lN3NLXpIp7GbxFFCW0zJfU1YdMA5Xf
-# GBykPJ6iWAxOvw6xJFhqSwac5030gn3ZeCX0GitWmWfeCl7AlDS8KvFDvA9z+UyF
-# f8gqEVhuvMNoXHYXlrWAYXC2JNuxKptDcPcpR/dw5d3cr3csp6xU5i1HL2699G99
-# UTtvLwvr9C/HW+XVslXmWZKTgbJkwFtToL5j5/Xpi1wFdDGPnwsMhxC+KQsusigB
-# nuar+wuapk/x4HmaLFP0mCvO4r1EpDuqKI6CUVPmidXk9Dyhhz+3xxLhlDXbcNQH
-# gM6csHlN+fNLuPHXcrWvLOPoLKj3qf7qICEpllYjWNcEsInxZ0DN2P0WkmjJX+rU
-# 18tG1wFbSIa2rdJ+bb/mgkeOH5n2oZcIqAKtYQb6Nr1YvA5TY9q+tNNUB5JbGu4v
-# cewrVo/CARj45YWo0AEQw6Dbo3pVie+VexB5+2bZVV5ihaknCwTBA9l7D37CuWRT
-# j/aek4gvJ7HjTh1trvYnCyVl0jeiBQj4bDlS1lGsL4vwPh6JCalPDFF2+wB/wHoc
-# e6eKf6+y05ifjMqK7YxQ18qC58EmJu+vlZ2l6lGzBwd9aWKuW7YTbv8Lohf9purX
-# 6cfDgg/ZXbNnaZXfAM9KSsmX3di8pt7CS4ZcvA==
+# SIb3DQEJBTEPFw0yNjEyMTExNjUyNTdaMC8GCSqGSIb3DQEJBDEiBCDnItxRe4CD
+# LUpBDG9u0pUtKUBKJTjgxsuF4M6JwijGADANBgkqhkiG9w0BAQEFAASCAgBs++WU
+# hwLEBUbp2VWR/67eCXvVwfIOIWL8Nt4pYuhJbcPAUrxe38Wb/cATmklF1c1QrC9e
+# R8DZcUXxjsTG9aRZtQiZ0M2dtoDQHrDwCzgDyThef/ihQ0JrUSiABaOwuxT/sY0B
+# cCVkdRJVjT0HVtTRyfpoTPhhoci1314m+RAvcZxbwcLa6OTNb4uadqER3t+BgFTP
+# F41NznjZJ+RzTI7MyMhYIUifLjsmjlc6P9QMna3FjezIFhCd7YdCbZh4JlxB5TLM
+# l0ODAh+3kbCwaGpM5XeJN6plHknUVVkOOaufhGSBNYijoGQuXCSr4wzfWMOWCw8R
+# qlrWaEr0q7h5hD6AgGwwC3b5Vauzg6t5HWXQr7zF3fkEQ6FSdIlNWoUn1SOigtbU
+# vyMAuC5/wq/st9/XjlK8h8ON+dnJDpLLm9NuHsoDyG41Clq7JfqwRGOAGDR0MKhB
+# dQdBuMDIN2v4w2v6L+GfqI8rzfYJD/MtQuYWISnGbPZSysbJpvMXgDmeaVHe4RDa
+# 2NYmbRyRLutKmK8t6m6rzLt6ik1lrl/c/Eq5GzIaK4YGkvm8Ul6czven8JeCvB0a
+# QYnFRNpaSz/TwwVdz8ZvBtkHOzzjeHPOer3IDjjVZP98hTqelPgAIq9nMI/PE2dV
+# C6RIIqYl7JzX1Wlfiua2SZiOVkRs3uojePBYTw==
 # SIG # End signature block

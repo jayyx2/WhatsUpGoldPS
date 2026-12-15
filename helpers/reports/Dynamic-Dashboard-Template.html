@@ -1,4 +1,4 @@
-<!DOCTYPE html>
+﻿<!DOCTYPE html>
 <!-- Author: jason@wug.ninja                                          -->
 <!-- Dynamic Dashboard Template for WhatsUpGoldPS                     -->
 <!-- Auto-generates summary cards and data table from any JSON input. -->
@@ -85,8 +85,7 @@
     <script type="text/javascript">
     var $table = $('#table');
     var allData = [];
-    var activeGroupIndex = -1;
-    var activeCardIndex = -1;
+    var activeCards = {};
     var cardGroups = replaceSummaryCardsHere;
     var thresholdDefs = replaceThresholdDefsHere;
 
@@ -203,31 +202,24 @@
 
     function applyCardFilter(groupIndex, cardIndex) {
         var card = cardGroups[groupIndex].cards[cardIndex];
-        // Toggle off if same card clicked again
-        if (activeGroupIndex === groupIndex && activeCardIndex === cardIndex) {
-            activeGroupIndex = -1;
-            activeCardIndex = -1;
-            $('.summary-card').removeClass('active-filter');
-            setTableData(allData);
-            $table.bootstrapTable('resetSearch', '');
-            $table.bootstrapTable('selectPage', 1);
-            return;
+        if (activeCards[groupIndex] === cardIndex || card.filterField === '__total__') {
+            delete activeCards[groupIndex];
+        } else {
+            activeCards[groupIndex] = cardIndex;
         }
-        activeGroupIndex = groupIndex;
-        activeCardIndex = cardIndex;
+
         $('.summary-card').removeClass('active-filter');
-        $('[data-group-index="' + groupIndex + '"][data-card-index="' + cardIndex + '"] .summary-card').addClass('active-filter');
-        if (card.filterField === '__total__') {
-            setTableData(allData);
-            $table.bootstrapTable('resetSearch', '');
-            $table.bootstrapTable('selectPage', 1);
-            return;
-        }
+        Object.keys(activeCards).forEach(function(gi) {
+            var ci = activeCards[gi];
+            $('[data-group-index="' + gi + '"][data-card-index="' + ci + '"] .summary-card').addClass('active-filter');
+        });
+
         var filtered = allData.filter(function(r) {
-            if (card.filterValues) {
-                return matchesFilterValues(r[card.filterField], card.filterValues);
-            }
-            return true;
+            return Object.keys(activeCards).every(function(gi) {
+                var selected = cardGroups[gi].cards[activeCards[gi]];
+                if (!selected || selected.filterField === '__total__' || !selected.filterValues) { return true; }
+                return matchesFilterValues(r[selected.filterField], selected.filterValues);
+            });
         });
         setTableData(filtered);
         $table.bootstrapTable('resetSearch', '');
@@ -373,13 +365,6 @@
         // Update row counter when table data changes (cards always show overall totals)
         $table.on('post-body.bs.table', function() {
             updateRowCounter();
-        });
-
-        // Clear card active highlight when user types in search box
-        $toolbar.find('.search input').on('input', function() {
-            activeGroupIndex = -1;
-            activeCardIndex = -1;
-            $('.summary-card').removeClass('active-filter');
         });
 
         wireExport();

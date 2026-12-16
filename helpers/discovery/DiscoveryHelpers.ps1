@@ -64,6 +64,8 @@
     - If you persist the plan to disk, no secrets are included.
 #>
 
+. (Join-Path $PSScriptRoot '..\DiscoveryCertificateValidation.ps1')
+
 # ============================================================================
 # region  Provider Registry (Standalone   no WUG dependency)
 # ============================================================================
@@ -97,7 +99,7 @@ function Invoke-DiscoveryRestApi {
     try {
         if ($IgnoreCertificateErrors) {
             if ($PSVersionTable.PSVersion.Major -ge 6) { $parameters.SkipCertificateCheck = $true }
-            else { [Net.ServicePointManager]::ServerCertificateValidationCallback = { $true } }
+            else { [Net.ServicePointManager]::ServerCertificateValidationCallback = Get-DiscoveryIgnoreCertificateCallback }
         }
         Invoke-RestMethod @parameters
     }
@@ -517,6 +519,10 @@ function Invoke-Discovery {
             Write-Verbose "Found $(@($items).Count) items on '$name'"
         }
         catch {
+            if ($ErrorActionPreference -eq [System.Management.Automation.ActionPreference]::Stop -or
+                (Get-Variable -Name WUGDiscoveryFailOnProviderError -ValueOnly -ErrorAction SilentlyContinue) -eq $true) {
+                throw
+            }
             Write-Warning "Discovery failed for '$name' ($host_target): $_"
         }
     }
@@ -4802,8 +4808,8 @@ function Write-DiscoveryStats {
 # SIG # Begin signature block
 # MIImiAYJKoZIhvcNAQcCoIImeTCCJnUCAQExDzANBglghkgBZQMEAgEFADB5Bgor
 # BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCBUuJN0IyF4P1tr
-# k0Biie3m4QcQGF0YTLwIJujbzam+c6CCH5owggWNMIIEdaADAgECAhAOmxiO+dAt
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCBqSWpG1YD2scpz
+# hb47FCKdbv5ho8ATpV/8hLdKIwT+w6CCH5owggWNMIIEdaADAgECAhAOmxiO+dAt
 # 5+/bUOIIQBhaMA0GCSqGSIb3DQEBDAUAMGUxCzAJBgNVBAYTAlVTMRUwEwYDVQQK
 # EwxEaWdpQ2VydCBJbmMxGTAXBgNVBAsTEHd3dy5kaWdpY2VydC5jb20xJDAiBgNV
 # BAMTG0RpZ2lDZXJ0IEFzc3VyZWQgSUQgUm9vdCBDQTAeFw0yMjA4MDEwMDAwMDBa
@@ -4976,34 +4982,34 @@ function Write-DiscoveryStats {
 # Z28gTGltaXRlZDErMCkGA1UEAxMiU2VjdGlnbyBQdWJsaWMgQ29kZSBTaWduaW5n
 # IENBIFIzNgIQB5zg5NEUf4XNOXPPdi036zANBglghkgBZQMEAgEFAKCBhDAYBgor
 # BgEEAYI3AgEMMQowCKACgAChAoAAMBkGCSqGSIb3DQEJAzEMBgorBgEEAYI3AgEE
-# MBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCDl
-# /WdVSHZQJ1qoZuitQT8Yhk4npr4EU/6SfJuPhNR1XDANBgkqhkiG9w0BAQEFAASC
-# AgAPLwKAU3ccKnmx+Yxa6pJwkrQxmy10CS+56pERk9XwJ1jJiXwX/BugE7bZAI5W
-# lcrK1ZaoycNCazHJrTL/BM0o3t+0c272lNOb5BIQsXxnl5KLVnm1Z906go17oPx2
-# NwN+/MGR3olBxkUTjN+5SOA9DplJY0D5nUSgyMR+iMCnWlhtc2keAIKxiQ2bfbbH
-# tJSh2JFWn5CTpml2yVS6VgwHYbFYyVmTIIisI5h5I5/f3I1DQ1ZEi+Z9a+WoVx1t
-# 3N6SCqHaO+oeRbWW1ag/h97LwzExWSHxFBI0UT4if6CyLN6PTKtN+u+v8tW1xhzC
-# VT8DzNzA2uNPaLwVl5KpRVooGnmHvhqac5LbMhRxQrwa/TGIhTrPMz6zy51GAhOk
-# ekQf1YZYmLcXu3YyYh49E21aZL5I4t8YOJnAINWcy+0DpjQnG/GEHjv5FMiGmuUO
-# h8OUmCBjDY4UfOulRbnOuYfTIdUnc0AxlE/XS/zgAp0JULUb2uzTYgkeXbT6tmFB
-# MCNftSGSXWRE8Cmx1BL91i5Vxi4twSpQbt73NJmuHMWQMcs3yCKtzE+6C9Mtth8s
-# pi9brw4w9M/gJK5pX3HwWHZa+muF7CwdYxUwalJb0Uzt6n1dwx3TSH/Md6WuMpx2
-# hlniH5hk6sh5aqg6/vEb3mYyG7v6jy/T4SCOH2Kn0fZ1JqGCAyYwggMiBgkqhkiG
+# MBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCCH
+# xC6xx1iZc5HDn+deFB9s5Pji0pgJcouaxNXIxeAhbDANBgkqhkiG9w0BAQEFAASC
+# AgC66fXkBLhJpBOj+M2klWAv2z+2xKYKjeiVj0YpcSx0Z2Zk9FNdpAVT58ptKU+h
+# h2zhWBkJ5UOz+ElLR2PXCkVmNRh7HAz9HoZwTdzIGa8WEo8jhvvbL0dlSTfY7Lny
+# NSCzIMM+46xi2Du4QN02A0FnQxzqwXeD9IueluqCvrkuc0qvswZP6vm0yM+yK5Vk
+# MTgV/o4DjS/DyBqCHYuGVNgP8Z4qCBJqG/g4KI6YyvWAnnPDw2VcjB1qaVHa4CsH
+# oZ103f+WaWo9l6uTccE2D9gwDn/4/x9nVvk/lAgLgLRAh7knhIsBVETB+gXzIXK8
+# LXJ+5OzCmnfpvnZET+EKBeo1pxbfdMnAFDr0TGHitGYxoruVOvDiYqgK7eNbXs9a
+# pXH6vMSbIKHe53cYznffqGbni4V+xvD+MNrBSpeI13jKWQ4WNKmKzvSIutrk7BT4
+# vbPl/f2AQ+c72daR7QNNQY88s5VnvbX4c+7NE4aE3ZUgJD+pHPlGt0I1Lx5iUOtr
+# d/tBe3LhOmiNeF3wRTX65TA17JEzh35cINUhmJQGMtjAEbnStbydu4jQFj7r8stC
+# r/k/5mRsWVqwWZulgiHZxGZGVmypWdarc9OqDkpas2TmfxYf1x2P8v474JVKzTB1
+# Uv+eJpG9kXUYBoB87ww8b+OwsI/Sj2oIMws5geijzZz2gKGCAyYwggMiBgkqhkiG
 # 9w0BCQYxggMTMIIDDwIBATB9MGkxCzAJBgNVBAYTAlVTMRcwFQYDVQQKEw5EaWdp
 # Q2VydCwgSW5jLjFBMD8GA1UEAxM4RGlnaUNlcnQgVHJ1c3RlZCBHNCBUaW1lU3Rh
 # bXBpbmcgUlNBNDA5NiBTSEEyNTYgMjAyNSBDQTECEAhP3DNPfkVO28MPj/mSGDUw
 # DQYJYIZIAWUDBAIBBQCgaTAYBgkqhkiG9w0BCQMxCwYJKoZIhvcNAQcBMBwGCSqG
-# SIb3DQEJBTEPFw0yNjEyMTExNjUyNDZaMC8GCSqGSIb3DQEJBDEiBCC/z165fK7C
-# JBdcuPbPXttDiExOGDITgMarjFB+Xba1dzANBgkqhkiG9w0BAQEFAASCAgBYZ3Yq
-# ZE8qZKV2QO53vu1UNPVVDp0Wjqd0Xamj//aV7cE53XIIBI+4PkLir9hpSklXP6+9
-# 42HAC3bUBnQ5cullFfxyeK5ddY24Sa+mDMxkVKwuJi+DNwAqTQJZxc9qPOL/1NOe
-# Eask27xZTFqV3iS0hhdLu8CD49lRCsUeP6SzipnRfCKrXhCA5Jjo4vejxCZ07CX0
-# XpqdVIzoEqMTR8ocuJQrv+cR0zgx1Sua5C4zdyoApT4G7VFFiJBAgSckg2iA0xDy
-# gss09OpIbZfjhMWJWdQ6hTUEeH9mFn+jPj0t6tCb6k+MUP8/7oVc9mrBYuhrNGGi
-# iPUtcJ4dyLI+YhpyIzKm0Uu3johhZF02FtU/ujbiFiefCHyC3hIR7IH1j7mvHonS
-# 0ZMpqooPwB4NujmCz8ZD37Z1vv+ceJDPlPbevNU/M0wobPnm4asFCiRyYi5ktH8E
-# iBnv9QEdmVFPJ4ZZ3GwX5PzVbo/eBhlqzG7/CALe7jPA+jC8xNWA6AGtfdXevTRz
-# cl+Ci4mQsR1Jgy5hd5oziWJHUtNu/RFpJysbx3c4Qf6xsP8aeJAccwIlo9o4BZfv
-# zUfBcdYZHdgEn7nGPbmlMFuUE5Fpn34vRaZpoQnAzF3iuVW1ED0ZP/HBc7Y6jOOa
-# 9PgcrTLc+K7KtW0w2Uo9T0G9KxuPsjOWgNoYNQ==
+# SIb3DQEJBTEPFw0yNjEyMTYwMDA4MDNaMC8GCSqGSIb3DQEJBDEiBCBggVWNzkaF
+# qskmR7pq4Oyn2QDJZMH2jK6ogDER/FSzjzANBgkqhkiG9w0BAQEFAASCAgAy7kpW
+# ydFp3GWSd2CnQE5AB30isO0eqSwlHZSYGcuvd46fY/BKSBUvuzk1VI7+z4eX/7JR
+# Fd3vYV711jt8n5mqZE13KrCpYcbGlM+QbtK21cu+CqLvfbzOndbwjd+0EdSFTpP7
+# 9fzlw/gtHCH+l5HZ8d81bEBn4COU9IHxsE/pIhjim08yrfY+7pQlctSq/8NS+6Tv
+# ma5eQnJpktn2Znng9Ad376Da8mKFLXRhIsBum6264HfKJUf0CfvYHjadqpqIoJwp
+# rY2M2NrAaNha1Ovq+gOP07fs0LQRxrlzaNKeknlgZebST0LnNjugtDObXalcAbPJ
+# 45FFV6hAt0Q/rFaLQyuZ4AIc3TcNqUby7O9t8ly7LuIm621MUBA6RAXzyBQqrbBu
+# 3LwbDrEApNfzV2/Wit0OsPQEBGwH77NoNIynIHVsdE7Ol4v/IUkjlW7hPyDSCEdN
+# 47JmqpArAyaV6NORiiO36mNb9URAI+QVMa5uj2zsyt/fifJsxIqnw1mrggUyJnWy
+# YOhrtJJLnRYPr9LLx1J8k9ITq7h43ZK0kvW1L8B87c9hSi4Rwo8c1YQxq+WzV+Vk
+# +bOFgxdbeJVMZ53TK3YgLxZ4fEsiuhaxVJGlK0ZlKCnRvIQ0e9jAlmcADRNTXSQB
+# sslHpd0hHH5PgoR62dyDeIxsgWQcMFCppqSQTg==
 # SIG # End signature block

@@ -68,6 +68,8 @@ Last Modified: 2024-09-26
 https://docs.ipswitch.com/NM/WhatsUpGold2024/02_Guides/rest_api/index.html#section/Handling-Session-Tokens
 
 #>
+. (Join-Path $PSScriptRoot '..\helpers\DiscoveryCertificateValidation.ps1')
+
 function Connect-WUGServer {
     [CmdletBinding(DefaultParameterSetName = 'VaultSet')]
     param (
@@ -445,16 +447,7 @@ function Connect-WUGServer {
                 # Scope SSL bypass to the WUG server hostname only (PS 5.1 limitation: callback is process-wide,
                 # but we check the hostname inside), so other HTTPS connections are still validated.
                 $global:_WUGAllowedSSLHosts = @($serverUri.ToLower())
-                [System.Net.ServicePointManager]::ServerCertificateValidationCallback = {
-                    param($sender, $certificate, $chain, $sslPolicyErrors)
-                    if ($sslPolicyErrors -eq [System.Net.Security.SslPolicyErrors]::None) { return $true }
-                    # Only bypass for the WUG server hostname
-                    if ($sender -is [System.Net.HttpWebRequest]) {
-                        $reqHost = ([System.Uri]$sender.RequestUri).Host.ToLower()
-                        if ($global:_WUGAllowedSSLHosts -contains $reqHost) { return $true }
-                    }
-                    return $false
-                }
+                [System.Net.ServicePointManager]::ServerCertificateValidationCallback = Get-DiscoveryHostCertificateCallback -HostName $serverUri
             }
             Write-Warning "Ignoring SSL certificate validation errors for $serverUri. Use Disconnect-WUGServer to restore validation."
         }    
@@ -534,8 +527,8 @@ function Connect-WUGServer {
 # SIG # Begin signature block
 # MIImiAYJKoZIhvcNAQcCoIImeTCCJnUCAQExDzANBglghkgBZQMEAgEFADB5Bgor
 # BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCCmvbHb4HnB5vtS
-# rLtkqMMXg/w8nls4PQHK3aBzTI+0bqCCH5owggWNMIIEdaADAgECAhAOmxiO+dAt
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCBPPe4vC5p22d06
+# sHR8Iwrn7St1BE4J26TzduNoNZ9AhqCCH5owggWNMIIEdaADAgECAhAOmxiO+dAt
 # 5+/bUOIIQBhaMA0GCSqGSIb3DQEBDAUAMGUxCzAJBgNVBAYTAlVTMRUwEwYDVQQK
 # EwxEaWdpQ2VydCBJbmMxGTAXBgNVBAsTEHd3dy5kaWdpY2VydC5jb20xJDAiBgNV
 # BAMTG0RpZ2lDZXJ0IEFzc3VyZWQgSUQgUm9vdCBDQTAeFw0yMjA4MDEwMDAwMDBa
@@ -708,34 +701,34 @@ function Connect-WUGServer {
 # Z28gTGltaXRlZDErMCkGA1UEAxMiU2VjdGlnbyBQdWJsaWMgQ29kZSBTaWduaW5n
 # IENBIFIzNgIQB5zg5NEUf4XNOXPPdi036zANBglghkgBZQMEAgEFAKCBhDAYBgor
 # BgEEAYI3AgEMMQowCKACgAChAoAAMBkGCSqGSIb3DQEJAzEMBgorBgEEAYI3AgEE
-# MBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCCV
-# mRxveQtEKBlK9OPRZZ+OiLqvjeRW6wDxJ1DWEsntrzANBgkqhkiG9w0BAQEFAASC
-# AgAWS4UOwd8EkBQI8qMSq2yfsmNeuQqGLH4uKIX6gsC1lT2XU6NyzGNDuMTV19Cl
-# ZP/9t5kY28LRY+ctvGcc5zYnz2kLLyRe6qY1VHUmQQYrAQdAFPq6VA3sSGnsOu8B
-# nwc7nKoSwVcmcHcOtSSbZ1nwjyawE7sSOfSgQSaC2UPJkhUP0tVTOuiwsMVXnADo
-# YXWCNyzzC5do2u/YMDuBNYizVlOhzwptBnHr7L5tEylSQrpF4kZLu5Va0idqqfeQ
-# R/SD8hFyiuMwh0zFcS9wEcZ8pYx/5kOxC0iTpotgTDf+GtFDzdaPDaY6FM7CSgOq
-# 54sNMHBbghJ9z7FKWu7efSqER3hVeqbbn+m+9fAdqnnh9h/E0gQBLm8vlR8uvs6R
-# fOBmkMA9T3xy9HxHb/6tRy7ilS2G5G+yKlHu10Czi4BnHqHxKXMhlg0fRV7w6pO5
-# 3REAARZNxCFTLtBVdHeMn9uI3Mb8UyDegwmR018G3AwjOMziozu25JuGCTLptDs5
-# gOnFBn34csYPTJVYh8aRgMWYupxet4fZy4PonYxxbz1y935uMUL/owQXbCst5daK
-# OPexK1/YSO40NbFz8WvTOxP/quBLupXPr7WS7c5Eb/4xd6H4Xz1NJ67j5MtfIXUn
-# qymJRUQdt+BZvCB3DqqPgACJYQQbdyTzTH5oyrJp0Sr8DaGCAyYwggMiBgkqhkiG
+# MBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCDn
+# oqrFWPnZRCD55pbmqRtUxO+ot3jkQzbM+w9Kj/HdlTANBgkqhkiG9w0BAQEFAASC
+# AgCSXQdkaRTGQZOhDuEFNz96aurFUhsoQOogkhPMXXYlZIY180xwW6KEugvPI0LR
+# DEjCt2Rs9GAOIAjFJGWt+eRNVDk6hjAom0DnXvZEvyHCWoOMMg03PrXaVzOBfJj4
+# ERCHJTsnrSQD+qrh+8WVNvZHbcKj4j4oz9Vijjx5RctfCsK3/hPgKHbL2Y+dlO3T
+# tez4zkoTgCoG5NqBqXYDIZ8TzuAwgtteNh8dUSDxljrE2rmxBi767jfZfxUSc0JE
+# 9H/6oxm5VDW5Wsb3MJOqWZRoNhg1oIx7Pa21NRMfwX9uglNL94d1FdecCWuJ+xL8
+# 1qovwFskCEpkHhoOLv0zx+9Wz8CiCJURp2/ad7FA1MVDK1JGEMH5jnncfbN6eARi
+# l8eW39XmP1OOhLhJc4keytW9TG5XIVGA7A6BalHumvtrHyqX4IwArZKuFHYbh774
+# 1LI22Gqys08l2D7nVjCqsEYMWA9LqSLO64mIku7Ld1Ldw7C8vzZnnj6eVWRXe8Ix
+# brY2M/rQJyRHGZA9PfxYwozhvwPTmMQ5Ul33vlnOBJuQhbA2QEZxn+Y4c1ETtC2P
+# BmYA4YU5jFBBf5e+VRnwRVX1amfB1ngEoD91CfzLAeoy/nu375qu/Vii6Y9C8rrp
+# TPi1VDwigVKiBtYmgS4TRWrTWDIoXByRozGB2NW0ERiIgKGCAyYwggMiBgkqhkiG
 # 9w0BCQYxggMTMIIDDwIBATB9MGkxCzAJBgNVBAYTAlVTMRcwFQYDVQQKEw5EaWdp
 # Q2VydCwgSW5jLjFBMD8GA1UEAxM4RGlnaUNlcnQgVHJ1c3RlZCBHNCBUaW1lU3Rh
 # bXBpbmcgUlNBNDA5NiBTSEEyNTYgMjAyNSBDQTECEAhP3DNPfkVO28MPj/mSGDUw
 # DQYJYIZIAWUDBAIBBQCgaTAYBgkqhkiG9w0BCQMxCwYJKoZIhvcNAQcBMBwGCSqG
-# SIb3DQEJBTEPFw0yNjExMjkyMzE4MTlaMC8GCSqGSIb3DQEJBDEiBCC3h8QvaEEz
-# BmhZSBE+C5sZ3j2Swy66yyJJSnBCp4Jc6zANBgkqhkiG9w0BAQEFAASCAgA8PtTd
-# CPfRfgAjXKaBbqnqi2sF371iqbwkv6hLI3MwhVPl6JLA6gqKyZNfy9CBn43GXe/5
-# aE5O1K3kcgQHRdC/6WVkYlCI1UiTOiy5AYQIjQHLeG2P1dr/X0tFrjS/Qzxjf5By
-# +0g0b8hww256wUPjgfK/PuDztkI2nUdeHul+YYoSPbMfNwA41yaj/cCgY7QdxASQ
-# 9z/W88H4/t8g1cH93D4UUcZ+QqWAJtZlHO+yRI0/OpKv8G3bk3U17hVmAVehfl6w
-# iFtkvKzO0FZ0BEg1iIfNFZfc+Ame29+cDqzP34lyNtzVTCYPGCzMNKKzrjDRfg0X
-# JoNlg3pCoRAzXyJQd/NEXjRcCtBS/FK/iKyqfxvAek7fHdRkeKOzxY938fSCbMnV
-# j8qNAQ+TpPK/uu4HmUbEUgkO/g+/N9iWwp0dT2ikn4Ad5Liq7fOdOvYXv/mXajPO
-# qUxFIaHQHiEe9cLxNE6ekkvuxPC9++vzh1mi+r9TnafRnIfmwPBnAAus3sEjgJOF
-# 4qddUlY8/UruUKBRTPgYgXrbNAe88oRgiaeD82kl4NaxDvRToo81GmWjjb7AQh58
-# h9Z/y6jAeWzo124XUywjv59M2wpD5Wetr43td3gSZuABpW3BFicOErSTxtiIrVuM
-# 9JVZYgqrW3OtUaWUlIsl57IoYPrl+CAdQ14o1g==
+# SIb3DQEJBTEPFw0yNjEyMTQwMjQyMTJaMC8GCSqGSIb3DQEJBDEiBCDj1QQFFE7O
+# SOO3zSqcYGu0LrAuqgzHwLIj+P3GIyH5UjANBgkqhkiG9w0BAQEFAASCAgCopmpY
+# nCy1ibX788BykTDY35q5ypf3DL+oMrqwxY73alAXb/63eIlZuNUxElbf+DkpmJdD
+# v4/luGVhBq4L1reYSBUH+pt72eqGJTufn+rxwTT6dixgzx4uw2ubsYlThw4zKfB7
+# ie06e1w3qzORXXDO9deSFuJWGK+4czg8MDVKfsFGF0lAk7y16EgdL3DFc2t7PqpZ
+# XX/ATTUAlm+o65wQxoBXjPERs3dl7ZkGWTlx+GxSg/wDjOgeRqrU6duEjIuzWCZI
+# Y5KE+owfZV2cTgtkYapsuNH38dKySlRZrUGBSYhvakDJ69Own0LY/0AUO/zdPOap
+# koyjRfw9F+BmwxRRDXCnB6dSRwqGQL7pUEC8CEktxYEBP0Jl59DtRqg/iAD9rVNh
+# 0LBOg9DpTn75o5BWDIDxwrTYS66vqlcOjRcvyje4MaqKzZLUgnNWDOapy+8LYDuT
+# vUj/NNJXzil89qGfhO/xMWub6i8MgunrzTZPrQrl0K1EvUohpYxBDBskPwrjkATh
+# Ni/iRIHTjRtcmuUqtAuEb0uEXm81Qd3w0+po9HDOuHLxDvZJhbNxLaA8JQHCdGp0
+# URVv4q3F/+SJ/807AETE6otvwizocBmWFazfWKYFfqbMrz7oBJOEoLSdLV+2XCp8
+# yXAuWfZif1I15PjgvYXANBub+mGYP1bzeCj9rA==
 # SIG # End signature block

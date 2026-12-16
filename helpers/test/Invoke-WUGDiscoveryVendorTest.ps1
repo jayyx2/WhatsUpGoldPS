@@ -139,9 +139,9 @@ $script:empty = $true
 $empty = @(Invoke-Discovery -ProviderName F5 -Target 'f5.example' -Credential @{ PSCredential = $credential })
 Assert-Test (@($empty | Where-Object { $_.Name -like 'F5 VS Availability*' }).Count -eq 0) 'Empty F5 inventory yielded virtual servers.'
 $script:fail = $true
-Assert-Test (@(Invoke-Discovery -ProviderName F5 -Target 'f5.example' -Credential @{ PSCredential = $credential }).Count -eq 0) 'Failed F5 discovery yielded a plan.'
+Assert-Test (@(Invoke-Discovery -ProviderName F5 -Target 'f5.example' -Credential @{ PSCredential = $credential } -ErrorAction Continue).Count -eq 0) 'Failed F5 discovery yielded a plan.'
 $script:fail = $false
-Assert-Test (@(Invoke-Discovery -ProviderName F5 -Target 'f5.example').Count -eq 0) 'F5 accepted missing credentials.'
+Assert-Test (@(Invoke-Discovery -ProviderName F5 -Target 'f5.example' -ErrorAction Continue).Count -eq 0) 'F5 accepted missing credentials.'
 
 $script:seenCredential = $false
 $forti = @(Invoke-Discovery -ProviderName Fortinet -Target 'fw.example' -Credential @{ ApiToken = 'mock-secret' })
@@ -219,7 +219,7 @@ $Context.Token = ''
 $calls = $script:fortinetRequest.Calls
 & ([scriptblock]::Create($activeScript))
 Assert-Test ($Context.Result -eq 1 -and $script:fortinetRequest.Calls -eq $calls) 'Fortinet active monitor did not fail safely without a credential.'
-Assert-Test (@(Invoke-Discovery -ProviderName Fortinet -Target 'fw.example').Count -eq 0) 'Fortinet accepted missing credentials.'
+Assert-Test (@(Invoke-Discovery -ProviderName Fortinet -Target 'fw.example' -ErrorAction Continue).Count -eq 0) 'Fortinet accepted missing credentials.'
 foreach ($provider in @('F5', 'Fortinet')) {
     $tokens = $null; $errors = $null
     $ast = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $discovery "Setup-$provider-Discovery.ps1"), [ref]$tokens, [ref]$errors)
@@ -553,6 +553,7 @@ try {
             'Setup-F5-Discovery.ps1', 'Setup-Fortinet-Discovery.ps1')) {
         Copy-Item -LiteralPath (Join-Path $discovery $file) -Destination (Join-Path $fixtureDiscovery $file)
     }
+    Copy-Item -LiteralPath (Join-Path (Split-Path $discovery -Parent) 'DiscoveryCertificateValidation.ps1') -Destination (Split-Path $fixtureDiscovery -Parent)
     Copy-Item -LiteralPath (Join-Path (Split-Path $discovery -Parent) 'reports\DashboardPublishingHelpers.ps1') -Destination $fixtureReports
     $apiMock = (Get-Command Invoke-DiscoveryRestApi -CommandType Function).Definition
     $overrides = @'
@@ -629,8 +630,8 @@ Write-Output 'PASS: template polling intervals use WUG API fields'
 # SIG # Begin signature block
 # MIImiAYJKoZIhvcNAQcCoIImeTCCJnUCAQExDzANBglghkgBZQMEAgEFADB5Bgor
 # BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCBDcRf8Vy6oNQVK
-# ijjHf3/6rM2WHDZUUbO96AylkwBy16CCH5owggWNMIIEdaADAgECAhAOmxiO+dAt
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCBou/Ix8oHSGxMk
+# Ej3eMp1Z/KwPTklwd4AzM7vKgYBX1aCCH5owggWNMIIEdaADAgECAhAOmxiO+dAt
 # 5+/bUOIIQBhaMA0GCSqGSIb3DQEBDAUAMGUxCzAJBgNVBAYTAlVTMRUwEwYDVQQK
 # EwxEaWdpQ2VydCBJbmMxGTAXBgNVBAsTEHd3dy5kaWdpY2VydC5jb20xJDAiBgNV
 # BAMTG0RpZ2lDZXJ0IEFzc3VyZWQgSUQgUm9vdCBDQTAeFw0yMjA4MDEwMDAwMDBa
@@ -803,34 +804,34 @@ Write-Output 'PASS: template polling intervals use WUG API fields'
 # Z28gTGltaXRlZDErMCkGA1UEAxMiU2VjdGlnbyBQdWJsaWMgQ29kZSBTaWduaW5n
 # IENBIFIzNgIQB5zg5NEUf4XNOXPPdi036zANBglghkgBZQMEAgEFAKCBhDAYBgor
 # BgEEAYI3AgEMMQowCKACgAChAoAAMBkGCSqGSIb3DQEJAzEMBgorBgEEAYI3AgEE
-# MBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCAg
-# TUDVVNS1r3pQ+MpP5uTaP+Wp1PGOXt9pitA75alvrjANBgkqhkiG9w0BAQEFAASC
-# AgBqUGQbXXvLomt+ZuQdwtG8Wnn75sffh18XyYD8keMGRvNyqBmT1kzIcd/cN1kk
-# 9b96VIMRmAiSCf7Z7k1Pt1C0byTkDAlJ/WGg5P07C42rH3Ww52tz1FHm7cvURY+v
-# M3UpSJhqr74E7BKv+McaVk8Hr6sVpluwe9wMrJ+4tkUHqesiBegpiVQiLyORGAjz
-# uYiZZw6xQkBtymXeJ1y0UfwTrIZOrfqvtgGPfpn7hit6jmBFEu0kdbjPAaxvsKCY
-# C9clNb+U7vt4kDZbICbBaZgkCn80ISh0XH+Gn9lfgxP6ExjmkWGuOvKirv32pdK1
-# ZIEZ4+T4OEHDgBTcVf4COTRE64hOOBsXEcLwqjpa30zCYFKfSfT/xpDLYKODvs1f
-# o61E6cymG/bbfoxDOU80oJ8O+uPRcAqR1lXJNaB7gqID71yzk8QYxWDeeEBYfjW/
-# R5PPOh/ZGjuVdh6qe9U/czED7LlQqqWtfKKhM2yOreq5L04Q0tzKfSzHvq84s088
-# pG4nCtu8rB1CZdE8LhkIE3MqZjWtuOaln3j4hrK90QcD4CkY7FDC9d5E+cPBCwm0
-# muC7m+H3PV0/zlQj/RHovqWZKv18YltekJ+ZX/2mF6OQHl3X5s0lWLlx5rhHcrws
-# wDzaBHaK63Tnmh3Uo6cZOW2XmdvwxBiTXCU10dRJu2oOr6GCAyYwggMiBgkqhkiG
+# MBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCDT
+# uAR08Rpdfxp5LTkJebTWgw7ICk33apxCI3sX+JwxKDANBgkqhkiG9w0BAQEFAASC
+# AgCNYa2icIWEpMBHsoFSa6bTv4OxMABYxU4cdcvca4mxujrusgTcKaxifoV+V0i/
+# YYw/39n5CTiU0lN2f5NBJ5gbcUtItoMlj7flSWzYZpwg9r3fhIhI9jw7rkw7IhD1
+# TmW7zKzIf5HQqQh9dkWcnYGaqpSxCE1M+KMEjfEmOWp4bK6l+ztJ8Q+esD1l9xox
+# gd6PtvdVD4RJCk2lguCG6gwZ+j927Fz+8cuRJxLvDlV9mpbN1QhRMktOldkopo9M
+# HEQBV2R0akNpZoYCkvq2UjbVLKN0WqPhFf8EW9qPqP/RyL39TngwoG231GSDYZzd
+# O3E4JTM0E1doHYtRkfIQtGTg/ZQKsYZceODDkQYzIWjyEOGutyNpc2X2Ho4PBnG+
+# fL2O3ZOwWiuTkWc1daS3N4AlnPoTEkGNKMsCaxLMbjM09jSQrYf6xKrj5VvMAZZg
+# j9EkNJCpL8jHZNmbAlW2HkOwnJ2Ps5Czi1GTjd8O43Hp0rXXVJx3f/CIWIAkCG06
+# 43tTqufaewxHmDMGnOk7mI47B7qrGbRJvDacG0hYQBv4r45cqeh6QVmWdYAnRoBy
+# ZYvo3FAZaCHL/I3Q78F+cz7DZd92irV3MYLEj5NR6gvPxoZ53s7pgb8kDXY+EQCb
+# ozaxOiqyaxmb2WTi+kICEWxyne0Y0IdknOnO5vW4LcoznaGCAyYwggMiBgkqhkiG
 # 9w0BCQYxggMTMIIDDwIBATB9MGkxCzAJBgNVBAYTAlVTMRcwFQYDVQQKEw5EaWdp
 # Q2VydCwgSW5jLjFBMD8GA1UEAxM4RGlnaUNlcnQgVHJ1c3RlZCBHNCBUaW1lU3Rh
 # bXBpbmcgUlNBNDA5NiBTSEEyNTYgMjAyNSBDQTECEAhP3DNPfkVO28MPj/mSGDUw
 # DQYJYIZIAWUDBAIBBQCgaTAYBgkqhkiG9w0BCQMxCwYJKoZIhvcNAQcBMBwGCSqG
-# SIb3DQEJBTEPFw0yNjEyMTExNjE1NTRaMC8GCSqGSIb3DQEJBDEiBCAAPX50lBZS
-# hR/Q+78x2o1FdCg/Udoh+BopMU2s5XwFgDANBgkqhkiG9w0BAQEFAASCAgAGo4K5
-# Xox9o8PcPAgrXsP0/fhT7OebEgVs74MYIfREoy+nyJjdfECfJjaeoMc+WtI6UoGM
-# GAVoDx2eSyNsyTxIwuqo8+INiqmhc4wSer4ds4Xgu+cW4Hhm8bLP94I/31mkrRSw
-# v2lxP7q5BKSl1qdgWEtNjeo2tWRzcBEvCTj9WkKX6nYQgQQE+nSxKqBYYN5M0vs2
-# 3TSlHaSRv3xSxHNGIUfYDNP0AeVsAJYRZDdZ/rB9MTIVPtBqQpKFSUh7tLyy+6R2
-# prQz81UbFrndyb09TZXElhePhxW61Zn3tb3J5mK4G5vklryCFhsqAW1uPsscDcFG
-# Ne++BUzlZ+nWjx9tLEgz3U3z0W2XlB3Y90+odRVN0CKUqVoKTsKmhaxeY7qPY8M1
-# RKzGlBmdq6GdL3bHtipsMLDaFTG9dkKTnl+KFXvYdRDYfKyHFS4pofpKHWq9n+N9
-# idIh2TlcFcLkwdTwteCCq2/T/Dx2hLZyOt+8EjWE97gC1Jy4DTx1AjUckbBZp3re
-# CrMWvu6MirZp/FW3EfzBDdXJyXdxsoqVLv2gnCDA1oqxgjxMmrEF67OMGsPgrF3L
-# XqRMv/wQs8CG0Yohdu3KDK08HXQBz9eqfzzt+66UPj46UtFZGaHVbmTKkDi3TKep
-# 7UMseXSNaqA1MD5bA8qc43Qyy0JfL6MwcOU77g==
+# SIb3DQEJBTEPFw0yNjEyMTYwMDA4MjBaMC8GCSqGSIb3DQEJBDEiBCDuw+bpXQdb
+# 3pf68oYK5d1FxjTSSyijf+s+AHvcNEMjHDANBgkqhkiG9w0BAQEFAASCAgCQ+8TQ
+# 9JxerOUWjAN8fDDsuGes2BFJTeya35qMgUHnJDqaZ9iKByU4/Z7Fl5pluaxLLQZM
+# 04Y7YMFlt22gkVNayeQ8qDK6ipVybiUVoM3U9NWQjGEHNMrvv0AceOKTnSTUHb8g
+# mUerIJCGzE/zLN8zMVB/oREbsrx8yvdy3SMlt9/2wjwv6Ys5TgS81uLS4lFyIXQs
+# LOEEgGMaduj8U9XJzlm3dwUvKadViJmMaGXicq8T3Km1pewKhsPCecpbzBK8Udda
+# JD6OnFrlTRzcsBEOPC0L65UfwgnBdiBb4OM8lN3aCEE5XjX7sNFRijRSJoN9Go8q
+# BADP8pAQspA5ac2aSwZfzK9ZXOtkLz0hkzydHJLaWljI5GukWwZBVDU2X50jJgd2
+# zPtjxbDi2ho6qbiSm0tpZNV5fIQUgUXgrtTMMpSRnTN9QvcgQdHkYXUoQdvUCuRT
+# SFNBUCxYqu7Numf1T5C42HspHzlNqWa4mpMqmY/aTNtR7LIa3eWB/MFVLopm3HAR
+# D0vzEth5CZ4A3rIuMuouOVFd8wHFgkVCRI7gFxtS4dmKj4x80iEioFOoW+7adtlB
+# 6bYq14v9uoSoCt4NNn3ZJZJ5AESd2T5kEca3Zjjvu0sscbf0RcikisQRTBoWpjhi
+# nResFDG2Saofn8/jl/V12ytrkrP67JmTj2oALQ==
 # SIG # End signature block

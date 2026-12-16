@@ -11,6 +11,8 @@ The discovery framework lives in `helpers/discovery/`. It follows a **provider-b
 ```
 helpers/discovery/
   DiscoveryHelpers.ps1                   # Core framework (vault, registry, orchestration)
+  DiscoveryProviderCatalog.ps1           # Shared provider names, setup paths and runner capabilities
+  DiscoveryTaskArguments.ps1             # Shared scheduled/immediate argument decoder
   DiscoveryProvider-{Name}.ps1           # Provider: registers itself + DiscoverScript
   Setup-{Name}-Discovery.ps1            # Interactive setup wizard for a provider
   Start-WUGDiscoverySetup.ps1            # Multi-provider launcher wizard
@@ -358,16 +360,61 @@ switch ($Action) {
 }
 ```
 
-### 3. Add to `Start-WUGDiscoverySetup.ps1`
+### 3. Add the provider to the shared catalog
 
-Add a provider definition to the `$providerDefs` hashtable with:
+Add a provider definition to `Get-DiscoveryWizardProviderCatalog` in
+`DiscoveryProviderCatalog.ps1` with:
 - `Label`: Display name
-- `Script`: Filename of setup script
+- The setup script defaults to `Setup-{Provider}-Discovery.ps1`
 - `TargetLabel`: Prompt text (e.g., "Enter host(s)")
 - `CredType`: Vault credential type
 - `AuthChoices`: Array of auth methods (if multiple)
 
-### 4. Required Conventions
+### 4. Integrate with the runner and scheduler
+
+The shared catalog in `DiscoveryProviderCatalog.ps1` provides each setup script
+name, runner toggle and target parameter, push support, and per-target execution
+policy. The tuning option catalog maps shared runner/scheduler parameters to
+setup parameters. Add the provider and applicable mappings there, then:
+
+1. For a provider with standard setup parameters, select it using runner
+   `-Providers` or scheduler `-RunnerProviders`, and supply targets with
+   `-ProviderTargets @{ Example = @('host') }`. Add optional setup mappings to
+   `Get-DiscoveryTuningOptionCatalog`; supply those with
+   `-ProviderOptions @{ Example = @{ ExampleOption = 'value' } }`. Provider-mode
+   schedules use `-Provider Example -Target host` with the same options. The
+   setup script may accept either one scalar target or an array; multiple
+   targets are rejected for scalar parameters. Existing providers continue to
+   use their named parameters. A provider with the standard SNMP setup
+   contract can declare `UsesSnmpProfile = $true` and supply SNMP auth choices
+   and a vault profile name in its wizard metadata. Its setup script must
+   support `-SnmpProfile`, `-SnmpVersion`, and `-CollectCredentialsOnly`.
+2. New providers default to reporting only. Explicitly implement and test
+   their WUG push prerequisites before setting `SupportsStrictPush = $true`
+   in their catalog definition. The setup script must accept
+   `-RequireCompletePush` and enforce complete discovery, credential, target,
+   and other provider-specific checks before making changes. Both runner and
+   provider schedules pass that switch on a push; the capability flag alone
+   does not implement these checks. Never route credentials, approval flags,
+   or other safety controls through generic tuning options.
+3. Add provider-specific wizard prompts, test invocation, or scheduling
+   behavior only where the standard flow is insufficient. Declare specialized
+   scheduled actions in the catalog and retain explicit approval checks.
+   The signed wrapper, legacy encoded command, and `-RunNow` share the typed
+   JSON argument payload and decoder; legacy argument strings remain readable.
+4. Add offline fixture cases in `Invoke-WUGDiscoveryIntegrationTest.ps1` for
+   both modes and all three execution paths. Exercise defaults, arrays and
+   delimiter-containing values, failure propagation, and push prerequisites.
+   The catalog parity check also verifies existing named parameters and setup
+   files; add a catalog-only fixture to exercise the generic interface.
+5. Document supported actions, credential and vault requirements, safety
+   restrictions, and validation limits in `docs/discovery-vault-scheduling.md`.
+
+Do not treat matching parameter names as proof of parity: verify the values
+received by the setup script. Preserve native monitor plans and explicitly
+distinguish skipped providers from failed discovery.
+
+### 5. Required Conventions
 
 - **Dot-source all dependencies** at the top of every file (never assume functions are loaded)
 - **Follow PS 5.1 constraints** (no ternary, no null-coalescing, no pipeline chains)
@@ -396,10 +443,12 @@ Add a provider definition to the `$providerDefs` hashtable with:
 ```
 
 **Constraints:**
-- Task runs as the **same Windows user** who populated the vault (DPAPI is user+machine bound)
-- Use `Set-DiscoveryVaultPassword` to add AES layer for cross-account portability
-- Execution: `powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass`
-- Transcript logged to `$OutputPath\logs\DiscoverySync-{provider}_{timestamp}.log`
+- A CurrentUser vault must be populated by the account running the task;
+  SYSTEM tasks use the separately populated LocalMachine vault.
+- The default execution path uses the signed task wrapper. See
+  `docs/discovery-vault-scheduling.md` for execution policy, vault setup,
+  optional legacy encoded commands, and PowerShell Core restrictions.
+- Transcripts are written under `$OutputPath\logs` with a timestamp and unique ID.
 
 ## Key Functions Reference
 

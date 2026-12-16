@@ -18,10 +18,9 @@
     Full path to the discovery script to invoke.
 
 .PARAMETER ScriptArgs
-    Arguments to pass to the discovery script as a hashtable splat string.
-    Format: key=value pairs separated by semicolons.
-    Example: "Target=192.168.1.1;Action=Dashboard;NonInteractive=true"
-    Values containing delimiters may use key:json64=<base64 UTF-8 JSON>.
+    Arguments to pass to the discovery script. New tasks use a json64 payload
+    produced by ConvertTo-DiscoveryTaskArguments. Legacy semicolon-separated
+    key=value and key:json64=value arguments are also accepted.
 
 .PARAMETER LogDir
     Directory for transcript log files.
@@ -105,58 +104,17 @@ Write-Host "PID      : $PID"
 Write-Host "WorkDir  : $(Get-Location)"
 Write-Host ''
 
-# --- Parse script arguments ---
-$splat = @{}
-if ($ScriptArgs) {
-    foreach ($pair in ($ScriptArgs -split ';')) {
-        $pair = $pair.Trim()
-        if (-not $pair) { continue }
-        $eqIdx = $pair.IndexOf('=')
-        if ($eqIdx -gt 0) {
-            $key = $pair.Substring(0, $eqIdx).Trim()
-            $val = $pair.Substring($eqIdx + 1).Trim()
-            # Handle special values
-            if ($key.EndsWith(':json64', [StringComparison]::OrdinalIgnoreCase)) {
-                $key = $key.Substring(0, $key.Length - 7)
-                if (-not $key) { throw 'Encoded script argument has no parameter name.' }
-                try {
-                    $json = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($val))
-                    $decoded = ConvertFrom-Json -InputObject ('{"value":' + $json + '}') -ErrorAction Stop
-                    $splat[$key] = $decoded.value
-                    if ($key -in @('UnitPrice', 'AWSUnitPrice', 'AzureUnitPrice') -and $decoded.value -is [PSCustomObject]) {
-                        $rates = @{}
-                        foreach ($property in $decoded.value.PSObject.Properties) { $rates[$property.Name] = $property.Value }
-                        $splat[$key] = $rates
-                    }
-                }
-                catch { throw "Invalid encoded script argument '$key': $($_.Exception.Message)" }
-            }
-            elseif ($val -eq 'true') {
-                $splat[$key] = $true
-            }
-            elseif ($val -eq 'false') {
-                $splat[$key] = $false
-            }
-            elseif ($val -match ',') {
-                # Array value (comma-separated)
-                $splat[$key] = @($val -split ',' | ForEach-Object { $_.Trim() })
-            }
-            else {
-                $splat[$key] = $val
-            }
-        }
-    }
-}
-
 # --- Execute target script ---
 $exitCode = 0
 try {
+    . (Join-Path $PSScriptRoot 'DiscoveryTaskArguments.ps1')
     if (-not (Test-Path -LiteralPath $Script)) {
         throw "Script not found: $Script"
     }
+    $splat = ConvertFrom-DiscoveryTaskArguments -ScriptArgs $ScriptArgs -Script $Script
     $script:discoveryTaskErrorCount = 0
     $global:LASTEXITCODE = 0
-    & $Script @splat 2>&1 | ForEach-Object {
+    Invoke-DiscoveryTaskScript -Script $Script -Arguments $splat 2>&1 | ForEach-Object {
         if ($_ -is [System.Management.Automation.ErrorRecord]) {
             $script:discoveryTaskErrorCount++
             Write-Error -ErrorRecord $_ -ErrorAction Continue
@@ -182,8 +140,8 @@ exit $exitCode
 # SIG # Begin signature block
 # MIImiAYJKoZIhvcNAQcCoIImeTCCJnUCAQExDzANBglghkgBZQMEAgEFADB5Bgor
 # BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCBC2k/f3lVMOQkX
-# 3S6JbKmNbmdKrnIA8p1hDqK63J+gs6CCH5owggWNMIIEdaADAgECAhAOmxiO+dAt
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCBNB7/8D9fkyUnz
+# FX4W7VjlwABOnDMDnrhZWk4DO9zcdqCCH5owggWNMIIEdaADAgECAhAOmxiO+dAt
 # 5+/bUOIIQBhaMA0GCSqGSIb3DQEBDAUAMGUxCzAJBgNVBAYTAlVTMRUwEwYDVQQK
 # EwxEaWdpQ2VydCBJbmMxGTAXBgNVBAsTEHd3dy5kaWdpY2VydC5jb20xJDAiBgNV
 # BAMTG0RpZ2lDZXJ0IEFzc3VyZWQgSUQgUm9vdCBDQTAeFw0yMjA4MDEwMDAwMDBa
@@ -356,34 +314,34 @@ exit $exitCode
 # Z28gTGltaXRlZDErMCkGA1UEAxMiU2VjdGlnbyBQdWJsaWMgQ29kZSBTaWduaW5n
 # IENBIFIzNgIQB5zg5NEUf4XNOXPPdi036zANBglghkgBZQMEAgEFAKCBhDAYBgor
 # BgEEAYI3AgEMMQowCKACgAChAoAAMBkGCSqGSIb3DQEJAzEMBgorBgEEAYI3AgEE
-# MBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCBe
-# 2kf3yQsh/N99cgCe1L9oURSUeAl61yy8UtlB/aMOrTANBgkqhkiG9w0BAQEFAASC
-# AgAsbeRv96yE0J63h3iU8nxNnMz7+VlLS14rrdX6XRfOncUzetx0oZhQgKoNLja2
-# aIAp6/tgT5nNR4i1faIU9PwnHTi9eJ0Qm466m4q8lkrtX0tJB7cNG05KmID8Gm3N
-# 7v1usz0d5zNq0+LIMPKr0CfR5OIqLScKxmS3kyqUwClnB3QkPVIUyyQHPColOfsX
-# +rxF3U+lsznxUPwcrKtc9XULR1yhgwG41GCZFf+J0cxmmJIkSmmeOH1UT6Rx7xoY
-# 9mrGgKKWWs43uGeV/CWZ2g5TkvsE7m8nvQE+bUS4MV8nIZp52D64ZZl8yBKOUfGh
-# E/CK7zBY87OFKspaWqllN8/Q5ZW5uk5PNY1RYMcmo+lA66IC9dcG7LgqeuQ102gi
-# sYte4Ri3J/8MadKiLYDWjRSe9PNb62SjxDqyDvs0Oh5yB/USaGrEmGmtR9YAx2FM
-# 5uqvoAz19Q0Nb4IIYjmZmnhV+3ZQNwryBjREQam9xKimKQyrvbbfAHp2iz0lI4JE
-# VZn410djssY/5Q6xVwksECBqU91cRn5htV+xtUPPbQDdC6AbmKr15pWMm6Nio5uG
-# TD9rksuXb3B7WRg5LiZ1vNwKG3Xb0FKL3a3HgjhDv1zGLkP/mlCWSTBOih58qy1i
-# /9i6bhmlaUocHB62hFOOZB2dgs32Ia+Xmz2dCNYDFDFO9qGCAyYwggMiBgkqhkiG
+# MBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCC+
+# nGSfhFaqwKHkWBSPQoUogOgKUNGMJr1SwCBNRedMwjANBgkqhkiG9w0BAQEFAASC
+# AgCFYIGJQjCRmNHIRL418z66+YHKAboDEeBuP2QSmvNrzRlWfUCHJpN0mvLe+Qbx
+# J4n5G2wPlAJO1NVilmGUt6Ui00FLLbZahL+OkeKZkR3KF5O6bt9Z5UbIsBZNmxZZ
+# TcVkkdA7ro2ELCnfequnXvcKT3x4TWdGKMQj4ol/nS6FDNIqlexJLbCXhTNirUbn
+# RgmEAPonrnGUQqigW2ZuGSHRLGi0NH7wrmH8qySitG0D0G+pFekINuGI7C5KFqjR
+# H0bkW/ecpu5D3PeBoCcAAm29mzdi42byLMKeEtPgmOB56IImaAgDF1zZCc8c8Dp0
+# ebZKhIRQaN2WOrtdO/ScTgcBpcLc8KxfN0y5QwwIBmJAHO0/Kp9A4u8HF8kAMax3
+# h60gk4ytMzw5uJyRRF6E3uEQi3xfRP+ka5fERo0yqeSjBL1ab7tcAovuH8W8fsA3
+# vh9/qMZ34E/NPwLorUrB/Ue6+eb50bfE7Nc2BijonugcmVos2Z9nDMSkhwv9oRsR
+# vRXPyNjxxcmP6Bl4YEduQ2rh7IjLGi91sIp8ez/6JiudNtmwXETYTmjSCnGEsEIP
+# xDmxbIzIyIVy0JXx1/8xI5UxcWlbpaKRVJOdQTw9YD5SWuYESC/eZuJdQJaZubqY
+# tS+s5G05W70MC8p9WpfH5u3AmfyFKeCFWv2lD8yGLlbX2KGCAyYwggMiBgkqhkiG
 # 9w0BCQYxggMTMIIDDwIBATB9MGkxCzAJBgNVBAYTAlVTMRcwFQYDVQQKEw5EaWdp
 # Q2VydCwgSW5jLjFBMD8GA1UEAxM4RGlnaUNlcnQgVHJ1c3RlZCBHNCBUaW1lU3Rh
 # bXBpbmcgUlNBNDA5NiBTSEEyNTYgMjAyNSBDQTECEAhP3DNPfkVO28MPj/mSGDUw
 # DQYJYIZIAWUDBAIBBQCgaTAYBgkqhkiG9w0BCQMxCwYJKoZIhvcNAQcBMBwGCSqG
-# SIb3DQEJBTEPFw0yNjEyMTExNjAyMDZaMC8GCSqGSIb3DQEJBDEiBCA/OvfGRT+D
-# a+CUtc0Vy13/JKSvVRHymGpnMV3W68eJczANBgkqhkiG9w0BAQEFAASCAgBNwROO
-# IF4BWtXTXYpPRivCs3lW5b9Mq+ZtOwNN7zakrEPk5GLq/49oNVP6VFKQLmkhcGZU
-# E+HoTfOvy9/SJkRvHj9hsdK03bhQN0O/3uuD//x5u3eTqUUxuGZT3iISdSLiaOkb
-# wLg38bBiwGkmk3r49oeOah7I3NUC7/umnYYO6u4dhGB1pY55qeQUuPYG4hNAbwil
-# dmM5dzcReieJQYMveh0leKFKUjaIPC5jL0VLra2PsV4/+0wBBsuiAf6/zVkv37We
-# sa0zHuZBztbUg5kHMb7Jf1gJ8GuI/RKPMdmh/PTkGbZt0j/DQQDw1EWpReYM8YGi
-# cJZ4Ju7kLjlqCZVbvFSntScTb5Nj61KrmPwYmmz15CYq3m8l0GmWZbTPLXyJRZVF
-# VBOk24YDdwhuF89wnG/zO9UWFhC4DQ63edaK5WS6ukbM1u1M1n4dAX9mM8xgSBiY
-# ekuO+zJSyhKycybzLTANXwfNY8uc7F8G5vK1fSP2hEOKKxCwDPdiG2nWfEDkr4tI
-# +trOoFAGGgvwIVm5+vOEgsWCAN4+9V+dEArCluDCgBUu4gYD50IHxko5FDIsVpZe
-# S0Wj7qEo9ft/jIm9v5UL8LH24ZzRxeiiA1KbYRfLG7Yk5Paw9Zm70xwogPLdqBZF
-# N6zcnRrDJkYh4Vlc9wVEIJ1YZEZO8J+HCvJjeA==
+# SIb3DQEJBTEPFw0yNjEyMTYwMDA4MDhaMC8GCSqGSIb3DQEJBDEiBCBm01LmrxLl
+# qRgpfo12oFvHjAQfPcpX3k6xgqV1hlKHtjANBgkqhkiG9w0BAQEFAASCAgAHH+JZ
+# lTMwuce2S5uU0i1M2Q1dFb3b053K0j+qCUjWIT65Knzusa68h43IyjxP1k/YWit+
+# r1CW5iBJsgvY7Sn1tuaC0L8epB/R9dBhb37CFUYwjtp1g8svttXYSC+QWWQ099Ox
+# USgOjEyQxFZeh+vVEDYc7zGl2DsGA94jbpQomBIluYwYnRTNnO2wAJK70xVl7Nm4
+# ZFxMsOKytE22ynYVIREliPotXtI53iN1NYr9ZWTSOErLSed7vn3SwcnlF7BHwxu1
+# gZiOw1JeKiOVAH2VGPfozOQ86dt9XTVLLh3+/H6NfeoYcs4DxDDsalPTlTHaMqQ5
+# M105bVU+5fAlT5n5+myrPPkTzfZLUaZLgkW/z+ChX6nHMredPeeDQi0/L7WQ7+bD
+# 2nd609ss7wYCQ4E7i/MZuYyL/8A6POyO2Ej9phqftkcgqfYd4Ldm29ZBpxZnEMtx
+# ggv8BxJ99YIaaDAObr7TOc7XNB7PDJN7rhu7SezDXfy0bPI46+D03Jd1lEZqEvQI
+# 9lh9J68qyWLZZntBSNzRMHNPFAaEx1Cdco/6c991OefnJCA5BKgDTQTp5NWSHPnE
+# c73XB77K9y7SnSV++zQaf79gZi2FeOskPynEPJgvG7t1lqaumX7aG8AoJI5Hs4sd
+# VTCreEzvoCU4ftw1baKvrrFY3BGVkOaGHSyeWQ==
 # SIG # End signature block

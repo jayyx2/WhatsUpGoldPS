@@ -80,6 +80,9 @@ $scriptDir = Split-Path $MyInvocation.MyCommand.Path -Parent
 
 # Dot-source shared helpers
 . (Join-Path $scriptDir 'DiscoveryHelpers.ps1')
+. (Join-Path $scriptDir 'DiscoveryProviderCatalog.ps1')
+$providerCatalog = Get-DiscoveryProviderCatalog
+$snmpProviders = @($providerCatalog.Keys | Where-Object { $providerCatalog[$_].UsesSnmpProfile })
 
 # Set vault scope before any credential operations
 if ($VaultScope -eq 'LocalMachine') {
@@ -111,337 +114,10 @@ if (-not (Test-Path $OutputPath)) {
 }
 
 # Provider metadata - defines what each provider needs
-$providerDefs = [ordered]@{
-    AWS      = @{
-        Label       = 'Amazon Web Services (AWS)'
-        Script      = 'Setup-AWS-Discovery.ps1'
-        TargetLabel = 'AWS region(s) (comma-separated, or "all")'
-        TargetDefault = 'all'
-        TargetParam = 'Region'
-        CredType    = 'AWSKeys'
-        CredVault   = 'AWS.Credential'
-        AuthChoices = $null
-        ApiPort     = $null
-        Notes       = 'Requires IAM Access Key + Secret Key with EC2/RDS/ELB read permissions.'
-    }
-    Azure    = @{
-        Label       = 'Microsoft Azure'
-        Script      = 'Setup-Azure-Discovery.ps1'
-        TargetLabel = 'Subscription ID or name filter (blank = all subscriptions)'
-        TargetDefault = ''
-        TargetParam = 'SubscriptionFilter'
-        CredType    = 'AzureSP'
-        CredVault   = 'Azure'
-        AuthChoices = $null
-        ApiPort     = $null
-        Notes       = 'Requires a Service Principal (App Registration) with Reader role.'
-    }
-    Bigleaf  = @{
-        Label       = 'Bigleaf Networks'
-        Script      = 'Setup-Bigleaf-Discovery.ps1'
-        TargetLabel = 'Bigleaf API target'
-        TargetDefault = 'bigleaf'
-        TargetParam = 'Target'
-        CredType    = 'PSCredential'
-        CredVault   = 'Bigleaf.Credential'
-        AuthChoices = $null
-        ApiPort     = $null
-        Notes       = 'Requires Bigleaf portal username + password.'
-    }
-    CUCM     = @{
-        Label       = 'Cisco Unified Communications Manager (CUCM)'
-        Script      = 'Setup-CUCM-Discovery.ps1'
-        TargetLabel = 'CUCM host(s) - IP or FQDN (comma-separated)'
-        TargetDefault = ''
-        TargetParam = 'Target'
-        CredType    = $null
-        CredVault   = 'CUCM.Snmp'
-        AuthChoices = @(
-            @{ Key = '1'; Label = 'SNMP v2c (community string)'; Value = 'SnmpV2' }
-            @{ Key = '2'; Label = 'SNMP v3 (user/auth/privacy)'; Value = 'SnmpV3' }
-            @{ Key = '0'; Label = 'SNMP v1 (community string)'; Value = 'SnmpV1' }
-        )
-        ApiPort     = $null
-        Notes       = 'Runs on the WUG server using SharpSnmpLib and generates a phone inventory dashboard plus optional SNMPTable phone status monitors.'
-    }
-    CiscoWLC = @{
-        Label       = 'Cisco Wireless LAN Controller (WLC)'
-        Script      = 'Setup-CiscoWLC-Discovery.ps1'
-        TargetLabel = 'WLC host(s) - IP or FQDN (comma-separated)'
-        TargetDefault = ''
-        TargetParam = 'Target'
-        CredType    = $null
-        CredVault   = 'CiscoWLC.Snmp'
-        AuthChoices = @(
-            @{ Key = '1'; Label = 'SNMP v2c (community string)'; Value = 'SnmpV2' }
-            @{ Key = '2'; Label = 'SNMP v3 (user/auth/privacy)'; Value = 'SnmpV3' }
-            @{ Key = '0'; Label = 'SNMP v1 (community string)'; Value = 'SnmpV1' }
-        )
-        ApiPort     = $null
-        Notes       = 'Discovers APs, clients, WLANs via SNMP LWAPP MIBs. Generates wireless dashboard and optional WUG monitors.'
-    }
-    Docker   = @{
-        Label       = 'Docker Hosts'
-        Script      = 'Setup-Docker-Discovery.ps1'
-        TargetLabel = 'Docker host(s) - IP or FQDN (comma-separated)'
-        TargetDefault = ''
-        TargetParam = 'Target'
-        CredType    = $null
-        CredVault   = $null
-        AuthChoices = $null
-        ApiPort     = 2375
-        Notes       = 'Docker API must be exposed (default port 2375). No credentials needed.'
-    }
-    F5       = @{
-        Label       = 'F5 BIG-IP'
-        Script      = 'Setup-F5-Discovery.ps1'
-        TargetLabel = 'F5 BIG-IP host(s) - IP or FQDN (comma-separated)'
-        TargetDefault = ''
-        TargetParam = 'Target'
-        CredType    = 'PSCredential'
-        CredVault   = $null
-        AuthChoices = $null
-        ApiPort     = 443
-        Notes       = 'Requires iControl REST API access (admin or resource-admin role).'
-    }
-    Fortinet = @{
-        Label       = 'Fortinet FortiGate'
-        Script      = 'Setup-Fortinet-Discovery.ps1'
-        TargetLabel = 'FortiGate host(s) - IP or FQDN (comma-separated)'
-        TargetDefault = ''
-        TargetParam = 'Target'
-        CredType    = 'BearerToken'
-        CredVault   = $null
-        AuthChoices = $null
-        ApiPort     = 443
-        Notes       = 'Requires a REST API token from FortiGate (System > Administrators > REST API).'
-    }
-    UniFi = @{
-        Label       = 'UniFi Network Controller'
-        Script      = 'Setup-UniFi-Discovery.ps1'
-        TargetLabel = 'Local UniFi OS console - IP or FQDN (single controller)'
-        TargetDefault = ''
-        TargetParam = 'Target'
-        CredType    = 'BearerToken'
-        CredVault   = $null
-        AuthChoices = $null
-        ApiPort     = 443
-        Notes       = 'Uses the local read-only Network API key. WUG push stores that key in REST monitor templates and requires explicit acknowledgement.'
-    }
-    GCP      = @{
-        Label       = 'Google Cloud Platform (GCP)'
-        Script      = 'Setup-GCP-Discovery.ps1'
-        TargetLabel = 'GCP project ID(s) (comma-separated)'
-        TargetDefault = ''
-        TargetParam = 'Target'
-        CredType    = 'FilePath'
-        CredVault   = 'GCP.ServiceAccount'
-        AuthChoices = $null
-        ApiPort     = $null
-        Notes       = 'Requires a service account JSON key file with Compute Viewer role.'
-    }
-    HyperV   = @{
-        Label       = 'Microsoft Hyper-V'
-        Script      = 'Setup-HyperV-Discovery.ps1'
-        TargetLabel = 'Hyper-V host(s) - IP or FQDN (comma-separated)'
-        TargetDefault = ''
-        TargetParam = 'Target'
-        CredType    = 'PSCredential'
-        CredVault   = $null
-        AuthChoices = $null
-        ApiPort     = $null
-        Notes       = 'Requires WinRM/CIM access with Hyper-V admin permissions.'
-    }
-    LoadMaster = @{
-        Label       = 'Kemp LoadMaster'
-        Script      = 'Setup-LoadMaster-Discovery.ps1'
-        TargetLabel = 'LoadMaster host(s) - IP or FQDN (comma-separated)'
-        TargetDefault = ''
-        TargetParam = 'Target'
-        CredType    = $null
-        CredVault   = $null
-        AuthChoices = @(
-            @{ Key = '1'; Label = 'API Key (reporting only)'; Value = 'ApiKey'; CredType = 'BearerToken' }
-            @{ Key = '2'; Label = 'bal:password (required for WUG push)'; Value = 'Password'; CredType = 'PSCredential' }
-        )
-        ApiPort     = 443
-        Notes       = 'Requires LoadMaster firmware 7.2.50+ for APIv2 JSON support.'
-    }
-    MSCluster = @{
-        Label       = 'Microsoft Failover Cluster (WSFC/MSCS)'
-        Script      = 'Setup-MSCluster-Discovery.ps1'
-        TargetLabel = 'Any cluster node - IP or FQDN (comma-separated)'
-        TargetDefault = ''
-        TargetParam = 'Target'
-        CredType    = 'PSCredential'
-        CredVault   = 'Windows.WMI.Credential.1'
-        AuthChoices = $null
-        ApiPort     = $null
-        Notes       = 'One node discovers the whole cluster. Requires WMI/DCOM access with local admin rights. Node-local counters go on the nodes; clustered role availability goes on the role virtual IPs. Shares credentials with Windows Attributes.'
-    }
-    MSSQL    = @{
-        Label       = 'Microsoft SQL Server (WMI performance counters)'
-        Script      = 'Setup-MSSQL-Discovery.ps1'
-        TargetLabel = 'SQL Server Windows host(s) - IP or FQDN (comma-separated)'
-        TargetDefault = ''
-        TargetParam = 'Target'
-        CredType    = 'PSCredential'
-        CredVault   = 'Windows.WMI.Credential.1'
-        AuthChoices = $null
-        ApiPort     = $null
-        Notes       = 'Discovers SQL instances and databases over WMI and creates WMI Formatted performance monitors. Requires local admin rights. Shares credentials with Windows Attributes.'
-    }
-    Nutanix  = @{
-        Label       = 'Nutanix AHV / Prism'
-        Script      = 'Setup-Nutanix-Discovery.ps1'
-        TargetLabel = 'Nutanix Prism Central host(s) - IP or FQDN (comma-separated)'
-        TargetDefault = ''
-        TargetParam = 'Target'
-        CredType    = 'PSCredential'
-        CredVault   = $null
-        AuthChoices = $null
-        ApiPort     = 9440
-        Notes       = 'Requires Prism Central admin or viewer credentials.'
-    }
-    NvidiaSmi = @{
-        Label       = 'NVIDIA GPU (nvidia-smi via SSH)'
-        Script      = 'Setup-NvidiaSmi-Discovery.ps1'
-        TargetLabel = 'Linux GPU host(s) - IP or FQDN (comma-separated)'
-        TargetDefault = ''
-        TargetParam = 'Target'
-        CredType    = 'PSCredential'
-        CredVault   = 'NvidiaSmi.Ssh'
-        AuthChoices = $null
-        ApiPort     = $null
-        Notes       = 'Requires SSH access to Linux hosts with nvidia-smi installed. Creates WUG SSH performance monitors.'
-    }
-    OCI      = @{
-        Label       = 'Oracle Cloud Infrastructure (OCI)'
-        Script      = 'Setup-OCI-Discovery.ps1'
-        TargetLabel = 'OCI tenancy OCID (or blank to use config file)'
-        TargetDefault = ''
-        TargetParam = 'TenancyId'
-        CredType    = 'OCIConfig'
-        CredVault   = 'OCI.Config'
-        AuthChoices = $null
-        ApiPort     = $null
-        Notes       = 'Requires an OCI config file (~/.oci/config) with API signing key.'
-    }
-    Proxmox  = @{
-        Label       = 'Proxmox VE'
-        Script      = 'Setup-Proxmox-Discovery.ps1'
-        TargetLabel = 'Proxmox host(s) - IP or FQDN (comma-separated)'
-        TargetDefault = ''
-        TargetParam = 'Target'
-        CredType    = $null
-        CredVault   = $null
-        AuthChoices = @(
-            @{ Key = '1'; Label = 'API Token (recommended for WUG monitoring)'; Value = 'Token'; CredType = 'BearerToken' }
-            @{ Key = '2'; Label = 'Username + Password (standalone discovery only)'; Value = 'Password'; CredType = 'PSCredential' }
-        )
-        ApiPort     = 8006
-        Notes       = 'API token: Datacenter > Permissions > API Tokens. Needs PVEAuditor role.'
-    }
-    Redfish  = @{
-        Label       = 'Redfish BMC (HPE iLO, Dell iDRAC, Lenovo XCC, Supermicro)'
-        Script      = 'Setup-Redfish-Discovery.ps1'
-        TargetLabel = 'BMC address(es) - IP or FQDN (comma-separated)'
-        TargetDefault = ''
-        TargetParam = 'Target'
-        CredType    = 'PSCredential'
-        CredVault   = $null
-        AuthChoices = $null
-        ApiPort     = 443
-        Notes       = 'Requires a read-only BMC account. The default deep walk takes about two minutes per BMC.'
-    }
-    NetworkNeighbors = @{
-        Label       = 'Network Neighbors (BGP, EIGRP, CDP, LLDP via SNMP)'
-        Script      = 'Setup-NetworkNeighbors-Discovery.ps1'
-        TargetLabel = 'Router/switch address(es) - IP or FQDN (comma-separated)'
-        TargetDefault = ''
-        TargetParam = 'Target'
-        CredType    = $null
-        CredVault   = 'Cisco.Snmp'
-        AuthChoices = @(
-            @{ Key = '1'; Label = 'SNMP v2c (community string)'; Value = 'SnmpV2' }
-            @{ Key = '2'; Label = 'SNMP v3 (user/auth/privacy)'; Value = 'SnmpV3' }
-            @{ Key = '0'; Label = 'SNMP v1 (community string)'; Value = 'SnmpV1' }
-        )
-        ApiPort     = $null
-        Notes       = 'Walks BGP4, EIGRP, CDP and LLDP MIBs. Creates SNMP table monitors per protocol and a BGP established monitor per peer.'
-    }
-    Certificates = @{
-        Label       = 'TLS Certificates (expiry and trust)'
-        Script      = 'Setup-Certificates-Discovery.ps1'
-        TargetLabel = 'Host(s) serving TLS - IP or FQDN (comma-separated, or @wug for WUG devices)'
-        TargetDefault = ''
-        TargetParam = 'Target'
-        CredType    = $null
-        CredVault   = $null
-        AuthChoices = $null
-        ApiPort     = $null
-        Notes       = 'Probes ports 443 and 8443 by default. Creates a WUG Certificate monitor per endpoint. No credentials needed.'
-    }
-    Linux    = @{
-        Label       = 'Linux Hosts (SSH compliance: NTP, patches, disks, systemd)'
-        Script      = 'Setup-Linux-Discovery.ps1'
-        TargetLabel = 'Linux host(s) - IP or FQDN (comma-separated)'
-        TargetDefault = ''
-        TargetParam = 'Target'
-        CredType    = 'PSCredential'
-        CredVault   = 'Linux.Ssh'
-        AuthChoices = $null
-        ApiPort     = $null
-        Notes       = 'Requires SSH access. Creates WUG SSH active and performance monitors plus Linux.* attributes.'
-    }
-    ConfigDrift = @{
-        Label       = 'Configuration Drift (SSH baseline, diff and policy)'
-        Script      = 'Setup-ConfigDrift-Discovery.ps1'
-        TargetLabel = 'Configuration source host(s) - IP or FQDN (comma-separated)'
-        TargetDefault = ''
-        TargetParam = 'Target'
-        CredType    = 'PSCredential'
-        CredVault   = 'ConfigDrift.Ssh'
-        AuthChoices = $null
-        ApiPort     = $null
-        Notes       = 'Pulls running configs over SSH (cisco-ios profile by default). First run stores the baseline; later runs publish ConfigDrift.* attributes.'
-    }
-    VMware   = @{
-        Label       = 'VMware vCenter / ESXi'
-        Script      = 'Setup-VMware-Discovery.ps1'
-        TargetLabel = 'vCenter or ESXi host - IP or FQDN'
-        TargetDefault = ''
-        TargetParam = 'Target'
-        CredType    = 'PSCredential'
-        CredVault   = $null
-        AuthChoices = $null
-        ApiPort     = 443
-        Notes       = 'Requires vSphere API access (read-only role sufficient for discovery).'
-    }
-    WindowsAttributes = @{
-        Label       = 'Windows Attributes (WMI inventory)'
-        Script      = 'Setup-WindowsAttributes-Discovery.ps1'
-        TargetLabel = 'Windows host(s) - IP or FQDN (comma-separated)'
-        TargetDefault = ''
-        TargetParam = 'Target'
-        CredType    = 'PSCredential'
-        CredVault   = 'Windows.WMI.Credential.1'
-        AuthChoices = $null
-        ApiPort     = $null
-        Notes       = 'Requires WMI/DCOM or WinRM access with local admin permissions.'
-    }
-    WindowsDiskIO = @{
-        Label       = 'Windows Disk IO (WMI performance monitors)'
-        Script      = 'Setup-WindowsDiskIO-Discovery.ps1'
-        TargetLabel = 'Windows host(s) - IP or FQDN (comma-separated)'
-        TargetDefault = ''
-        TargetParam = 'Target'
-        CredType    = 'PSCredential'
-        CredVault   = 'Windows.WMI.Credential.1'
-        AuthChoices = $null
-        ApiPort     = $null
-        Notes       = 'Requires WMI/DCOM or WinRM access with local admin permissions. Shares credentials with Windows Attributes.'
-    }
+$providerDefs = Get-DiscoveryWizardProviderCatalog
+foreach ($name in @($providerDefs.Keys)) {
+    if (-not $providerCatalog.Contains($name)) { throw "Provider '$name' is missing from the discovery catalog." }
+    $providerDefs[$name] = $providerCatalog[$name].Wizard
 }
 # endregion
 
@@ -759,7 +435,7 @@ foreach ($provKey in $selectedProviders) {
     }
 
     $snmpProfile = $null
-    if ($provKey -in @('CUCM', 'CiscoWLC', 'NetworkNeighbors')) {
+    if ($provKey -in $snmpProviders) {
         $profileInput = Read-Host -Prompt "  SNMP vault profile name [default: $($def.CredVault)]"
         $snmpProfile = if ([string]::IsNullOrWhiteSpace($profileInput)) { $def.CredVault } else { $profileInput.Trim() }
         if ($snmpProfile -notmatch '^[\w\-\.]+$') {
@@ -794,7 +470,7 @@ foreach ($provKey in $selectedProviders) {
 
     # --- Credentials ---
     $credResolved = $null
-    if ($provKey -in @('CUCM', 'CiscoWLC', 'NetworkNeighbors')) {
+    if ($provKey -in $snmpProviders) {
         try {
             $snmpVersion = switch ($authMethod) { 'SnmpV1' { 1 } 'SnmpV3' { 3 } default { 2 } }
             $snmpArgs = @{
@@ -1274,8 +950,6 @@ if (-not $SkipTest) {
                     OutputPath = $OutputPath
                     NonInteractive = $true
                 }
-                $snmpProviders = @('CUCM', 'CiscoWLC', 'NetworkNeighbors')
-
                 # Add target
                 $targetParam = $providerDefs[$provKey].TargetParam
                 if ($targetParam -and $cfg.Target) {
@@ -1447,14 +1121,7 @@ if (-not $SkipSchedule) {
                 $approveTemporaryCredentialTest = $false
                 $approveWLCExport = $false
                 if ($providerAction -eq 'ProviderSpecific') {
-                    $availableActions = @(switch ($provKey) {
-                        'Azure' { @('MetricsDashboard', 'TestCredential') }
-                        'CiscoWLC' { @('ExportToWUG') }
-                        'Linux' { @('Validate') }
-                        'NvidiaSmi' { @('Validate') }
-                        'LoadMaster' { @('PlanWUGDevices', 'MatchWUGDevices', 'ReconcileHealth') }
-                        default { @() }
-                    })
+                    $availableActions = @($providerCatalog[$provKey].SpecialActions)
                     if (-not $availableActions.Count) {
                         Write-Warning "No supported provider-specific scheduled action for $provKey; skipping."
                         continue providerRegistration
@@ -1774,8 +1441,8 @@ Write-Host ''
 # SIG # Begin signature block
 # MIImiAYJKoZIhvcNAQcCoIImeTCCJnUCAQExDzANBglghkgBZQMEAgEFADB5Bgor
 # BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCBCiaqUUmeQsDsW
-# 64AIlj9f2MO6dupcywsS2T1Zi5i/RqCCH5owggWNMIIEdaADAgECAhAOmxiO+dAt
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCBEGFoYAUHv3w3k
+# IX56O5YKq/7cuOu40Q2U1xhdCHz7hqCCH5owggWNMIIEdaADAgECAhAOmxiO+dAt
 # 5+/bUOIIQBhaMA0GCSqGSIb3DQEBDAUAMGUxCzAJBgNVBAYTAlVTMRUwEwYDVQQK
 # EwxEaWdpQ2VydCBJbmMxGTAXBgNVBAsTEHd3dy5kaWdpY2VydC5jb20xJDAiBgNV
 # BAMTG0RpZ2lDZXJ0IEFzc3VyZWQgSUQgUm9vdCBDQTAeFw0yMjA4MDEwMDAwMDBa
@@ -1948,34 +1615,34 @@ Write-Host ''
 # Z28gTGltaXRlZDErMCkGA1UEAxMiU2VjdGlnbyBQdWJsaWMgQ29kZSBTaWduaW5n
 # IENBIFIzNgIQB5zg5NEUf4XNOXPPdi036zANBglghkgBZQMEAgEFAKCBhDAYBgor
 # BgEEAYI3AgEMMQowCKACgAChAoAAMBkGCSqGSIb3DQEJAzEMBgorBgEEAYI3AgEE
-# MBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCAQ
-# hlESeEccCmPbl6Qdm42Vxo8MG6hqD+40mWgjG2qrUjANBgkqhkiG9w0BAQEFAASC
-# AgDeN74jHjvuuHLseX+FipxJqHEO3USpzLoaJFR1ocptaJevfy80SIC0sp8amLY4
-# xa27JZR/dGjKjYk8wBQFIVSFWiiWkJnSLQGjEnxL8pKZpd3T6fNBkN4SFFjRI8ge
-# q3vBpG/7ve7FZ6cK2OvBcXk+j+FRJRlmxG/33wnf8LDc4EjvsB8lLzb5imMA7fNd
-# Hjn8E1ejzzF+lpTXk1d5HvCWxX7noK0IdF+jvIE+1CotratY6FXe3PzVI8KheCMO
-# Z7/at0QX1QMIFPfGEFuXu4Sw1CabXmjlb9I9O039Px6ja+ykPkcJO2PeAEGCwcNC
-# UHcO5YM4SIQEhGKYiCNlQR/lWVG1G5fkuNZg4S12AuMVEh8mFSXRESSFbfX2sc+S
-# Ml/+l1gr0ZmmgLRh9cPnjceui1GINx2YO4fXU+AmZos4YCYybTXPr8fe/7+yW/fM
-# dwEHgkvJgcAFBPWCZ6Dh/0zM1q/OtoJiv9uiLBKrMx1kSQAnXlKBIkCOWKQx1rlR
-# TvwyLJFjJbouqnOG3X6ZAGERBS0+1SRJhqlLF+EK8j7Nt6g5RRvR0JLn0zPQQR9L
-# GKy/IH5WloSH+R+pyE52dzNRQrTdkTnWMee82CBmLjAhJstvPlXgVkbOsuqgc/fM
-# 5fvh2ZoH+tr2dncOZg8fUchwkP8fDay7X+U7YXapnULpcqGCAyYwggMiBgkqhkiG
+# MBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCCU
+# 2CTruQF71juPDrI41JHdXk/D4ebDOkYu/Kbo8TuYGDANBgkqhkiG9w0BAQEFAASC
+# AgCtmbEo9QNtJ7bYtEaRtmY7tkkLaezL4r4M2atyDnjsksYhxuY8p6dp5GhZ+Xnu
+# kQ5FoT9RKMVp7LWs84217H20wxYpPePYF03BxysuNSfwdcZJWwDUFvAHoMQZt+VK
+# gPvxoYYUm9b7TBV2LEYgl8ylOG0wHdJ9Hzcy/NmTDxeCSlysQHVEWRDCHNN8QI0A
+# qiud3/hGoqdc9c3zIOomdGZMuvonq7k/JTIlJEM4prN9CvD6OG87QcljLx7IvLwP
+# ZDmX1jy1EhEhCKSXCblhLLA5/I2OiqcpIN8popb7u9PquddW233Ie2sR/9YOiR/q
+# +EaLXnRhFXJNuLHr7K1/Ao3A5ha53dFhdCctymPQ6q7PC3NbHXsdN+Nz+j3Vmcti
+# uPSIKTFpXSi2Vry85yzRU9Ca2eGmk+wH5noZGsSgWz1Bj6LQ0KslbOdg92rS27GF
+# R+Pna9UCUzGXQqkIDesu8xlVelyKCb4yTKtxa/Sz+2YpBnG3P3tNLG/ZJ9MI9/dj
+# /mPDiNf/U5SlR3+fgigsmWFbsEeHGP+8PK9ucTuXLGoKvg2oZSaU5m+wCIeIHqCm
+# 0kFPK0XL7qgmaIaCPTS5sIFfIePFXdfoV69+kON/bFsD4NfGpBTb8OVL4c/qSqq7
+# PD7c/RA99vYjRPTFI3OnSto77nc7ACrwxX9K8ydEt392taGCAyYwggMiBgkqhkiG
 # 9w0BCQYxggMTMIIDDwIBATB9MGkxCzAJBgNVBAYTAlVTMRcwFQYDVQQKEw5EaWdp
 # Q2VydCwgSW5jLjFBMD8GA1UEAxM4RGlnaUNlcnQgVHJ1c3RlZCBHNCBUaW1lU3Rh
 # bXBpbmcgUlNBNDA5NiBTSEEyNTYgMjAyNSBDQTECEAhP3DNPfkVO28MPj/mSGDUw
 # DQYJYIZIAWUDBAIBBQCgaTAYBgkqhkiG9w0BCQMxCwYJKoZIhvcNAQcBMBwGCSqG
-# SIb3DQEJBTEPFw0yNjEyMTExNjUzMDBaMC8GCSqGSIb3DQEJBDEiBCDV2it6twEC
-# UcSDLmHQvsjC4Ega+Cs7bSuZVjZZ407S4TANBgkqhkiG9w0BAQEFAASCAgCi3RE0
-# t/QrqeY4j6CQu3JwNG85zThR1dN+r3TdJk8nAoFy6Fi+D9s2KXJqCzp4D4oxGoFn
-# o1cgKkVx2qYKQYc61iS8WROD80qogqkP8DHKAy4fluGYcxS5y2Aa0ULwqb3Jm4iP
-# 4GTHgYxBqh5k9Zl41jNuuAQzLFpUqxnBMXlWYyJncP1SZBso/iKNt0wyWVodEjkn
-# 4wU//ATYdsckSDaZbm9OX3VtZNkucOoO+Qv188ePcjeoU5kb6nu8UVKFM+iJ7b4p
-# tpsPheksCTP28sKQYTQT4+33ErdGwyRUYQFPg9dQviRQ3L2ve5eP1xNddYJnvB1c
-# OuydEPBXdkkT3F3P/XTvZBPqBqDnstMv5BjONJ+YXKv6emz16eTAV7WzZiPtCxYC
-# 0lxgo1E/pXmVWfa+KWHyr2c44k//hsF7W4OhbxxkWctk7g3B+UvpFR8SvmUwLSJo
-# zPb5KT4MjKADhWnThi2aSxQ9QZ+wNrnb2TIdxYzgwhOEOBWBrcGEYnUpC40jlM2D
-# 44e2/wMKp1INPWTeJTmVjpt//4D5iEEMVfq9c1xHzUAWOT6MMgHBUlkBDs06bWMb
-# 4h5RMN4SxLBp/d/UW+cYPSk8yM5cyY8iYISXF/IEoVU5Xi2yPIM+RtQ2LNcTzTQ8
-# Wf/oLF5e3c21PJEJKx3hAehQbPcqNt+locHOFg==
+# SIb3DQEJBTEPFw0yNjEyMTQwMjQyNTFaMC8GCSqGSIb3DQEJBDEiBCAnfGhi3Hr0
+# To9zbxrHn3ND9aGFW8mIxfcDXvLnewhKIjANBgkqhkiG9w0BAQEFAASCAgAUmcJZ
+# gQtwIZl8/Ook2aPvxjxWxuRVC8jML/DzZbYaHy6620jReEL0IrbAoMWChW1B8XFO
+# ZLWVPQdjzix279C2rDu8UmXY0K8u2xxZ0KLtTI7qt6wQi6+KG3EAKGY7YLPaBkOa
+# SdZU9IdzWOmXPzwdeEYA19SZHd2f7cIP17/q++ySDSPptquhl1Ca2ZI77HnRYNyH
+# yBOQjcJs7wwYVAqJVi4lwhWIzSdx2mbbtq80pW8DzVqOwfoqcoBA3nE4+yMHqIcF
+# aOX1YrfFNt4zC91d+nr2HZcm/EqI8Y4BmiFPlrmRZlz+JWJTloe0KWGtXbdYZEaf
+# /yCe+iyHzOlLiryJh0bmYE+jpgEtNxr5Xbw/7BKVLn3/I0J8hjYmOEjoCT2tZ0DL
+# qa/EZJbn9jIYyqZybNEVilfg69bfFC5EDONDfz882OZDOb7XKNvpdJwXjc8Wm7Vh
+# +r4+etcra20B6fbYiE7VDeb7WEmb+cSsU3cMaLzvZBhAmKedNnRFbfgn9xPEny/Z
+# q2/AClLolC7m5CUBA4uxN/zhAkveecwqG/LzJBwVIl9DeR/ep+L/sL3qVWVKVAHF
+# JmQfkCN5enehMpe5lNgTXcH61czhMfv7GG66nmNylJzk/dLV7WNCYlSD1wFhobde
+# dmZ8lOkin2qi/PQ6cVv2s4tfD3UBxbytyKGxCA==
 # SIG # End signature block

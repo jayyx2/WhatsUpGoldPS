@@ -616,6 +616,30 @@ Invoke-Test -Name 'Multi-target discovery' -Group 'Discovery' -Test {
     Assert-True ($hosts.Count -eq 3) "Expected 3 unique DeviceIPs"
 }
 
+Register-DiscoveryProvider -Name 'FailureTest' -DiscoverScript {
+    param($ctx)
+    if ($ctx.DeviceIP -eq 'failed') { throw 'Fixture discovery failure' }
+    if ($ctx.DeviceIP -eq 'empty') { return }
+    New-DiscoveredItem -Name 'Healthy fixture' -ItemType ActiveMonitor -MonitorType RestApi -MonitorParams @{} -UniqueKey 'fixture'
+}
+
+Invoke-Test -Name 'Discovery failure honors error preference without treating empty results as errors' -Group 'Discovery' -Test {
+    $warnings = @()
+    $plan = @(Invoke-Discovery -ProviderName FailureTest -Target 'failed','healthy' -ErrorAction Continue `
+        -WarningVariable warnings -WarningAction SilentlyContinue)
+    Assert-True ($plan.Count -eq 1 -and $plan[0].DeviceIP -eq 'healthy' -and $warnings.Count -eq 1) 'Continue should warn and retain other targets.'
+    $empty = @(Invoke-Discovery -ProviderName FailureTest -Target 'empty' -ErrorAction Stop)
+    Assert-Equal 0 $empty.Count 'An empty result must not fail.'
+    function Invoke-StrictFixtureSetup {
+        [CmdletBinding()] param()
+        Invoke-Discovery -ProviderName FailureTest -Target 'healthy','failed'
+    }
+    $failed = $false
+    try { $null = @(Invoke-StrictFixtureSetup -ErrorAction Stop) }
+    catch { $failed = $_.Exception.Message -match 'Fixture discovery failure' }
+    Assert-True $failed 'A provider exception must reach a runner-style caller using ErrorAction Stop.'
+}
+
 Invoke-Test -Name 'Custom DeviceName mapping' -Group 'Discovery' -Test {
     $plan = Invoke-Discovery -ProviderName 'MockTest' -Target '10.0.0.1' -DeviceName 'MyServer' @verboseFlag
     Assert-Contains $plan[0].Name 'MyServer' "DeviceName should appear in item name"
@@ -1525,8 +1549,8 @@ else {
 # SIG # Begin signature block
 # MIImiAYJKoZIhvcNAQcCoIImeTCCJnUCAQExDzANBglghkgBZQMEAgEFADB5Bgor
 # BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCDx5T9M2DV+mbCo
-# atmeUvz4gX+fUcls+Ks0lFpuCHWSlqCCH5owggWNMIIEdaADAgECAhAOmxiO+dAt
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCDtRnMf1shaFL/O
+# EYRxbKMC8748xnw239GTIX2DwtblWKCCH5owggWNMIIEdaADAgECAhAOmxiO+dAt
 # 5+/bUOIIQBhaMA0GCSqGSIb3DQEBDAUAMGUxCzAJBgNVBAYTAlVTMRUwEwYDVQQK
 # EwxEaWdpQ2VydCBJbmMxGTAXBgNVBAsTEHd3dy5kaWdpY2VydC5jb20xJDAiBgNV
 # BAMTG0RpZ2lDZXJ0IEFzc3VyZWQgSUQgUm9vdCBDQTAeFw0yMjA4MDEwMDAwMDBa
@@ -1699,34 +1723,34 @@ else {
 # Z28gTGltaXRlZDErMCkGA1UEAxMiU2VjdGlnbyBQdWJsaWMgQ29kZSBTaWduaW5n
 # IENBIFIzNgIQB5zg5NEUf4XNOXPPdi036zANBglghkgBZQMEAgEFAKCBhDAYBgor
 # BgEEAYI3AgEMMQowCKACgAChAoAAMBkGCSqGSIb3DQEJAzEMBgorBgEEAYI3AgEE
-# MBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCDx
-# 5GnVZ1HqQgIkWgwbPYdMu+mzInLC4fDrYEPWKHm2KjANBgkqhkiG9w0BAQEFAASC
-# AgBvsi22xeuoUVkyS/LNnSCKfTsTqYHvgRwG7ex6NXn4r1LA3DdJbUxQm+xK5K4s
-# Zv8miasr7WyZy2UZg1divrl3T+9t4WS+XW0Q1SYxfvXqIw42U7AY4OWMTGZhqAJZ
-# p4vFnRxpoCF77dmdjQas7lY5AJgSWWQfDhN4/js4CFDS5Lqt3gWAIe4StjMGk6t4
-# 6laZgbcMRNIzcKsAOPGc4ZCT60l6QTwLrZbqLBkowkyHKl31uewE0n9GwCURfRuR
-# G1xLwEYRUZ7OIFTq+v1XfzJnIoR+73Ad1RHnSt7EHH6Joh7hgGuJVwKbDECvKbeL
-# weHes9oAkCh1bDAx3YjJ7z3sA87iMjNhxL3RVewXqFPNEnovyORje8i07wo2cqYu
-# 1J7ye6NaBYeAn70WQ/XHIkgPwufGKOyFk52HzxOR4Z1ktR6Vb1Bs4yH0V/6WrZdy
-# ps0kMwoAcsei8r1VZRWY01lO+U69DfaLYLnzhDG16JWRPQkXkVYIqPoszZI/6EtV
-# Yok3oPSko28GBRK0tuhUINqpttbIV9JDvVyS4UJsBk1yrhVZiPE+17lZ89oDBAjX
-# 2ewaSbFhg8kSiT+Nm5sOWyFNPUhhEDUbisLlrEZfR0DrLYcyxqyD4o1N1nf0sJdX
-# NVT2g4njyQQE1hQ54WXJgXf8yDTApEjxlMleYDcGrKY8taGCAyYwggMiBgkqhkiG
+# MBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCAw
+# kH1EwjRaQOwVLHZF/fIYUiVkYvlVs93/kr0t4bnZcTANBgkqhkiG9w0BAQEFAASC
+# AgDNMfaYOVmKH+oZ7L8A7ByCNj+LMvG78gWuOlAn135GQO7YB1ILVQoKqNI8AMH7
+# EWiRShvH57moaRfBG4L3VrqA38ZDli/nNzlXPIAgbO9N/B8k8Nt8afTVWU8DIluV
+# pJwtsUWyfLYV2ovjW9dbhfQZnAq+GtHHogOTreIQ1yjb4MVFL7SURp9CpQTcivPA
+# 8iaXdp9ezPArnoccteq5LkbduQAfPOdBeJfT0MbQU1DX0iDF01pnVKbX0v5oSPfH
+# t6T2L5ntXMDTOs0Qv3tdgRXK6Lc+xcj0TDnJJ9spQ9N/piTSnBtB2W5sq/4/bqb4
+# 4VuLSLsP8LhGet5ZtbvBWb5tNj6gqEDfxNLnDmTTqaJ2CZ6x9Q3hss2X7mqNMiAp
+# 0cZuo8u2PH06hCDXEoM8SN9Ru88iUvZesT+QSjSw5CyAe2Z8hCvRCT9CssZxupR6
+# zCTUS4RoM97WHo1ZboeFfNK/wE1Jd87gO2uxtRdDru+iODmsdeWtj8mf4FyoTsdt
+# o6hhLLRhmKs1FfdP/be1oLwfSDfL0c4L9zmzX+zo4uVd0VQ29uqemPDFS0a6KULp
+# 98G/0cepIwNOFKIvWtXSqVefLSmE5qD2zpriZqyqXuHRs3nd3mNdAMQRCBzboyrH
+# D6/MtE5Yd4/dZVuiXGHhHki8PWK+2770+Nd3cClTXN1TnaGCAyYwggMiBgkqhkiG
 # 9w0BCQYxggMTMIIDDwIBATB9MGkxCzAJBgNVBAYTAlVTMRcwFQYDVQQKEw5EaWdp
 # Q2VydCwgSW5jLjFBMD8GA1UEAxM4RGlnaUNlcnQgVHJ1c3RlZCBHNCBUaW1lU3Rh
 # bXBpbmcgUlNBNDA5NiBTSEEyNTYgMjAyNSBDQTECEAhP3DNPfkVO28MPj/mSGDUw
 # DQYJYIZIAWUDBAIBBQCgaTAYBgkqhkiG9w0BCQMxCwYJKoZIhvcNAQcBMBwGCSqG
-# SIb3DQEJBTEPFw0yNjEyMDEwMTQ1NTlaMC8GCSqGSIb3DQEJBDEiBCB2zEy7EMay
-# yc508M0FwwQpreZ620BMGNlca5b7kCn+aTANBgkqhkiG9w0BAQEFAASCAgCfL2+u
-# GsXAW26IxiDLMjoeWLUyeyeS090yZUJnuqHEfRbFjDyWTGyWTSrWtRXGf4bWqvKx
-# QjvfLwcc3SidK7po7zxsv09OWwRsNgw61RV8qVBKwo2uq8J4ea0Ce1WdG2n1Q++S
-# U1ds+y9QWEJfdrOdaQ1rJZ8GTF3/KnN3joYu9JPaae8WOBPCf5iKJ43gMRkYA+/6
-# 3WE0G/1AmAjLGzJhQXTVbIOGr8uRkVQi1nLtcjBKVle2GQpCy8dO3Tzo9J9eLdAe
-# k0SzGH5/MEbjAJkLzIQ8Kh7cGCpSYb/BqDxeOb5W64ppniBm2K21wPZJNyU13z0a
-# fKtmdrTqFc8PjEWG36cMsFQflzbz7Dy8UwfTvHfX7X+TnA+DvBKAULDT28f97k4Q
-# z7D4KC7HND7hh4vmEoQEVPVSJ5yEi26j+yl8ZkqV1hkk9LURatnVx3pm6aY+k53l
-# 2O9Bx0mtQedU3CVrLQcX6uU2UsRL+P26wI4CM9x9iRv9hTzJc5431V9hxGEkcTZC
-# Wy9ygej4XwLlMoJtY8VGtk7KZKxvomTCQuu08NNS9DLQ06PHtaOdgDN16h/Msfou
-# gRSQqjzWjyHA9oA6/9BAikcD3//FRsE5FddORHA+A8CYl6onq21cou/9icd9qEZ3
-# EQYAskQkELL0Yq4U0zNCNhjt99xVM5B9VzX93Q==
+# SIb3DQEJBTEPFw0yNjEyMTYwMDA4MTRaMC8GCSqGSIb3DQEJBDEiBCBxkieosvwC
+# 3vb2yi260slwETgbI6Dr0Cl8KltV8gSb1TANBgkqhkiG9w0BAQEFAASCAgBp1ypS
+# PEfvjK35dJ1kGFkr6e3CZ+uR3QwaUCXJvUa0vvNoUfSnB/j4CUkvtbMzFS/x8CaK
+# 4xFtm03ypIHkA+9Mv+DYaFU1N4GaFsxGB0RVl9p6pBV3LHcl/TJaF+x1ukTDFPDJ
+# GtHEOL09ScKhfM3XmINmrHRCUhrNtUo8nX9JldYBGd22LirOX+e7KZkpr9kxrwT5
+# iSM+K2s0Rvdgf6gAa1oYWMk+swXMKWwQHvqi8+0xHoJ+IplqUj3ka9ezL+ZAZlTC
+# Srib2P9UAxfwJsnM2Ljexv2KIl2xlqUANsVvY8z/4xDex4SCuryBPMsnAgOPaWnF
+# TNoMjHUpqntq+zK/Ylm59k/EhuTMKDY1mq7SIUKOytPkfO62uxr4JzqtWW4IqpBO
+# I3z3hUB86YxkffFasTRf+2q+hX64ZlaoxxvojiIt//TPHQbZNPSbmMBaMw4YLIJR
+# rt0PfOSfkTcX7gJrEsYQp/Sy/YCX5beDT41DNEbyOHSjPiecDMRtFaIlzg7FDIOs
+# FWkH5LUrTttdS23kVOgmSGBSnXU1fwcvt4gauZfMV9vEPU/U8EF48xbX8tqv3BZG
+# lrz6Stg1ZnFhTds7cAQKerFPkYL7BlxEr0M3S4crz9eWuB9AfYCiCNUIE3bQ0pvp
+# yGM/nE9e6d4kLQofuhTPRct0QhOzfKK6itTbhQ==
 # SIG # End signature block

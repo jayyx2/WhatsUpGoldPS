@@ -187,8 +187,32 @@ Runner schedules accept `-DockerApiPort`, `-F5ApiPort`, `-FortinetApiPort`,
 `-LoadMasterApiPort`, `-NutanixApiPort`, `-ProxmoxApiPort`, `-RedfishApiPort`,
 `-UniFiApiPort`, and `-VMwareApiPort`. The same options work when invoking the
 runner directly. Emitted discovery errors fail scheduled runs and `-RunNow`.
+Provider exceptions also fail runner discovery; direct `Invoke-Discovery` calls
+continue after warnings by default and can request terminating errors with
+`-ErrorAction Stop`. Scheduled provider runs also fail on provider exceptions;
+existing encoded-command tasks must be re-registered to use this behavior.
 Non-interactive Network Neighbors runs also fail if any requested target or
 protocol walk fails; a successful walk returning no neighbors is not a failure.
+The signed wrapper, legacy encoded command and `-RunNow` share a JSON-based
+argument payload and decoder. Legacy argument strings remain readable.
+Catalog providers without named runner parameters can use `-Providers` in the
+runner or `-RunnerProviders` in the scheduler, with `-ProviderTargets` and
+catalog-declared `-ProviderOptions` hashtables. Provider-mode schedules use
+`-Provider`, `-Target`, and the same `-ProviderOptions` structure. New
+providers default to reporting only; a provider can opt into strict pushes
+only after implementing the `-RequireCompletePush` contract and declaring
+`SupportsStrictPush` in its catalog entry. Existing providers retain their
+named parameters and safety checks. `-RunNow` still executes in the registering
+user's context, not as the scheduled account; test the registered task
+separately to verify its permissions and vault access. Current-user
+registration tries S4U first and falls back to Interactive if necessary; an
+Interactive task runs only while that user is logged on.
+
+On Windows PowerShell 5.1, WUG connections that ignore TLS errors use a
+process-wide callback limited to the configured WUG host until
+`Disconnect-WUGServer` runs. Redfish and UniFi certificate bypasses are also
+process-wide, but are restored after each request. Use trusted certificates
+where possible.
 
 ### Multi-provider runner
 
@@ -220,6 +244,13 @@ audit seeds a missing baseline. Commands are stored in the task configuration
 
 After writing its reports, the runner raises an error if any checks failed;
 scheduled runs then exit nonzero. Skipped checks alone do not fail a run.
+Linux runner discovery fails if SSH collection fails for any requested host;
+standalone reports can still show partial inventory.
+If every selected provider is skipped, or none is selected, the runner warns
+that discovery did not complete. An unavailable HTML runner report also warns
+without changing the result of otherwise successful discovery. The scheduler's
+`-Show` output includes the last task result as a hexadecimal Windows result
+code; `(not run)` indicates the task has never run.
 
 AWS and Bigleaf reporting also use their setup scripts and native dashboards.
 AWS defaults to REST collection across enabled regions; AWS.Tools modules are

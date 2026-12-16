@@ -943,7 +943,7 @@ switch ($currentChoice) {
                 if (-not @($credentials | Where-Object { $_.type -ieq 'windows' -and $_.id }).Count) {
                     throw "Device $($dev.id) has no Windows credential assigned; no WUG changes made."
                 }
-                $strictAssignments["$($dev.id)"] = @(Get-WUGPerformanceMonitor -DeviceId $dev.id -View basic -ErrorAction Stop)
+                $strictAssignments["$($dev.id)"] = @(Get-WUGPerformanceMonitor -DeviceId $dev.id -View status -ErrorAction Stop)
             }
             foreach ($instance in $sortedInstances) {
                 foreach ($counterKey in $activeCounters.Keys) {
@@ -1035,7 +1035,7 @@ switch ($currentChoice) {
                         Add-WUGPerformanceMonitorToDevice -DeviceId $devId -MonitorId $id `
                             -PollingIntervalMinutes $PollingIntervalMinutes -Enabled true -Confirm:$false -ErrorAction Stop | Out-Null
                     }
-                    $verified = @(Get-WUGPerformanceMonitor -DeviceId $devId -MonitorTypeId $id -View basic -ErrorAction Stop |
+                    $verified = @(Get-WUGPerformanceMonitor -DeviceId $devId -MonitorTypeId $id -View status -ErrorAction Stop |
                         Where-Object { [string]$_.MonitorTypeId -eq [string]$id })
                     if ($verified.Count -ne 1 -or -not $verified[0].Enabled -or
                         [int]$verified[0].PollingIntervalMin -ne $PollingIntervalMinutes) {
@@ -1297,8 +1297,8 @@ Write-Host ""
 # SIG # Begin signature block
 # MIImiAYJKoZIhvcNAQcCoIImeTCCJnUCAQExDzANBglghkgBZQMEAgEFADB5Bgor
 # BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCDoN9iZOPFpvCcu
-# CPJnJp4sA+U3OzmsbdjvblAUN9QkH6CCH5owggWNMIIEdaADAgECAhAOmxiO+dAt
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCAFek7NP+UtGpZq
+# MJNEvOAYjPc6zJyh/9FTAIGJpYOPbqCCH5owggWNMIIEdaADAgECAhAOmxiO+dAt
 # 5+/bUOIIQBhaMA0GCSqGSIb3DQEBDAUAMGUxCzAJBgNVBAYTAlVTMRUwEwYDVQQK
 # EwxEaWdpQ2VydCBJbmMxGTAXBgNVBAsTEHd3dy5kaWdpY2VydC5jb20xJDAiBgNV
 # BAMTG0RpZ2lDZXJ0IEFzc3VyZWQgSUQgUm9vdCBDQTAeFw0yMjA4MDEwMDAwMDBa
@@ -1471,34 +1471,34 @@ Write-Host ""
 # Z28gTGltaXRlZDErMCkGA1UEAxMiU2VjdGlnbyBQdWJsaWMgQ29kZSBTaWduaW5n
 # IENBIFIzNgIQB5zg5NEUf4XNOXPPdi036zANBglghkgBZQMEAgEFAKCBhDAYBgor
 # BgEEAYI3AgEMMQowCKACgAChAoAAMBkGCSqGSIb3DQEJAzEMBgorBgEEAYI3AgEE
-# MBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCDX
-# DrsSINg1CJjJewWA83aUjlgiTIRL4wfHbmlIbzYAVDANBgkqhkiG9w0BAQEFAASC
-# AgAOZ1kVOQWVKiCjLXYHiaoK94i2iAI4a6BMPnGLzlQlcCQp/xxdLE8TMiNBZYss
-# Wx+p3yIv+KAtWcjlSTxi9n+2gmTqDWPKYqNegN/GkEHQA2sOxRbeiyYN8z3CK1tk
-# chiU8Zzc65wvMXD7Dgyg12vb0h5oY20OtXHSnknKb4giyvxWmJKqUrAgzlUgYWyj
-# WMQURjn/IgdfFCeZcmPK9kJMHnnCNfq9H8loAG6QnqDXumC0tzf2tWXK3xG71njs
-# 6A3Cc+hFPVDsLWaC5JTuYiysjkNI1roCjcxgj+uGUbyIPmmompI9gWBTHH2e0ult
-# T0cSfM4khhF7hVrQIPSXpZrSNkT1oykIAP+VLqcKU0V7eI/fDfPk6/t7lYXgVECy
-# uZBUlhP9TP2NmPcil6smMFagZmaLn6ofOVWro08ZcpD4tXPbogVusTTGbqJMh1Kf
-# eF46nD4CMtJEsk9UhWH2a2pWJ3KqUCBplFNo41UBmiRJl/T5VRg3fR4T9uon+3q9
-# 5gwUji/WfYwzrOE0cb2jI73/onFDMZiRyAJ+mSXDIi/BoUlVL0SokaCdItK1RlWc
-# jip00ayo5YJopjcZTX917UZEqb5rBxTv9XyzpvSIFxwL62BeejAjF/JclZziPihi
-# vmayDkdJ+/uzO/OelGd0X50NAU+Nh27NymXEFZl8+G573aGCAyYwggMiBgkqhkiG
+# MBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCBG
+# DB7oIJYKTO3Okjj5e0tO9CEdu91TES6OMCSV1lDeUzANBgkqhkiG9w0BAQEFAASC
+# AgBas5xpgBS7tuLXcFLXFwm7AHtJtyoLwaD5EMxXQVMXRIcdYo4vp9LQiizq4EEG
+# o/FQTxlf+W1LsS1j6C182x2hLTeH/SUyFOmUozwCW4Kk9zYjggBy0dDvtmVPAz1X
+# x53MpCqW3OI5jbikLuOE9fxcfrSql7nOLA9wWpd+KhvMl8ptcJGOZLzo8BDQONwp
+# ea5xGFfuUKWrdqeA1XZUqfgbmImTshBojxeFE+cMz9SNuwuLoBkiDy/Vee9OPIJO
+# MpKcf36srttacXty16IIShWVpQpDoA8DVb7RPUTIkfXGiZyImBcoV4DZoIdn7ScU
+# uW2c+7usJtf4pnozWuwTyyzj0ieV8+XmxDbSMDjFHkF/Y/Zgk12ax5ldmO6+HJbF
+# Opy4QE/MKJmTDSxydis2fLuH0X4LDH4tKrIPy92EkONCRj5XTM0DV4C+kv/u7A9F
+# UrsEJNysxCA9pg3bDDpL55As/YT+rY0/E3GKsVcWgalg2wexJlKifbhqHKO0/sji
+# QLBiRQvN2tf2jbOiCMVFuXI3gkX659DHm9ei8CjXpKUCG8wOYnjOrAWT7TsZOKRA
+# xOF06/ufftnDqDvy6d2xZmPWJ3tRisd+oDa80y6OqSSLm1fOeKyZSKejZmwxWIVi
+# srotGqU5//d6GHoJsKf6YspVdKpBx/ppakjDlNND1aEkUKGCAyYwggMiBgkqhkiG
 # 9w0BCQYxggMTMIIDDwIBATB9MGkxCzAJBgNVBAYTAlVTMRcwFQYDVQQKEw5EaWdp
 # Q2VydCwgSW5jLjFBMD8GA1UEAxM4RGlnaUNlcnQgVHJ1c3RlZCBHNCBUaW1lU3Rh
 # bXBpbmcgUlNBNDA5NiBTSEEyNTYgMjAyNSBDQTECEAhP3DNPfkVO28MPj/mSGDUw
 # DQYJYIZIAWUDBAIBBQCgaTAYBgkqhkiG9w0BCQMxCwYJKoZIhvcNAQcBMBwGCSqG
-# SIb3DQEJBTEPFw0yNjEyMDEwMDQwNDBaMC8GCSqGSIb3DQEJBDEiBCDAuMuiZe/v
-# pHJPt6V0eqr0TFYXO3YCxJgDsvctFES7ajANBgkqhkiG9w0BAQEFAASCAgCxY7Zy
-# Il86gLauoK3ucBmIWA2SBFxxNY3zW4Xn26mEyl6js2FjUn++i8rmAZ6Lgol2+ZsQ
-# n/lo91/TMX3UVadAvSMVB7NwsBxt7qvf3pjxBs19Jjm+wWhLrJF0UDdWL75YAUgU
-# L3WnJjJzNGnH0Anog9ty//K436ACEBrh4JI4+hHPpmKzsTszBC0WDjspjWbhq9le
-# 2cyBw+TsMTS6hQtGeWFR7r+6ENLjXMBOKfJsVqtN6dfDw0NddRk/1+6MjmvHoSCW
-# VDTP0UJjbsTArwB7uCAx9kI/B7+2MAEkbdWynhVtJK9pqgRfh5vpBhTt6Qh+0d2y
-# tBLH/22Jyz11HaEfZ9zTkYKZ03A2b59zyOAGTgYay1NV1dhCVATycVj9BBR6zpke
-# BDfTNL/3EoetbwpZ6esgZbfn8LZ6pD8+P9FrydX/agIslWKlRrMjL1RSMcqLUvbd
-# PsWE3abqTcrufn7OoNaNsNjYd4YR6u0KssBAhos0NOUSVH+qKK+anuSicmXJC9Z0
-# 1S+5PycbDUm1jgrqew6/jBXlYPRf0zezhANOZOdOoLIstOk5/rU7Hh2oOGTgKu0M
-# Lg17dzmFuLUTJnY0IyPKb7Hl+ntY9qixvKaB9Mqa9H122946RhtAtB0ffesMi4y5
-# NcnuFfF6jfT71qQ0+AxXc67KzAAAIsvBjy03tQ==
+# SIb3DQEJBTEPFw0yNjEyMTQwMjQyNDhaMC8GCSqGSIb3DQEJBDEiBCBR4K12Pu93
+# YWg7ZRMdDGu5tn+ePKz+cu/wgJMQUcWvFTANBgkqhkiG9w0BAQEFAASCAgBEzJfK
+# UIUi9wsmj2M2q3axI9r3obqse9nXzvAWcXTfwUiRRLLYka634DVb+9048uXGzav9
+# DRGnsSN/CVN+GYc4AcLcDXWLhoBN2G8B9MxjHkW7EDJ4+wQE8hj7vSk6m4dqTbKJ
+# oDJJ6cGrIyeWAHn/lA0mG3XNyS+a6wrclfMurn5Cp2hGM8xPWRlBOHK/SlvqYfEq
+# IlwPOLjDcolyj75L1iaNe7tgrw0gZxxQdbLzTQABHRotubtaSaj3m4T1MSCpQFyK
+# EcKQRPwB50f2ENpE0l7FMzUVrSgiZhWukmHRDATXYIP6PprhHxe7I1JCxTT2U6V8
+# hZ2WVHFwZ61lGrz53Lkq6W/j9auEDWBfnRHEXBhk5rRxTBeFdrn80gpgG2oieRr1
+# mfegKkqmQwXyzlaBODD3+accqBic7gvINm38M4uZffvjPCrPFcKM3p1cHw4fPmxY
+# tg122ruK7Oaf1snYunU1tVJGduvQ/gPU0Wf5Wn0mgtbxwRqr0lJs4Zz7O+Dw+2qX
+# ZBqe5u7UlHwqnDVQydHOuT30BWKF5jLlugo9ktLwWgxW/WCPexhhdcZytG9Cqxx+
+# kikZLiGLgwQxKyS2/yXW7uHpYD4BEMjH7zIcKuPZKaDs9Hn7uJyI16tYPRuvCRLH
+# gjfs1YnSJmH4UYU+dyBqVounc7/Up+0uaOvFEw==
 # SIG # End signature block

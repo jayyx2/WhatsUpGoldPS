@@ -29,6 +29,30 @@ function Get-TestAst {
     return $ast
 }
 
+function Get-EncodedTaskArguments {
+    param([string]$EncodedCommand)
+    $scriptText = [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String($EncodedCommand))
+    $match = [regex]::Match($scriptText, "FromBase64String\('([A-Za-z0-9+/=]+)'\)")
+    Assert-True $match.Success 'Encoded task does not contain its argument payload.'
+    $text = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($match.Groups[1].Value))
+    return ConvertFrom-DiscoveryTaskArguments -ScriptArgs $text
+}
+
+. (Join-Path $discovery 'DiscoveryTaskArguments.ps1')
+
+function Test-RegisteredTaskArgument {
+    param([string]$Expected)
+    $match = [regex]::Match($global:WUGDiscoveryTestTaskArguments, '-ScriptArgs "([^"]*)"')
+    if (-not $match.Success) { throw 'Scheduled wrapper does not contain its argument payload.' }
+    $actual = ConvertFrom-DiscoveryTaskArguments -ScriptArgs $match.Groups[1].Value
+    $expectedArguments = ConvertFrom-DiscoveryTaskArguments -ScriptArgs $Expected
+    foreach ($key in $expectedArguments.Keys) {
+        if (-not $actual.ContainsKey($key) -or
+            ((@($actual[$key]) -join ',') -ne (@($expectedArguments[$key]) -join ','))) { return $false }
+    }
+    return $true
+}
+
 function Copy-Item {
     [CmdletBinding()]
     param([string]$Path, [string]$Destination, [switch]$Force)
@@ -1000,7 +1024,109 @@ function Invoke-Discovery {
         catch { $blocked = $_.Exception.Message -match 'single DiskType' }
         Assert-True $blocked 'Windows disk setup accepted an ambiguous All-disk plan export.'
         Write-Output 'PASS: Windows setup scripts export native WMI plans'
+
+        function Get-WUGDevice {
+            [CmdletBinding()] param($SearchValue)
+            return [pscustomobject]@{ id = 802; displayName = 'win2'; hostName = 'win2'; networkAddress = $SearchValue }
+        }
+        function Get-WUGDeviceCredential {
+            [CmdletBinding()] param($DeviceId, $Type)
+            return [pscustomobject]@{ id = 1; type = 'windows' }
+        }
+        function Get-WUGPerformanceMonitor {
+            [CmdletBinding()] param($DeviceId, $MonitorTypeId, $View, $Search)
+            if ($DeviceId) {
+                if ($global:WUGTestDiskAssigned) {
+                    return [pscustomobject]@{
+                        MonitorTypeId = 12; Enabled = if ($View -eq 'status') { $global:WUGTestDiskEnabled } else { $null }
+                        PollingIntervalMin = 10
+                    }
+                }
+                return
+            }
+            $values = @{
+                'WMI:Counter-RelativePath' = 'Win32_PerfFormattedData_PerfDisk_LogicalDisk'
+                'WMI:Counter-PropertyName' = 'DiskTransfersPersec'
+                'WMI:Counter-Displayname' = 'Disk Transfers/sec (IOPS) (C:)'
+                'WMI:Counter-InstanceName' = 'C:'
+                'WMI:Counter-Timeout' = '30'
+                'Device:Address' = ''
+            }
+            $bags = @(foreach ($key in $values.Keys) { [pscustomobject]@{ name = $key; value = $values[$key] } })
+            return [pscustomobject]@{ Id = 12; Name = $Search; ClassId = 'fa070b5c-9a2b-4f60-ade7-c2200e102033'; PropertyBags = $bags }
+        }
+        function Add-WUGPerformanceMonitorToDevice {
+            [CmdletBinding()] param($DeviceId, $MonitorId, $PollingIntervalMinutes, $Enabled, [switch]$Confirm)
+            $global:WUGTestDiskAssigned = $true
+            $global:WUGTestDiskAdds++
+        }
+        $savedHeaders = $global:WUGBearerHeaders
+        $savedBaseUri = $global:WhatsUpServerBaseURI
+        try {
+            $global:WUGBearerHeaders = @{ Authorization = 'fixture' }
+            $global:WhatsUpServerBaseURI = 'https://fixture.invalid'
+            $global:WUGTestDiskAssigned = $false
+            $global:WUGTestDiskEnabled = $true
+            $global:WUGTestDiskAdds = 0
+            $diskArgs = @{ Target = 'win2'; Credential = $credential; Action = 'PushToWUG'; RequireCompletePush = $true
+                NonInteractive = $true; OutputPath = $output; PollingIntervalMinutes = 10; WmiTimeout = 30 }
+            & (Join-Path $discovery 'Setup-WindowsDiskIO-Discovery.ps1') @diskArgs
+            & (Join-Path $discovery 'Setup-WindowsDiskIO-Discovery.ps1') @diskArgs
+            Assert-True ($global:WUGTestDiskAdds -eq 1) 'Strict disk push did not verify or reuse an enabled assignment.'
+            $global:WUGTestDiskEnabled = $false
+            $blocked = $false
+            try { & (Join-Path $discovery 'Setup-WindowsDiskIO-Discovery.ps1') @diskArgs }
+            catch { $blocked = $_.Exception.Message -match 'conflicting assignments' }
+            Assert-True ($blocked -and $global:WUGTestDiskAdds -eq 1) 'Strict disk push did not reject a disabled assignment before changes.'
+        }
+        finally {
+            $global:WUGBearerHeaders = $savedHeaders
+            $global:WhatsUpServerBaseURI = $savedBaseUri
+            Remove-Variable WUGTestDiskAssigned,WUGTestDiskEnabled,WUGTestDiskAdds -Scope Global -ErrorAction SilentlyContinue
+        }
+        Write-Output 'PASS: strict disk push verifies status and rejects conflicting assignments'
     }
+
+    $linuxSetupDir = Join-Path $fixture 'linux-reporting-setup'
+    $null = New-Item -ItemType Directory -Path $linuxSetupDir
+    Microsoft.PowerShell.Management\Copy-Item -LiteralPath (Join-Path $discovery 'Setup-Linux-Discovery.ps1') -Destination $linuxSetupDir
+    [IO.File]::WriteAllText((Join-Path $linuxSetupDir 'DiscoveryProvider-Linux.ps1'), '# fixture provider')
+    [IO.File]::WriteAllText((Join-Path $linuxSetupDir 'DiscoveryHelpers.ps1'), @'
+function Resolve-DiscoveryCredential {
+    param($Name, $CredType, $ProviderLabel, $NonInteractive)
+    return [PSCredential]::new('fixture', (ConvertTo-SecureString 'fixture' -AsPlainText -Force))
+}
+function Invoke-Discovery {
+    param($ProviderName, $Target, $ApiPort, $Options)
+    foreach ($hostName in $Target) {
+        if ($hostName -ne 'failed') {
+            [pscustomobject]@{ DeviceIP = $hostName; LinuxChecks = @(); ItemType = 'ActiveMonitor'; Name = 'fixture' }
+        }
+    }
+}
+function Export-DiscoveryRunnerPlan { param($Plan, $Path) Export-Clixml -InputObject @($Plan) -LiteralPath $Path }
+function New-LinuxComplianceCheck { param($Target, $Category, $Check, $Status, $Value, $Detail) }
+function Get-LinuxComplianceSummary { param($Checks) }
+'@)
+    $linuxSetup = Join-Path $linuxSetupDir 'Setup-Linux-Discovery.ps1'
+    foreach ($case in @('complete', 'failed', 'partial')) {
+        $linuxTargets = switch ($case) {
+            'complete' { @('host') }
+            'failed' { @('failed') }
+            'partial' { @('host', 'failed') }
+        }
+        $failed = $false
+        try {
+            & $linuxSetup -Target $linuxTargets -Action None -NonInteractive -OutputPath $output `
+                -PlanOutputPath (Join-Path $fixture "linux-$case.clixml")
+        }
+        catch {
+            if ($_.Exception.Message -notmatch 'Linux discovery failed for failed') { throw }
+            $failed = $true
+        }
+        Assert-True ($failed -eq ($case -ne 'complete')) "Linux runner reporting produced the wrong result for $case."
+    }
+    Write-Output 'PASS: Linux runner reports failed and partially failed collection'
 
     & {
         $ast = Get-TestAst (Join-Path $discovery 'Setup-HyperV-Discovery.ps1')
@@ -1640,6 +1766,7 @@ function Sync-WUGDiscoveryMonitorAssignments {
         foreach ($file in @('Setup-MSCluster-Discovery.ps1', 'DiscoveryProvider-MSCluster.ps1', 'DiscoveryHelpers.ps1')) {
             Microsoft.PowerShell.Management\Copy-Item -LiteralPath (Join-Path $discovery $file) -Destination (Join-Path $clusterDir $file)
         }
+        Microsoft.PowerShell.Management\Copy-Item -LiteralPath (Join-Path (Split-Path $discovery -Parent) 'DiscoveryCertificateValidation.ps1') -Destination (Split-Path $clusterDir -Parent)
         $reportsDir = Join-Path (Split-Path $clusterDir -Parent) 'reports'
         $null = New-Item -ItemType Directory -Path $reportsDir -Force
         Microsoft.PowerShell.Management\Copy-Item -LiteralPath (Join-Path $root 'helpers\reports\DashboardPublishingHelpers.ps1') -Destination $reportsDir
@@ -1946,6 +2073,11 @@ function Sync-WUGDiscoveryMonitorAssignments {
     $redfishServer = @($redfishAst.ParamBlock.Parameters | Where-Object { $_.Name.VariablePath.UserPath -eq 'WUGServer' })
     Assert-True ($redfishServer.Count -eq 1 -and -not $redfishServer[0].DefaultValue) 'Redfish still defaults to a hard-coded WUG server.'
     $redfishProviderAst = Get-TestAst (Join-Path $discovery 'DiscoveryProvider-Redfish.ps1')
+    $sharedRestAst = (Get-TestAst (Join-Path $discovery 'DiscoveryHelpers.ps1')).Find({
+        param($node)
+        $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
+            $node.Name -eq 'Invoke-DiscoveryRestApi'
+    }, $true)
     $redfishRequestAst = $redfishProviderAst.Find({
         param($node)
         $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
@@ -1971,7 +2103,8 @@ function Sync-WUGDiscoveryMonitorAssignments {
         $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
             $node.Name -eq 'Get-RedfishInventory'
     }, $true)
-    Assert-True ($null -ne $redfishRequestAst -and $null -ne $redfishWalkAst -and $null -ne $redfishValueAst -and $null -ne $redfishHealthAst -and $null -ne $redfishInventoryAst) 'Redfish request/walk helpers were not found.'
+    Assert-True ($null -ne $sharedRestAst -and $null -ne $redfishRequestAst -and $null -ne $redfishWalkAst -and $null -ne $redfishValueAst -and $null -ne $redfishHealthAst -and $null -ne $redfishInventoryAst) 'Redfish request/walk helpers were not found.'
+    $sharedRestFunction = [scriptblock]::Create($sharedRestAst.Extent.Text)
     $redfishRequestFunction = [scriptblock]::Create($redfishRequestAst.Extent.Text)
     $redfishWalkFunction = [scriptblock]::Create($redfishWalkAst.Extent.Text)
     $redfishValueFunction = [scriptblock]::Create($redfishValueAst.Extent.Text)
@@ -1981,8 +2114,8 @@ function Sync-WUGDiscoveryMonitorAssignments {
     $global:WUGRedfishRequestFailure = $false
     $global:WUGRedfishRequestResponse = $null
     $redfishRequestModule = New-Module -Name ('RedfishRequestTest' + [guid]::NewGuid().ToString('N')) `
-        -ArgumentList $redfishRequestFunction, $redfishWalkFunction, $redfishValueFunction, $redfishHealthFunction, $redfishInventoryFunction -ScriptBlock {
-        param($requestFunction, $walkFunction, $valueFunction, $healthFunction, $inventoryFunction)
+        -ArgumentList $redfishRequestFunction, $redfishWalkFunction, $redfishValueFunction, $redfishHealthFunction, $redfishInventoryFunction, (Join-Path (Split-Path $discovery -Parent) 'DiscoveryCertificateValidation.ps1'), $sharedRestFunction -ScriptBlock {
+        param($requestFunction, $walkFunction, $valueFunction, $healthFunction, $inventoryFunction, $tlsHelper, $sharedRestFunction)
         function Invoke-RestMethod {
             [CmdletBinding()]
             param($Uri, $Headers, $Method, $TimeoutSec, [switch]$SkipCertificateCheck)
@@ -1994,10 +2127,12 @@ function Sync-WUGDiscoveryMonitorAssignments {
         }
         . $valueFunction
         . $healthFunction
+        . $tlsHelper
+        . $sharedRestFunction
         . $requestFunction
         . $walkFunction
         . $inventoryFunction
-        Export-ModuleMember -Function Invoke-RedfishRequest, Invoke-RedfishWalk, Get-RedfishInventory
+        Export-ModuleMember -Function Invoke-RedfishRequest, Invoke-RedfishWalk, Get-RedfishInventory, Invoke-DiscoveryRestApi
     }
     try {
         $redfishRequestCommand = Get-Command -Name Invoke-RedfishRequest -Module $redfishRequestModule.Name -ErrorAction Stop
@@ -2008,8 +2143,28 @@ function Sync-WUGDiscoveryMonitorAssignments {
         }
         else {
             Assert-True ($null -ne $global:WUGRedfishRequestCallbackDuringCall) 'Redfish request did not enable certificate validation bypass during the request.'
+            if (-not ([System.Management.Automation.PSTypeName]'WugTestCertificateCallbackWorker').Type) {
+                Add-Type -TypeDefinition @'
+using System.Net.Security;
+using System.Threading.Tasks;
+public static class WugTestCertificateCallbackWorker {
+    public static bool Invoke(RemoteCertificateValidationCallback callback) {
+        return Task.Factory.StartNew<bool>(() => callback(null, null, null, SslPolicyErrors.None)).GetAwaiter().GetResult();
+    }
+}
+'@
+            }
+            Assert-True ([WugTestCertificateCallbackWorker]::Invoke($global:WUGRedfishRequestCallbackDuringCall)) 'Redfish certificate callback failed on a worker thread.'
         }
         Assert-True ([object]::ReferenceEquals([Net.ServicePointManager]::ServerCertificateValidationCallback, $originalValidationCallback)) 'Redfish request did not restore the certificate callback after success.'
+        $fixtureCredential = [pscredential]::new('test', (ConvertTo-SecureString 'fixture' -AsPlainText -Force))
+        $sharedResult = & (Get-Command -Name Invoke-DiscoveryRestApi -Module $redfishRequestModule.Name -ErrorAction Stop) `
+            -Uri 'https://bmc.example/redfish/v1/' -Credential $fixtureCredential -IgnoreCertificateErrors $true
+        Assert-True ($sharedResult.Uri -eq 'https://bmc.example/redfish/v1/') 'Shared discovery request changed the request URI.'
+        if ($PSVersionTable.PSVersion.Major -lt 6) {
+            Assert-True ([WugTestCertificateCallbackWorker]::Invoke($global:WUGRedfishRequestCallbackDuringCall)) 'Shared discovery certificate callback failed on a worker thread.'
+        }
+        Assert-True ([object]::ReferenceEquals([Net.ServicePointManager]::ServerCertificateValidationCallback, $originalValidationCallback)) 'Shared discovery request did not restore the certificate callback.'
         $global:WUGRedfishRequestFailure = $true
         $failed = $false
         try { & $redfishRequestCommand -BaseUri 'https://bmc.example' -Path '/redfish/v1/' -AuthHeader 'Basic dGVzdA==' } catch { $failed = $true }
@@ -2645,7 +2800,7 @@ function Connect-WUGDiscoveryServer { param($WUGServer, $WUGCredential) throw 'f
     & $scheduler -Mode Provider -Provider UniFi -Target 'example.local' -Action PushToWUG -OutputPath $output `
         -IncludeProtect -UseSeparateProtectKey -AllowApiKeyInMonitorLibrary
     foreach ($part in @('IncludeProtect=true', 'UseSeparateProtectKey=true', 'AllowApiKeyInMonitorLibrary=true')) {
-        Assert-True ($global:WUGDiscoveryTestTaskArguments.Contains($part)) "Scheduler omitted $part."
+        Assert-True ($(Test-RegisteredTaskArgument $part)) "Scheduler omitted $part."
     }
     foreach ($pushAction in @('PushToWUG', 'DashboardAndPush')) {
         foreach ($encoded in @($false, $true)) {
@@ -2680,14 +2835,13 @@ function Connect-WUGDiscoveryServer { param($WUGServer, $WUGCredential) throw 'f
         Assert-True $global:WUGDiscoveryTestRegistered 'The scheduler must register fully specified strict Azure pushes.'
         if ($encoded) {
             $command = ($global:WUGDiscoveryTestTaskArguments -split '-EncodedCommand ')[1]
-            $wrapper = [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String($command))
-            foreach ($part in @('-RequireCompletePush', '-ConfirmSubscriptionVisibility', '-WUGRestCredentialId 77', $azureSubscription)) {
-                Assert-True ($wrapper.Contains($part)) "Azure encoded provider omitted $part."
-            }
+            $encodedArgs = Get-EncodedTaskArguments $command
+            Assert-True ($encodedArgs.RequireCompletePush -and $encodedArgs.ConfirmSubscriptionVisibility -and
+                $encodedArgs.WUGRestCredentialId -eq 77 -and $encodedArgs.SubscriptionFilter -eq $azureSubscription) 'Azure encoded provider omitted strict push arguments.'
         }
         else {
             foreach ($part in @('RequireCompletePush=true', 'ConfirmSubscriptionVisibility=true', 'WUGRestCredentialId=77')) {
-                Assert-True ($global:WUGDiscoveryTestTaskArguments.Contains($part)) "Azure provider omitted $part."
+                Assert-True ($(Test-RegisteredTaskArgument $part)) "Azure provider omitted $part."
             }
         }
     }
@@ -2695,29 +2849,29 @@ function Connect-WUGDiscoveryServer { param($WUGServer, $WUGCredential) throw 'f
         $providerArgs = @{ Mode = 'Provider'; Provider = $provider; Target = 'target'; Action = 'PushToWUG'; OutputPath = $output }
         if ($provider -eq 'GCP') { $providerArgs.Target = 'project-a'; $providerArgs.WUGRestCredentialId = 77 }
         & $scheduler @providerArgs
-        Assert-True ($global:WUGDiscoveryTestTaskArguments.Contains('RequireCompletePush=true')) "Scheduler omitted strict completeness for $provider."
+        Assert-True ($(Test-RegisteredTaskArgument 'RequireCompletePush=true')) "Scheduler omitted strict completeness for $provider."
         & $scheduler @providerArgs -UseEncodedCommand
         $encoded = ($global:WUGDiscoveryTestTaskArguments -split '-EncodedCommand ')[1]
-        $providerWrapper = [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String($encoded))
-        Assert-True ($providerWrapper.Contains('-RequireCompletePush')) "Encoded scheduler omitted strict completeness for $provider."
+        $encodedArgs = Get-EncodedTaskArguments $encoded
+        Assert-True $encodedArgs.RequireCompletePush "Encoded scheduler omitted strict completeness for $provider."
     }
     & $scheduler -Mode Runner -RunnerProviders CUCM,NvidiaSmi -CUCMTarget 'pbx.local' -NvidiaSmiTarget 'gpu.local' -OutputPath $output
     foreach ($part in @('RunCUCM=true', 'RunNvidiaSmi=true', 'CUCMTarget=pbx.local', 'NvidiaSmiTarget=gpu.local')) {
-        Assert-True ($global:WUGDiscoveryTestTaskArguments.Contains($part)) "Scheduler omitted $part."
+        Assert-True ($(Test-RegisteredTaskArgument $part)) "Scheduler omitted $part."
     }
-    Assert-True ($global:WUGDiscoveryTestTaskArguments -notmatch 'Action=PushToWUG') 'Runner received provider-only Action.'
+    Assert-True (-not (Test-RegisteredTaskArgument 'Action=PushToWUG')) 'Runner received provider-only Action.'
     & $scheduler -Mode Provider -Provider Fortinet -Target 'fw' -Action Dashboard -OutputPath $output `
         -RequiredVpnTunnels 'branch1','branch2' -RequiredHaMembers 'fw-b' -RequiredLicenseStatuses 'forticare.support.enhanced=licensed'
     foreach ($part in @('RequiredVpnTunnels=branch1,branch2', 'RequiredHaMembers=fw-b', 'RequiredLicenseStatuses=forticare.support.enhanced=licensed')) {
-        Assert-True ($global:WUGDiscoveryTestTaskArguments.Contains($part)) "Scheduler omitted Fortinet requirement $part."
+        Assert-True ($(Test-RegisteredTaskArgument $part)) "Scheduler omitted Fortinet requirement $part."
     }
     & $scheduler -Mode Provider -Provider Fortinet -Target 'fw' -Action Dashboard -OutputPath $output -UseEncodedCommand `
         -RequiredVpnTunnels 'branch1','branch2' -RequiredHaMembers 'fw-b' -RequiredLicenseStatuses 'forticare.support.enhanced=licensed'
     $encoded = ($global:WUGDiscoveryTestTaskArguments -split '-EncodedCommand ')[1]
-    $fortinetWrapper = [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String($encoded))
-    foreach ($part in @("-RequiredVpnTunnels 'branch1','branch2'", "-RequiredHaMembers 'fw-b'", "-RequiredLicenseStatuses 'forticare.support.enhanced=licensed'")) {
-        Assert-True ($fortinetWrapper.Contains($part)) "Encoded scheduler omitted Fortinet requirement $part."
-    }
+    $encodedArgs = Get-EncodedTaskArguments $encoded
+    Assert-True (($encodedArgs.RequiredVpnTunnels -join ',') -eq 'branch1,branch2' -and
+        $encodedArgs.RequiredHaMembers -eq 'fw-b' -and
+        $encodedArgs.RequiredLicenseStatuses -eq 'forticare.support.enhanced=licensed') 'Encoded scheduler omitted Fortinet requirements.'
     $blocked = $false
     try { & $scheduler -Mode Runner -RunnerProviders Redfish -RedfishTarget 'bmc' -RequiredVpnTunnels 'branch1' -OutputPath $output -ErrorAction Stop }
     catch { $blocked = $_.Exception.Message -match 'Fortinet.*explicitly selected' }
@@ -2726,11 +2880,11 @@ function Connect-WUGDiscoveryServer { param($WUGServer, $WUGCredential) throw 'f
         -RequiredVpnTunnels 'branch1','branch2' -RequiredHaMembers 'fw-b' -RequiredLicenseStatuses 'support=licensed' `
         -PushToWUG -WUGServer 'wug.example' -OutputPath $output
     foreach ($part in @('RunF5=true', 'RunFortinet=true', 'F5Target=f5a,f5b', 'FortinetTarget=fw', 'RequiredVpnTunnels=branch1,branch2', 'RequiredHaMembers=fw-b', 'RequiredLicenseStatuses=support=licensed', 'PushToWUG=true')) {
-        Assert-True ($global:WUGDiscoveryTestTaskArguments.Contains($part)) "Scheduler omitted F5/Fortinet runner argument $part."
+        Assert-True ($(Test-RegisteredTaskArgument $part)) "Scheduler omitted F5/Fortinet runner argument $part."
     }
     & $scheduler -Mode Runner -RunnerProviders AWS,Nutanix,VMware -PushToWUG -WUGServer 'wug.example' -OutputPath $output
     foreach ($part in @('RunAWS=true', 'RunNutanix=true', 'RunVMware=true', 'PushToWUG=true')) {
-        Assert-True ($global:WUGDiscoveryTestTaskArguments.Contains($part)) "Scheduler omitted cloud/hypervisor runner argument $part."
+        Assert-True ($(Test-RegisteredTaskArgument $part)) "Scheduler omitted cloud/hypervisor runner argument $part."
     }
     $blocked = $false
     try { & $scheduler -Mode Runner -RunnerProviders Azure -PushToWUG -OutputPath $output -ErrorAction Stop }
@@ -2750,21 +2904,18 @@ function Connect-WUGDiscoveryServer { param($WUGServer, $WUGCredential) throw 'f
         -RequiredVpnTunnels 'branch1','branch2' -RequiredHaMembers 'fw-b' -RequiredLicenseStatuses 'support=licensed' `
         -PushToWUG -OutputPath $output -UseEncodedCommand
     $encoded = ($global:WUGDiscoveryTestTaskArguments -split '-EncodedCommand ')[1]
-    $runnerWrapper = [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String($encoded))
-    foreach ($part in @("-F5Target 'f5a','f5b'", "-FortinetTarget 'fw'", "-RequiredVpnTunnels 'branch1','branch2'", "-RequiredHaMembers 'fw-b'", "-RequiredLicenseStatuses 'support=licensed'")) {
-        Assert-True ($runnerWrapper.Contains($part)) "Encoded scheduler omitted F5/Fortinet runner argument $part."
-    }
+    $encodedArgs = Get-EncodedTaskArguments $encoded
+    Assert-True (($encodedArgs.F5Target -join ',') -eq 'f5a,f5b' -and $encodedArgs.FortinetTarget -eq 'fw' -and
+        ($encodedArgs.RequiredVpnTunnels -join ',') -eq 'branch1,branch2' -and $encodedArgs.RequiredHaMembers -eq 'fw-b' -and
+        $encodedArgs.RequiredLicenseStatuses -eq 'support=licensed') 'Encoded scheduler omitted F5/Fortinet arguments.'
     & $scheduler -Mode Runner -RunnerProviders Docker -DockerTarget 'host1','host2' -DockerApiPort 12375 -PushToWUG -OutputPath $output
     foreach ($part in @('RunDocker=true', 'DockerTarget=host1,host2', 'DockerApiPort=12375', 'PushToWUG=true')) {
-        Assert-True ($global:WUGDiscoveryTestTaskArguments.Contains($part)) "Scheduler omitted Docker runner argument $part."
+        Assert-True ($(Test-RegisteredTaskArgument $part)) "Scheduler omitted Docker runner argument $part."
     }
     & $scheduler -Mode Runner -RunnerProviders Docker -DockerTarget 'host1','host2' -DockerApiPort 12375 -PushToWUG -OutputPath $output -UseEncodedCommand
     $encoded = ($global:WUGDiscoveryTestTaskArguments -split '-EncodedCommand ')[1]
-    $runnerWrapper = [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String($encoded))
-    foreach ($part in @("-DockerTarget 'host1','host2'", '-DockerApiPort 12375', '-PushToWUG')) {
-        Assert-True ($runnerWrapper.Contains($part)) "Encoded scheduler omitted Docker runner argument $part."
-    }
-    Assert-True ([regex]::Matches($runnerWrapper, '-DockerApiPort').Count -eq 1) 'Encoded scheduler duplicated the Docker API port.'
+    $encodedArgs = Get-EncodedTaskArguments $encoded
+    Assert-True (($encodedArgs.DockerTarget -join ',') -eq 'host1,host2' -and $encodedArgs.DockerApiPort -eq 12375 -and $encodedArgs.PushToWUG) 'Encoded scheduler omitted Docker runner arguments.'
     $hostArgs = @{
         Mode = 'Runner'; RunnerProviders = @('HyperV', 'LoadMaster', 'Nutanix', 'Proxmox', 'VMware')
         HyperVTarget = 'hyperv.example'; LoadMasterTarget = 'lb.example'; LoadMasterAuthMethod = 'Password'; NutanixTarget = 'nx.example'
@@ -2773,78 +2924,69 @@ function Connect-WUGDiscoveryServer { param($WUGServer, $WUGCredential) throw 'f
     }
     & $scheduler @hostArgs
     foreach ($part in @('HyperVTarget=hyperv.example', 'LoadMasterTarget=lb.example', 'LoadMasterAuthMethod=Password', 'NutanixTarget=nx.example', 'ProxmoxTarget=pve.example', 'VMwareTarget=vcenter.example')) {
-        Assert-True ($global:WUGDiscoveryTestTaskArguments.Contains($part)) "Scheduler omitted direct-provider target $part."
+        Assert-True ($(Test-RegisteredTaskArgument $part)) "Scheduler omitted direct-provider target $part."
     }
-    Assert-True ($global:WUGDiscoveryTestTaskArguments.Contains("ProxmoxPinnedCertificateSha256=$('A' * 64)")) 'Scheduler omitted the Proxmox runner pin.'
+    Assert-True ($(Test-RegisteredTaskArgument "ProxmoxPinnedCertificateSha256=$('A' * 64)")) 'Scheduler omitted the Proxmox runner pin.'
     & $scheduler @hostArgs -UseEncodedCommand
     $encoded = ($global:WUGDiscoveryTestTaskArguments -split '-EncodedCommand ')[1]
-    $runnerWrapper = [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String($encoded))
-    foreach ($part in @("-HyperVTarget 'hyperv.example'", "-LoadMasterTarget 'lb.example'", '-LoadMasterAuthMethod Password', "-NutanixTarget 'nx.example'", "-ProxmoxTarget 'pve.example'", "-VMwareTarget 'vcenter.example'")) {
-        Assert-True ($runnerWrapper.Contains($part)) "Encoded scheduler omitted direct-provider target $part."
+    $encodedArgs = Get-EncodedTaskArguments $encoded
+    foreach ($name in @('HyperVTarget', 'LoadMasterTarget', 'LoadMasterAuthMethod', 'NutanixTarget', 'ProxmoxTarget', 'VMwareTarget', 'ProxmoxPinnedCertificateSha256')) {
+        Assert-True ((@($encodedArgs[$name]) -join ',') -eq (@($hostArgs[$name]) -join ',')) "Encoded scheduler omitted direct-provider argument $name."
     }
-    Assert-True ($runnerWrapper.Contains("-ProxmoxPinnedCertificateSha256 '$('A' * 64)'")) 'Encoded scheduler omitted the Proxmox runner pin.'
     & $scheduler -Mode Provider -Provider Proxmox -Target 'pve.example' -Action Dashboard -ProxmoxPinnedCertificateSha256 ('A' * 64) -OutputPath $output
-    Assert-True ($global:WUGDiscoveryTestTaskArguments.Contains("PinnedCertificateSha256=$('A' * 64)")) 'Scheduler omitted the Proxmox provider pin.'
+    Assert-True ($(Test-RegisteredTaskArgument "PinnedCertificateSha256=$('A' * 64)")) 'Scheduler omitted the Proxmox provider pin.'
     & $scheduler -Mode Provider -Provider Proxmox -Target 'pve.example' -Action Dashboard -ProxmoxPinnedCertificateSha256 ('A' * 64) -OutputPath $output -UseEncodedCommand
     $encoded = ($global:WUGDiscoveryTestTaskArguments -split '-EncodedCommand ')[1]
-    $runnerWrapper = [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String($encoded))
-    Assert-True ($runnerWrapper.Contains("-PinnedCertificateSha256 '$('A' * 64)'")) 'Encoded scheduler omitted the Proxmox provider pin.'
+    $encodedArgs = Get-EncodedTaskArguments $encoded
+    Assert-True ($encodedArgs.PinnedCertificateSha256 -eq ('A' * 64)) 'Encoded scheduler omitted the Proxmox provider pin.'
     & $scheduler -Mode Runner -RunnerProviders GCP -GCPTarget 'project-a','project-b' -OutputPath $output
-    Assert-True ($global:WUGDiscoveryTestTaskArguments.Contains('GCPTarget=project-a,project-b')) 'Scheduler omitted GCP projects.'
+    Assert-True ($(Test-RegisteredTaskArgument 'GCPTarget=project-a,project-b')) 'Scheduler omitted GCP projects.'
     & $scheduler -Mode Runner -RunnerProviders GCP -GCPTarget 'project-a','project-b' -OutputPath $output -UseEncodedCommand
     $encoded = ($global:WUGDiscoveryTestTaskArguments -split '-EncodedCommand ')[1]
-    $runnerWrapper = [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String($encoded))
-    Assert-True ($runnerWrapper.Contains("-GCPTarget 'project-a','project-b'")) 'Encoded scheduler omitted GCP projects.'
+    $encodedArgs = Get-EncodedTaskArguments $encoded
+    Assert-True (($encodedArgs.GCPTarget -join ',') -eq 'project-a,project-b') 'Encoded scheduler omitted GCP projects.'
     & $scheduler -Mode Runner -RunnerProviders Azure -AzureTarget 'tenant-a' -AzureSubscriptionFilter 'subscription-a' -OutputPath $output
     foreach ($part in @('AzureTarget=tenant-a', 'AzureSubscriptionFilter=subscription-a')) {
-        Assert-True ($global:WUGDiscoveryTestTaskArguments.Contains($part)) "Scheduler omitted Azure argument $part."
+        Assert-True ($(Test-RegisteredTaskArgument $part)) "Scheduler omitted Azure argument $part."
     }
     & $scheduler -Mode Runner -RunnerProviders Azure -AzureTarget 'tenant-a' -AzureSubscriptionFilter 'subscription-a' -OutputPath $output -UseEncodedCommand
     $encoded = ($global:WUGDiscoveryTestTaskArguments -split '-EncodedCommand ')[1]
-    $runnerWrapper = [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String($encoded))
-    foreach ($part in @("-AzureTarget 'tenant-a'", "-AzureSubscriptionFilter 'subscription-a'")) {
-        Assert-True ($runnerWrapper.Contains($part)) "Encoded scheduler omitted Azure argument $part."
-    }
+    $encodedArgs = Get-EncodedTaskArguments $encoded
+    Assert-True ($encodedArgs.AzureTarget -eq 'tenant-a' -and $encodedArgs.AzureSubscriptionFilter -eq 'subscription-a') 'Encoded scheduler omitted Azure arguments.'
     & $scheduler -Mode Runner -RunnerProviders OCI -OCITarget 'tenancy-a' -OCIRegion 'region-a' -OutputPath $output
     foreach ($part in @('OCITarget=tenancy-a', 'OCIRegion=region-a')) {
-        Assert-True ($global:WUGDiscoveryTestTaskArguments.Contains($part)) "Scheduler omitted OCI argument $part."
+        Assert-True ($(Test-RegisteredTaskArgument $part)) "Scheduler omitted OCI argument $part."
     }
     & $scheduler -Mode Runner -RunnerProviders OCI -OCITarget 'tenancy-a' -OCIRegion 'region-a' -OutputPath $output -UseEncodedCommand
     $encoded = ($global:WUGDiscoveryTestTaskArguments -split '-EncodedCommand ')[1]
-    $runnerWrapper = [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String($encoded))
-    foreach ($part in @("-OCITarget 'tenancy-a'", "-OCIRegion 'region-a'")) {
-        Assert-True ($runnerWrapper.Contains($part)) "Encoded scheduler omitted OCI argument $part."
-    }
+    $encodedArgs = Get-EncodedTaskArguments $encoded
+    Assert-True ($encodedArgs.OCITarget -eq 'tenancy-a' -and $encodedArgs.OCIRegion -eq 'region-a') 'Encoded scheduler omitted OCI arguments.'
     $windowsArgs = @{
         Mode = 'Runner'; RunnerProviders = @('WindowsAttributes', 'WindowsDiskIO')
         WindowsAttributesTarget = @('win1', 'win2'); WindowsDiskIOTarget = @('win3'); OutputPath = $output
     }
     & $scheduler @windowsArgs
     foreach ($part in @('WindowsAttributesTarget=win1,win2', 'WindowsDiskIOTarget=win3')) {
-        Assert-True ($global:WUGDiscoveryTestTaskArguments.Contains($part)) "Scheduler omitted Windows target $part."
+        Assert-True ($(Test-RegisteredTaskArgument $part)) "Scheduler omitted Windows target $part."
     }
     & $scheduler @windowsArgs -UseEncodedCommand
     $encoded = ($global:WUGDiscoveryTestTaskArguments -split '-EncodedCommand ')[1]
-    $runnerWrapper = [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String($encoded))
-    foreach ($part in @("-WindowsAttributesTarget 'win1','win2'", "-WindowsDiskIOTarget 'win3'")) {
-        Assert-True ($runnerWrapper.Contains($part)) "Encoded scheduler omitted Windows target $part."
-    }
+    $encodedArgs = Get-EncodedTaskArguments $encoded
+    Assert-True (($encodedArgs.WindowsAttributesTarget -join ',') -eq 'win1,win2' -and $encodedArgs.WindowsDiskIOTarget -eq 'win3') 'Encoded scheduler omitted Windows targets.'
     & $scheduler @windowsArgs -PushToWUG -WUGServer 'wug.example'
     foreach ($part in @('RunWindowsAttributes=true', 'RunWindowsDiskIO=true', 'PushToWUG=true', 'WindowsAttributesTarget=win1,win2', 'WindowsDiskIOTarget=win3')) {
-        Assert-True ($global:WUGDiscoveryTestTaskArguments.Contains($part)) "Scheduler omitted Windows push argument $part."
+        Assert-True ($(Test-RegisteredTaskArgument $part)) "Scheduler omitted Windows push argument $part."
     }
     & $scheduler -Mode Runner -RunnerProviders HyperV -HyperVTarget 'hyperv.example' -PushToWUG -WUGServer 'wug.example' -OutputPath $output -UseEncodedCommand
     $encoded = ($global:WUGDiscoveryTestTaskArguments -split '-EncodedCommand ')[1]
-    $runnerWrapper = [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String($encoded))
-    foreach ($part in @('-RunHyperV', "-HyperVTarget 'hyperv.example'", '-PushToWUG', "-WUGServer 'wug.example'")) {
-        Assert-True ($runnerWrapper.Contains($part)) "Encoded scheduler omitted Hyper-V push argument $part."
-    }
+    $encodedArgs = Get-EncodedTaskArguments $encoded
+    Assert-True ($encodedArgs.RunHyperV -and $encodedArgs.HyperVTarget -eq 'hyperv.example' -and $encodedArgs.PushToWUG -and $encodedArgs.WUGServer -eq 'wug.example') 'Encoded scheduler omitted Hyper-V push arguments.'
     & $scheduler -Mode Runner -RunnerProviders UniFi,Redfish -UniFiTarget 'u1','u2' -RedfishTarget 'bmc' `
         -IncludeProtect -UseSeparateProtectKey -OutputPath $output
     foreach ($part in @('RunUniFi=true', 'RunRedfish=true', 'UniFiTarget=u1,u2', 'RedfishTarget=bmc', 'IncludeProtect=true', 'UseSeparateProtectKey=true')) {
-        Assert-True ($global:WUGDiscoveryTestTaskArguments.Contains($part)) "Scheduler omitted expanded runner argument $part."
+        Assert-True ($(Test-RegisteredTaskArgument $part)) "Scheduler omitted expanded runner argument $part."
     }
-    Assert-True (-not $global:WUGDiscoveryTestTaskArguments.Contains('PushToWUG=true')) 'Runner unexpectedly enabled WUG push.'
+    Assert-True (-not $(Test-RegisteredTaskArgument 'PushToWUG=true')) 'Runner unexpectedly enabled WUG push.'
     $blocked = $false
     try { & $scheduler -Mode Runner -RunnerProviders UniFi -UniFiTarget 'u1' -PushToWUG -OutputPath $output -ErrorAction Stop }
     catch { $blocked = $_.Exception.Message -match 'AllowApiKeyInMonitorLibrary' }
@@ -2852,29 +2994,30 @@ function Connect-WUGDiscoveryServer { param($WUGServer, $WUGCredential) throw 'f
     & $scheduler -Mode Runner -RunnerProviders UniFi -UniFiTarget 'u1' -PushToWUG -AllowApiKeyInMonitorLibrary `
         -WUGServer 'wug.example' -OutputPath $output
     foreach ($part in @('PushToWUG=true', 'AllowApiKeyInMonitorLibrary=true', 'WUGServer=wug.example')) {
-        Assert-True ($global:WUGDiscoveryTestTaskArguments.Contains($part)) "Scheduler omitted runner push argument $part."
+        Assert-True ($(Test-RegisteredTaskArgument $part)) "Scheduler omitted runner push argument $part."
     }
     & $scheduler -Mode Runner -RunnerProviders Certificates,ConfigDrift,CUCM,MSSQL,NvidiaSmi,Redfish -CertificatesTarget 'cert' `
         -ConfigDriftTarget 'router' -CUCMTarget 'pbx' -MSSQLTarget 'sql' -NvidiaSmiTarget 'gpu' -RedfishTarget 'bmc' `
         -PushToWUG -WUGServer 'wug.example' -OutputPath $output -UseEncodedCommand
     $encoded = ($global:WUGDiscoveryTestTaskArguments -split '-EncodedCommand ')[1]
-    $runnerWrapper = [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String($encoded))
-    foreach ($part in @('-RunCertificates', '-RunConfigDrift', '-RunCUCM', '-RunMSSQL', '-RunNvidiaSmi', '-RunRedfish', '-CertificatesTarget', '-ConfigDriftTarget', '-CUCMTarget', '-MSSQLTarget', '-NvidiaSmiTarget', '-RedfishTarget', '-PushToWUG', '-WUGServer')) {
-        Assert-True ($runnerWrapper.Contains($part)) "Encoded scheduler omitted $part."
+    $encodedArgs = Get-EncodedTaskArguments $encoded
+    foreach ($part in @('RunCertificates', 'RunConfigDrift', 'RunCUCM', 'RunMSSQL', 'RunNvidiaSmi', 'RunRedfish', 'CertificatesTarget', 'ConfigDriftTarget', 'CUCMTarget', 'MSSQLTarget', 'NvidiaSmiTarget', 'RedfishTarget', 'PushToWUG', 'WUGServer')) {
+        Assert-True ($encodedArgs.ContainsKey($part)) "Encoded scheduler omitted $part."
     }
     & $scheduler -Mode Runner -RunnerProviders UniFi -UniFiTarget 'u1' -IncludeProtect -UseSeparateProtectKey `
         -PushToWUG -AllowApiKeyInMonitorLibrary -OutputPath $output -UseEncodedCommand
     $encoded = ($global:WUGDiscoveryTestTaskArguments -split '-EncodedCommand ')[1]
-    $runnerWrapper = [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String($encoded))
-    foreach ($part in @('-IncludeProtect', '-UseSeparateProtectKey', '-PushToWUG', '-AllowApiKeyInMonitorLibrary')) {
-        Assert-True ([regex]::Matches($runnerWrapper, [regex]::Escape($part)).Count -eq 1) "Encoded scheduler omitted or duplicated $part."
+    $encodedArgs = Get-EncodedTaskArguments $encoded
+    foreach ($part in @('IncludeProtect', 'UseSeparateProtectKey', 'PushToWUG', 'AllowApiKeyInMonitorLibrary')) {
+        Assert-True ($encodedArgs[$part] -eq $true) "Encoded scheduler omitted $part."
     }
     & $scheduler -Mode Provider -Provider UniFi -Target 'example.local' -Action Dashboard -OutputPath $output -IncludeProtect -UseEncodedCommand
     $encoded = ($global:WUGDiscoveryTestTaskArguments -split '-EncodedCommand ')[1]
     $wrapper = [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String($encoded))
     $tokens = $null; $errors = $null
     $null = [System.Management.Automation.Language.Parser]::ParseInput($wrapper, [ref]$tokens, [ref]$errors)
-    Assert-True ($errors.Count -eq 0 -and $wrapper -match '-IncludeProtect') 'Encoded wrapper is invalid or missing Protect.'
+    $encodedArgs = Get-EncodedTaskArguments $encoded
+    Assert-True ($errors.Count -eq 0 -and $encodedArgs.IncludeProtect) 'Encoded wrapper is invalid or missing Protect.'
     Write-Output 'PASS: scheduler argument forwarding and UniFi acknowledgement'
 
     . (Join-Path $discovery 'DiscoveryHelpers.ps1')
@@ -4005,6 +4148,8 @@ function Export-DiscoveryPlan {
     $setupDir = Join-Path $fixture 'helpers\discovery'
     $null = New-Item -ItemType Directory -Path $testDir, $setupDir -Force
     Microsoft.PowerShell.Management\Copy-Item -LiteralPath (Join-Path $discovery 'DiscoveryCloudOptions.ps1') -Destination $setupDir
+    Microsoft.PowerShell.Management\Copy-Item -LiteralPath (Join-Path $discovery 'DiscoveryProviderCatalog.ps1') -Destination $setupDir
+    Microsoft.PowerShell.Management\Copy-Item -LiteralPath (Join-Path $discovery 'DiscoveryTaskArguments.ps1') -Destination $setupDir
     Microsoft.PowerShell.Management\Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'Invoke-WUGDiscoveryRunner.ps1') -Destination (Join-Path $testDir 'Invoke-WUGDiscoveryRunner.ps1')
     $helpersAst = Get-TestAst (Join-Path $discovery 'DiscoveryHelpers.ps1')
     $exportFunction = $helpersAst.Find({
@@ -4077,7 +4222,83 @@ function Export-DiscoveryPlan {
     [IO.File]::WriteAllText((Join-Path $setupDir 'Setup-ConfigDrift-Discovery.ps1'), $driftStub)
     $fixtureScheduler = Join-Path $setupDir 'Register-DiscoveryScheduledTask.ps1'
     Microsoft.PowerShell.Management\Copy-Item -LiteralPath $scheduler -Destination $fixtureScheduler
+    . (Join-Path $discovery 'DiscoveryProviderCatalog.ps1')
+    $catalog = Get-DiscoveryProviderCatalog
+    $roundTrip = ConvertFrom-DiscoveryTaskArguments -ScriptArgs (ConvertTo-DiscoveryTaskArguments -Arguments @{
+        Values = @('single,;value'); Empty = @(); Nested = @{ Value = 7 }; Enabled = $true
+    })
+    Assert-True ($roundTrip.Values -is [array] -and $roundTrip.Values.Count -eq 1 -and
+        $roundTrip.Values[0] -eq 'single,;value' -and $roundTrip.Empty -is [array] -and
+        $roundTrip.Empty.Count -eq 0 -and $roundTrip.Nested.Value -eq 7 -and $roundTrip.Enabled) 'Typed task argument round-trip failed.'
+    $failureSetup = Join-Path $fixture 'provider-failure-setup.ps1'
+    $realHelpers = (Join-Path $discovery 'DiscoveryHelpers.ps1').Replace("'", "''")
+    $failureSetupText = @"
+[CmdletBinding()]
+param([string]`$Case)
+. '$realHelpers'
+Register-DiscoveryProvider -Name 'TaskFailureFixture' -DiscoverScript {
+    param(`$ctx)
+    if (`$ctx.DeviceIP -eq 'failed') { throw 'Fixture provider failure' }
+}
+Invoke-Discovery -ProviderName 'TaskFailureFixture' -Target `$Case
+"@
+    [IO.File]::WriteAllText($failureSetup, $failureSetupText)
+    foreach ($case in @('empty', 'failed')) {
+        $taskFailed = $false
+        try {
+            & {
+                $PSDefaultParameterValues = @{ '*:ErrorAction' = 'Continue' }
+                Invoke-DiscoveryTaskScript -Script $failureSetup -Arguments @{ Case = $case }
+            }
+        }
+        catch { $taskFailed = $_.Exception.Message -match 'Fixture provider failure' }
+        Assert-True ($taskFailed -eq ($case -eq 'failed')) "Shared task invocation returned the wrong result for $case."
+        $taskCommand = "& '$(Join-Path $discovery 'Invoke-DiscoveryTask.ps1')' -Script '$failureSetup' -ScriptArgs 'Case=$case'"
+        $encodedTask = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($taskCommand))
+        $taskOut = Join-Path $fixture "provider-task-$case-out.txt"
+        $taskErr = Join-Path $fixture "provider-task-$case-err.txt"
+        $taskProcess = Start-Process -FilePath 'powershell.exe' -ArgumentList "-NoProfile -ExecutionPolicy Bypass -EncodedCommand $encodedTask" `
+            -RedirectStandardOutput $taskOut -RedirectStandardError $taskErr -Wait -PassThru -NoNewWindow
+        Assert-True (($taskProcess.ExitCode -ne 0) -eq ($case -eq 'failed')) "Scheduled provider wrapper returned the wrong result for $case."
+    }
+    Write-Output 'PASS: shared and scheduled provider invocations propagate discovery failures'
+    foreach ($provider in $catalog.Keys) {
+        Assert-True (Test-Path -LiteralPath (Join-Path $discovery $catalog[$provider].Script)) "Missing setup script for $provider."
+        Assert-True ((Get-Command (Join-Path $testDir 'Invoke-WUGDiscoveryRunner.ps1')).Parameters.ContainsKey($catalog[$provider].RunnerToggle)) "Missing runner toggle for $provider."
+    }
+    $runnerCommand = Get-Command (Join-Path $testDir 'Invoke-WUGDiscoveryRunner.ps1')
+    $schedulerCommand = Get-Command $scheduler
+    foreach ($option in @(Get-DiscoveryTuningOptionCatalog)) {
+        $setupCommand = Get-Command (Join-Path $discovery $catalog[$option.Provider].Script)
+        Assert-True ($runnerCommand.Parameters.ContainsKey($option.RunnerParameter) -and
+            $schedulerCommand.Parameters.ContainsKey($option.RunnerParameter) -and
+            $setupCommand.Parameters.ContainsKey($option.SetupParameter)) "Invalid shared mapping for $($option.RunnerParameter)."
+    }
+    $duplicateRejected = $false
+    try { ConvertFrom-DiscoveryTaskArguments -ScriptArgs 'Target=one;Target=two' -Script (Join-Path $setupDir 'Setup-F5-Discovery.ps1') }
+    catch { $duplicateRejected = $_.Exception.Message -match 'Duplicate' }
+    Assert-True $duplicateRejected 'Duplicate task arguments were silently overwritten.'
+    $skipWarnings = @()
+    & (Join-Path $testDir 'Invoke-WUGDiscoveryRunner.ps1') -RunF5 $true -OutputPath (Join-Path $fixture 'all-skipped') `
+        -NonInteractive -WarningVariable skipWarnings
+    Assert-True (@($skipWarnings | Where-Object { "$_" -match 'All selected discovery providers were skipped' }).Count -eq 1) 'All-skipped run did not warn.'
+    Assert-True (@($skipWarnings | Where-Object { "$_" -match 'Report template not found' }).Count -eq 1) 'Missing runner report did not warn.'
+    $showOutput = & {
+        function Get-ScheduledTask { [CmdletBinding()] param($TaskPath) [pscustomobject]@{ TaskName = 'fixture'; TaskPath = $TaskPath; State = 'Ready' } }
+        function Get-ScheduledTaskInfo { [CmdletBinding()] param($TaskName, $TaskPath) [pscustomobject]@{ LastRunTime = [datetime]'2030-01-02'; NextRunTime = [datetime]'2030-01-03'; LastTaskResult = 1 } }
+        & $fixtureScheduler -Show 6>&1 | Out-String
+    }
+    Assert-True ($showOutput -match 'Result=0x00000001') 'Task listing omitted the last task result.'
+    Write-Output 'PASS: provider catalog, skipped runs, report warning and task status'
     $runnerTemplate = Join-Path $testDir 'Test-Dashboard-Template.html'
+    $null = New-Item -ItemType Directory -Path $runnerTemplate
+    try {
+        $reportWarnings = @()
+        & (Join-Path $testDir 'Invoke-WUGDiscoveryRunner.ps1') -RunF5 $true -OutputPath (Join-Path $fixture 'unreadable-report') `
+            -NonInteractive -WarningVariable reportWarnings
+        Assert-True (@($reportWarnings | Where-Object { "$_" -match 'Unable to generate discovery runner HTML report' }).Count -eq 1) 'Report generation failure did not warn.'
+    }
+    finally { Remove-Item -LiteralPath $runnerTemplate -Force }
     [IO.File]::WriteAllText($runnerTemplate, 'replaceThisHere ReplaceYourReportNameHere ReplaceUpdateTimeHere')
     try {
         $collisionOutput = Join-Path $fixture 'runner-output-collision'
@@ -4164,6 +4385,17 @@ function Get-Date {
             if ($process.ExitCode -ne 0) { throw "Path fixture $method failed: $(Get-Content -LiteralPath $stderr -Raw)" }
         }
         Assert-True (Test-Path -LiteralPath (Join-Path $caseOutput 'result.html')) "Scheduler $method changed a delimiter-containing output path."
+
+        $arguments.Target = 'true'
+        & $fixtureScheduler @arguments
+        if ($method -ne 'runnow') {
+            $stdout = Join-Path $fixture "boolean-target-$method-out.txt"
+            $stderr = Join-Path $fixture "boolean-target-$method-err.txt"
+            $process = Start-Process -FilePath 'powershell.exe' -ArgumentList $global:WUGDiscoveryTestTaskArguments `
+                -RedirectStandardOutput $stdout -RedirectStandardError $stderr -Wait -PassThru -NoNewWindow
+            if ($process.ExitCode -ne 0) { throw "Boolean target fixture $method failed: $(Get-Content -LiteralPath $stderr -Raw)" }
+        }
+        Assert-True ((Get-Content -LiteralPath (Join-Path $caseOutput 'result.html') -Raw).Trim() -ceq 'true') "Scheduler $method changed a string target to a Boolean."
 
         $arguments.Target = 'error'
         $failed = $false
@@ -4309,6 +4541,8 @@ function Get-Date {
 
     $wizardDir = Join-Path $fixture 'wizard'
     $null = New-Item -ItemType Directory -Path $wizardDir
+    Microsoft.PowerShell.Management\Copy-Item -LiteralPath (Join-Path $discovery 'DiscoveryProviderCatalog.ps1') -Destination $wizardDir
+    Microsoft.PowerShell.Management\Copy-Item -LiteralPath (Join-Path $discovery 'DiscoveryTaskArguments.ps1') -Destination $wizardDir
     $wizardText = [IO.File]::ReadAllText((Join-Path $discovery 'Start-WUGDiscoverySetup.ps1'))
     $wizardText = $wizardText.Replace('if ($isAdmin) {', 'if ($global:WizardFixtureAdmin) {')
     [IO.File]::WriteAllText((Join-Path $wizardDir 'Start-WUGDiscoverySetup.ps1'), $wizardText)
@@ -6151,6 +6385,132 @@ function Export-ProxmoxDashboardHtml {
     }
     Write-Output 'PASS: Proxmox native reporting, redaction, scheduling, and TLS restoration'
     Write-Output 'PASS: runner setup-provider dispatch'
+
+    $fixtureCatalog = Join-Path $setupDir 'DiscoveryProviderCatalog.ps1'
+    $catalogText = [IO.File]::ReadAllText($fixtureCatalog)
+    $catalogText = $catalogText.Replace('$wizard = Get-DiscoveryWizardProviderCatalog',
+        '$wizard = Get-DiscoveryWizardProviderCatalog; $wizard["Fixture"] = @{ Label = "Fixture" }')
+    $catalogText = $catalogText.Replace("@('NetworkNeighborsProtocols', 'Protocols', 'NetworkNeighbors'),",
+        "@('FixtureOption', 'FixtureOption', 'Fixture'), @('NetworkNeighborsProtocols', 'Protocols', 'NetworkNeighbors'),")
+    [IO.File]::WriteAllText($fixtureCatalog, $catalogText, (New-Object Text.UTF8Encoding($true)))
+    $genericStub = $stub.Replace('[string[]]$Target,', '[string[]]$Target,[string]$FixtureOption,')
+    $genericStub += "`n" + 'Set-Content -LiteralPath (Join-Path $OutputPath "fixture-option.txt") -Value $FixtureOption'
+    [IO.File]::WriteAllText((Join-Path $setupDir 'Setup-Fixture-Discovery.ps1'), $genericStub, (New-Object Text.UTF8Encoding($true)))
+    foreach ($method in @('direct', 'wrapper', 'encoded', 'runnow')) {
+        $genericOutput = Join-Path $fixture "catalog-provider-$method"
+        $genericArgs = @{
+            ProviderTargets = @{ Fixture = @('fixture-host') }
+            ProviderOptions = @{ Fixture = @{ FixtureOption = 'value,with;delimiters' } }
+            OutputPath = $genericOutput
+        }
+        if ($method -eq 'direct') {
+            & $runnerScript -Providers Fixture -NonInteractive @genericArgs
+        }
+        else {
+            $genericArgs.Mode = 'Runner'
+            $genericArgs.RunnerProviders = @('Fixture')
+            if ($method -eq 'encoded') { $genericArgs.UseEncodedCommand = $true }
+            if ($method -eq 'runnow') { $genericArgs.RunNow = $true }
+            & $fixtureScheduler @genericArgs
+            if ($method -ne 'runnow') {
+                $stdout = Join-Path $fixture "catalog-provider-$method-out.txt"
+                $stderr = Join-Path $fixture "catalog-provider-$method-err.txt"
+                $process = Start-Process -FilePath 'powershell.exe' -ArgumentList $global:WUGDiscoveryTestTaskArguments `
+                    -RedirectStandardOutput $stdout -RedirectStandardError $stderr -Wait -PassThru -NoNewWindow
+                if ($process.ExitCode -ne 0) { throw "Catalog provider $method failed: $(Get-Content -LiteralPath $stderr -Raw)" }
+            }
+        }
+        $marker = @(Get-ChildItem -LiteralPath $genericOutput -Filter 'fixture-option.txt' -File -Recurse)
+        Assert-True ($marker.Count -eq 1 -and (Get-Content -LiteralPath $marker[0].FullName -Raw).Trim() -ceq 'value,with;delimiters') "Catalog provider $method lost its option."
+    }
+    foreach ($case in @('push', 'provider-push', 'unsafe-option', 'existing-provider')) {
+        $args = @{ Mode = 'Runner'; RunnerProviders = @('Fixture'); ProviderTargets = @{ Fixture = @('host') }; OutputPath = $output }
+        switch ($case) {
+            'push' { $args.PushToWUG = $true }
+            'provider-push' {
+                $args = @{ Mode = 'Provider'; Provider = 'Fixture'; Target = @('host'); Action = 'PushToWUG'; OutputPath = $output }
+            }
+            'unsafe-option' { $args.ProviderOptions = @{ Fixture = @{ Action = 'PushToWUG' } } }
+            'existing-provider' { $args.RunnerProviders = @('F5'); $args.ProviderTargets = @{ F5 = @('host') } }
+        }
+        $global:WUGDiscoveryTestRegistered = $false
+        $blocked = $false
+        try { & $fixtureScheduler @args -ErrorAction Stop } catch { $blocked = $true }
+        Assert-True ($blocked -and -not $global:WUGDiscoveryTestRegistered) "Catalog input safety did not reject $case."
+    }
+    $strictCatalogText = $catalogText.Replace(
+        '$wizard["Fixture"] = @{ Label = "Fixture" }',
+        '$wizard["Fixture"] = @{ Label = "Fixture"; SupportsStrictPush = $true }')
+    [IO.File]::WriteAllText($fixtureCatalog, $strictCatalogText, (New-Object Text.UTF8Encoding($true)))
+    foreach ($method in @('runner', 'provider-runnow', 'runner-wrapper')) {
+        $genericOutput = Join-Path $fixture "catalog-strict-$method"
+        $options = @{ Fixture = @{ FixtureOption = 'strict;option' } }
+        if ($method -eq 'runner') {
+            & $runnerScript -Providers Fixture -ProviderTargets @{ Fixture = @('fixture-host') } `
+                -ProviderOptions $options -OutputPath $genericOutput -NonInteractive -PushToWUG
+        }
+        elseif ($method -eq 'provider-runnow') {
+            & $fixtureScheduler -Mode Provider -Provider Fixture -Target 'fixture-host' -Action PushToWUG `
+                -ProviderOptions $options -OutputPath $genericOutput -RunNow
+        }
+        else {
+            & $fixtureScheduler -Mode Runner -RunnerProviders Fixture -ProviderTargets @{ Fixture = @('fixture-host') } `
+                -ProviderOptions $options -OutputPath $genericOutput -PushToWUG
+            $stdout = Join-Path $fixture 'catalog-strict-out.txt'
+            $stderr = Join-Path $fixture 'catalog-strict-err.txt'
+            $process = Start-Process -FilePath 'powershell.exe' -ArgumentList $global:WUGDiscoveryTestTaskArguments `
+                -RedirectStandardOutput $stdout -RedirectStandardError $stderr -Wait -PassThru -NoNewWindow
+            if ($process.ExitCode -ne 0) { throw "Catalog strict wrapper failed: $(Get-Content -LiteralPath $stderr -Raw)" }
+        }
+        $strictMarkers = @(Get-ChildItem -LiteralPath $genericOutput -Filter 'strict.txt' -File -Recurse)
+        $optionMarkers = @(Get-ChildItem -LiteralPath $genericOutput -Filter 'fixture-option.txt' -File -Recurse)
+        Assert-True ($strictMarkers.Count -eq 1 -and $optionMarkers.Count -eq 1 -and
+            (Get-Content -LiteralPath $optionMarkers[0].FullName -Raw).Trim() -ceq 'strict;option') "Catalog strict push $method lost strict mode or options."
+    }
+    $noStrictStub = $genericStub.Replace('[switch]$RequireCompletePush,', '')
+    [IO.File]::WriteAllText((Join-Path $setupDir 'Setup-Fixture-Discovery.ps1'), $noStrictStub, (New-Object Text.UTF8Encoding($true)))
+    $global:WUGDiscoveryTestRegistered = $false
+    $blocked = $false
+    try { & $fixtureScheduler -Mode Provider -Provider Fixture -Target 'fixture-host' -Action PushToWUG -OutputPath $output }
+    catch { $blocked = $_.Exception.Message -match 'must accept RequireCompletePush' }
+    Assert-True ($blocked -and -not $global:WUGDiscoveryTestRegistered) 'Catalog push without a strict setup parameter was registered.'
+
+    $scalarStub = $genericStub.Replace('[string[]]$Target,', '[string]$Target,')
+    [IO.File]::WriteAllText((Join-Path $setupDir 'Setup-Fixture-Discovery.ps1'), $scalarStub, (New-Object Text.UTF8Encoding($true)))
+    $scalarOutput = Join-Path $fixture 'catalog-scalar-target'
+    & $runnerScript -Providers Fixture -ProviderTargets @{ Fixture = @('fixture-host') } `
+        -OutputPath $scalarOutput -NonInteractive -SkipDashboard
+    Assert-True (@(Get-ChildItem -LiteralPath $scalarOutput -Filter 'monitor-plan.clixml' -File -Recurse).Count -eq 1) 'Catalog scalar target was not dispatched.'
+    $blocked = $false
+    try { & $runnerScript -Providers Fixture -ProviderTargets @{ Fixture = @('first', 'second') } `
+            -OutputPath (Join-Path $fixture 'catalog-scalar-multiple') -NonInteractive -SkipDashboard }
+    catch { $blocked = $_.Exception.Message -match 'Discovery runner failed' }
+    Assert-True $blocked 'Catalog scalar target silently accepted multiple targets.'
+    $snmpCatalogText = $strictCatalogText.Replace('SupportsStrictPush = $true', 'SupportsStrictPush = $true; UsesSnmpProfile = $true')
+    [IO.File]::WriteAllText($fixtureCatalog, $snmpCatalogText, (New-Object Text.UTF8Encoding($true)))
+    [IO.File]::WriteAllText((Join-Path $setupDir 'Setup-Fixture-Discovery.ps1'), $genericStub, (New-Object Text.UTF8Encoding($true)))
+    $snmpRunnerOutput = Join-Path $fixture 'catalog-snmp-runner'
+    & $runnerScript -Providers Fixture -ProviderTargets @{ Fixture = @('fixture-host') } -SnmpProfile 'fixture.Snmp' `
+        -OutputPath $snmpRunnerOutput -NonInteractive -SkipDashboard
+    $snmpRunnerMarker = @(Get-ChildItem -LiteralPath $snmpRunnerOutput -Filter 'snmp-profile.txt' -File -Recurse)
+    Assert-True ($snmpRunnerMarker.Count -eq 1 -and (Get-Content -LiteralPath $snmpRunnerMarker[0].FullName -Raw).Trim() -eq 'fixture.Snmp|0') 'Catalog SNMP profile did not reach the runner setup.'
+    $snmpProviderOutput = Join-Path $fixture 'catalog-snmp-provider'
+    & $fixtureScheduler -Mode Provider -Provider Fixture -Target 'fixture-host' -AuthMethod SnmpV3 `
+        -SnmpProfile 'fixture.Snmp' -OutputPath $snmpProviderOutput -RunNow
+    $snmpProviderMarker = Join-Path $snmpProviderOutput 'snmp-profile.txt'
+    Assert-True ((Test-Path -LiteralPath $snmpProviderMarker) -and
+        (Get-Content -LiteralPath $snmpProviderMarker -Raw).Trim() -eq 'fixture.Snmp|3') 'Catalog SNMP profile or version did not reach the scheduled provider.'
+    $runnerBackup = "$runnerScript.standalone-test"
+    try {
+        Move-Item -LiteralPath $runnerScript -Destination $runnerBackup -ErrorAction Stop
+        $global:WUGDiscoveryTestRegistered = $false
+        & $fixtureScheduler -Mode Provider -Provider F5 -Target 'fixture-host' -OutputPath $output
+        Assert-True $global:WUGDiscoveryTestRegistered 'Standalone provider scheduling incorrectly required the runner script.'
+    }
+    finally {
+        if (Test-Path -LiteralPath $runnerBackup) { Move-Item -LiteralPath $runnerBackup -Destination $runnerScript -ErrorAction Stop }
+    }
+    Write-Output 'PASS: catalog-only provider and fail-closed scheduling'
 }
 finally {
     if (Test-Path -LiteralPath $fixture) { Remove-Item -LiteralPath $fixture -Recurse -Force }
@@ -6158,209 +6518,210 @@ finally {
 }
 
 # SIG # Begin signature block
-# MIImYwYJKoZIhvcNAQcCoIImVDCCJlACAQExCzAJBgUrDgMCGgUAMGkGCisGAQQB
-# gjcCAQSgWzBZMDQGCisGAQQBgjcCAR4wJgIDAQAABBAfzDtgWUsITrck0sYpfvNR
-# AgEAAgEAAgEAAgEAAgEAMCEwCQYFKw4DAhoFAAQU2sJdN1FzZxw0fFD/77LM5ttA
-# pTWggh+aMIIFjTCCBHWgAwIBAgIQDpsYjvnQLefv21DiCEAYWjANBgkqhkiG9w0B
-# AQwFADBlMQswCQYDVQQGEwJVUzEVMBMGA1UEChMMRGlnaUNlcnQgSW5jMRkwFwYD
-# VQQLExB3d3cuZGlnaWNlcnQuY29tMSQwIgYDVQQDExtEaWdpQ2VydCBBc3N1cmVk
-# IElEIFJvb3QgQ0EwHhcNMjIwODAxMDAwMDAwWhcNMzExMTA5MjM1OTU5WjBiMQsw
-# CQYDVQQGEwJVUzEVMBMGA1UEChMMRGlnaUNlcnQgSW5jMRkwFwYDVQQLExB3d3cu
-# ZGlnaWNlcnQuY29tMSEwHwYDVQQDExhEaWdpQ2VydCBUcnVzdGVkIFJvb3QgRzQw
-# ggIiMA0GCSqGSIb3DQEBAQUAA4ICDwAwggIKAoICAQC/5pBzaN675F1KPDAiMGkz
-# 7MKnJS7JIT3yithZwuEppz1Yq3aaza57G4QNxDAf8xukOBbrVsaXbR2rsnnyyhHS
-# 5F/WBTxSD1Ifxp4VpX6+n6lXFllVcq9ok3DCsrp1mWpzMpTREEQQLt+C8weE5nQ7
-# bXHiLQwb7iDVySAdYyktzuxeTsiT+CFhmzTrBcZe7FsavOvJz82sNEBfsXpm7nfI
-# SKhmV1efVFiODCu3T6cw2Vbuyntd463JT17lNecxy9qTXtyOj4DatpGYQJB5w3jH
-# trHEtWoYOAMQjdjUN6QuBX2I9YI+EJFwq1WCQTLX2wRzKm6RAXwhTNS8rhsDdV14
-# Ztk6MUSaM0C/CNdaSaTC5qmgZ92kJ7yhTzm1EVgX9yRcRo9k98FpiHaYdj1ZXUJ2
-# h4mXaXpI8OCiEhtmmnTK3kse5w5jrubU75KSOp493ADkRSWJtppEGSt+wJS00mFt
-# 6zPZxd9LBADMfRyVw4/3IbKyEbe7f/LVjHAsQWCqsWMYRJUadmJ+9oCw++hkpjPR
-# iQfhvbfmQ6QYuKZ3AeEPlAwhHbJUKSWJbOUOUlFHdL4mrLZBdd56rF+NP8m800ER
-# ElvlEFDrMcXKchYiCd98THU/Y+whX8QgUWtvsauGi0/C1kVfnSD8oR7FwI+isX4K
-# Jpn15GkvmB0t9dmpsh3lGwIDAQABo4IBOjCCATYwDwYDVR0TAQH/BAUwAwEB/zAd
-# BgNVHQ4EFgQU7NfjgtJxXWRM3y5nP+e6mK4cD08wHwYDVR0jBBgwFoAUReuir/SS
-# y4IxLVGLp6chnfNtyA8wDgYDVR0PAQH/BAQDAgGGMHkGCCsGAQUFBwEBBG0wazAk
-# BggrBgEFBQcwAYYYaHR0cDovL29jc3AuZGlnaWNlcnQuY29tMEMGCCsGAQUFBzAC
-# hjdodHRwOi8vY2FjZXJ0cy5kaWdpY2VydC5jb20vRGlnaUNlcnRBc3N1cmVkSURS
-# b290Q0EuY3J0MEUGA1UdHwQ+MDwwOqA4oDaGNGh0dHA6Ly9jcmwzLmRpZ2ljZXJ0
-# LmNvbS9EaWdpQ2VydEFzc3VyZWRJRFJvb3RDQS5jcmwwEQYDVR0gBAowCDAGBgRV
-# HSAAMA0GCSqGSIb3DQEBDAUAA4IBAQBwoL9DXFXnOF+go3QbPbYW1/e/Vwe9mqyh
-# hyzshV6pGrsi+IcaaVQi7aSId229GhT0E0p6Ly23OO/0/4C5+KH38nLeJLxSA8hO
-# 0Cre+i1Wz/n096wwepqLsl7Uz9FDRJtDIeuWcqFItJnLnU+nBgMTdydE1Od/6Fmo
-# 8L8vC6bp8jQ87PcDx4eo0kxAGTVGamlUsLihVo7spNU96LHc/RzY9HdaXFSMb++h
-# UD38dglohJ9vytsgjTVgHAIDyyCwrFigDkBjxZgiwbJZ9VVrzyerbHbObyMt9H5x
-# aiNrIv8SuFQtJ37YOtnwtoeW/VvRXKwYw02fc7cBqZ9Xql4o4rmUMIIGGjCCBAKg
-# AwIBAgIQYh1tDFIBnjuQeRUgiSEcCjANBgkqhkiG9w0BAQwFADBWMQswCQYDVQQG
-# EwJHQjEYMBYGA1UEChMPU2VjdGlnbyBMaW1pdGVkMS0wKwYDVQQDEyRTZWN0aWdv
-# IFB1YmxpYyBDb2RlIFNpZ25pbmcgUm9vdCBSNDYwHhcNMjEwMzIyMDAwMDAwWhcN
-# MzYwMzIxMjM1OTU5WjBUMQswCQYDVQQGEwJHQjEYMBYGA1UEChMPU2VjdGlnbyBM
-# aW1pdGVkMSswKQYDVQQDEyJTZWN0aWdvIFB1YmxpYyBDb2RlIFNpZ25pbmcgQ0Eg
-# UjM2MIIBojANBgkqhkiG9w0BAQEFAAOCAY8AMIIBigKCAYEAmyudU/o1P45gBkNq
-# wM/1f/bIU1MYyM7TbH78WAeVF3llMwsRHgBGRmxDeEDIArCS2VCoVk4Y/8j6stIk
-# mYV5Gej4NgNjVQ4BYoDjGMwdjioXan1hlaGFt4Wk9vT0k2oWJMJjL9G//N523hAm
-# 4jF4UjrW2pvv9+hdPX8tbbAfI3v0VdJiJPFy/7XwiunD7mBxNtecM6ytIdUlh08T
-# 2z7mJEXZD9OWcJkZk5wDuf2q52PN43jc4T9OkoXZ0arWZVeffvMr/iiIROSCzKoD
-# mWABDRzV/UiQ5vqsaeFaqQdzFf4ed8peNWh1OaZXnYvZQgWx/SXiJDRSAolRzZEZ
-# quE6cbcH747FHncs/Kzcn0Ccv2jrOW+LPmnOyB+tAfiWu01TPhCr9VrkxsHC5qFN
-# xaThTG5j4/Kc+ODD2dX/fmBECELcvzUHf9shoFvrn35XGf2RPaNTO2uSZ6n9otv7
-# jElspkfK9qEATHZcodp+R4q2OIypxR//YEb3fkDn3UayWW9bAgMBAAGjggFkMIIB
-# YDAfBgNVHSMEGDAWgBQy65Ka/zWWSC8oQEJwIDaRXBeF5jAdBgNVHQ4EFgQUDyrL
-# IIcouOxvSK4rVKYpqhekzQwwDgYDVR0PAQH/BAQDAgGGMBIGA1UdEwEB/wQIMAYB
-# Af8CAQAwEwYDVR0lBAwwCgYIKwYBBQUHAwMwGwYDVR0gBBQwEjAGBgRVHSAAMAgG
-# BmeBDAEEATBLBgNVHR8ERDBCMECgPqA8hjpodHRwOi8vY3JsLnNlY3RpZ28uY29t
-# L1NlY3RpZ29QdWJsaWNDb2RlU2lnbmluZ1Jvb3RSNDYuY3JsMHsGCCsGAQUFBwEB
-# BG8wbTBGBggrBgEFBQcwAoY6aHR0cDovL2NydC5zZWN0aWdvLmNvbS9TZWN0aWdv
-# UHVibGljQ29kZVNpZ25pbmdSb290UjQ2LnA3YzAjBggrBgEFBQcwAYYXaHR0cDov
-# L29jc3Auc2VjdGlnby5jb20wDQYJKoZIhvcNAQEMBQADggIBAAb/guF3YzZue6EV
-# IJsT/wT+mHVEYcNWlXHRkT+FoetAQLHI1uBy/YXKZDk8+Y1LoNqHrp22AKMGxQtg
-# CivnDHFyAQ9GXTmlk7MjcgQbDCx6mn7yIawsppWkvfPkKaAQsiqaT9DnMWBHVNIa
-# bGqgQSGTrQWo43MOfsPynhbz2Hyxf5XWKZpRvr3dMapandPfYgoZ8iDL2OR3sYzt
-# gJrbG6VZ9DoTXFm1g0Rf97Aaen1l4c+w3DC+IkwFkvjFV3jS49ZSc4lShKK6BrPT
-# JYs4NG1DGzmpToTnwoqZ8fAmi2XlZnuchC4NPSZaPATHvNIzt+z1PHo35D/f7j2p
-# O1S8BCysQDHCbM5Mnomnq5aYcKCsdbh0czchOm8bkinLrYrKpii+Tk7pwL7TjRKL
-# Xkomm5D1Umds++pip8wH2cQpf93at3VDcOK4N7EwoIJB0kak6pSzEu4I64U6gZs7
-# tS/dGNSljf2OSSnRr7KWzq03zl8l75jy+hOds9TWSenLbjBQUGR96cFr6lEUfAIE
-# HVC1L68Y1GGxx4/eRI82ut83axHMViw1+sVpbPxg51Tbnio1lB93079WPFnYaOvf
-# GAA0e0zcfF/M9gXr+korwQTh2Prqooq2bYNMvUoUKD85gnJ+t0smrWrb8dee2CvY
-# ZXD5laGtaAxOfy/VKNmwuWuAh9kcMIIGPjCCBKagAwIBAgIQB5zg5NEUf4XNOXPP
-# di036zANBgkqhkiG9w0BAQwFADBUMQswCQYDVQQGEwJHQjEYMBYGA1UEChMPU2Vj
-# dGlnbyBMaW1pdGVkMSswKQYDVQQDEyJTZWN0aWdvIFB1YmxpYyBDb2RlIFNpZ25p
-# bmcgQ0EgUjM2MB4XDTI2MDIwOTAwMDAwMFoXDTI5MDQyMTIzNTk1OVowVTELMAkG
-# A1UEBhMCVVMxFDASBgNVBAgMC0Nvbm5lY3RpY3V0MRcwFQYDVQQKDA5KYXNvbiBB
-# bGJlcmlubzEXMBUGA1UEAwwOSmFzb24gQWxiZXJpbm8wggIiMA0GCSqGSIb3DQEB
-# AQUAA4ICDwAwggIKAoICAQDzemjeAdcmFpCOW+UwY9yNFVf6XhE6x2+hGOARxsbf
-# AKfnk/lqRKSchLUWD8RJjSS9wN/AZIO5sMzxN/9TSue9GQQrgY0gJ+JkgyICLl2Z
-# 78gTvVtTkLOXeuzJSS1ABLn5dfLTq90k9Q3jvYEo0EgBOTapdEA8T55vdzmQaJ/h
-# c9wphPs9zMAHtoeCnbUQJwqsDPv1e4gXW8PiTsaJacfu0VYxsj66ExDSBt6Xv4Sr
-# z2+dNZX/LgQAAy3Y2a+YqfLyFm3/Oe2MNQbtdJ1SOx1t3hPApef/3da4mx5c080C
-# 37bVvpPg2hbCmQQS+epeGAJSFUbKzohNZHR2GMeiBqxAPNPUe/k2QPQ8xqshYr/a
-# piQGy+Hw8HrQ3siKvjs7c9S7xHcvEXHdCQWPieEtHgxBSAN19DfFXC3gMGmym/QI
-# 7pSl8FHqgiS7ze/QifdFE2W9viPrWpo9HZ/iCjBLCeL+BoMe9rMRa/ful84qHbU4
-# OS7n9sXevj4YWpjsRdqcfSzm4QSyxDMkbAh2SM1WThSrvQaR0B+7nxgfkmvNE5Yt
-# P+ixMp/fmzGFotrbZ+pSzj04VzIkGqKEVKuqtrt/heEmj5cVRSyOziVTIWq+p1uo
-# 6AbxC0yT5gDUjIw0kRQ3x0QnRm2bC/5HhCyTcvo2XLRelb8UBIxTPP22s7uqmIaw
-# OwIDAQABo4IBiTCCAYUwHwYDVR0jBBgwFoAUDyrLIIcouOxvSK4rVKYpqhekzQww
-# HQYDVR0OBBYEFOmBdKNA+QFYSh21aHK/BmkiAYmwMA4GA1UdDwEB/wQEAwIHgDAM
-# BgNVHRMBAf8EAjAAMBMGA1UdJQQMMAoGCCsGAQUFBwMDMEoGA1UdIARDMEEwNQYM
-# KwYBBAGyMQECAQMCMCUwIwYIKwYBBQUHAgEWF2h0dHBzOi8vc2VjdGlnby5jb20v
-# Q1BTMAgGBmeBDAEEATBJBgNVHR8EQjBAMD6gPKA6hjhodHRwOi8vY3JsLnNlY3Rp
-# Z28uY29tL1NlY3RpZ29QdWJsaWNDb2RlU2lnbmluZ0NBUjM2LmNybDB5BggrBgEF
-# BQcBAQRtMGswRAYIKwYBBQUHMAKGOGh0dHA6Ly9jcnQuc2VjdGlnby5jb20vU2Vj
-# dGlnb1B1YmxpY0NvZGVTaWduaW5nQ0FSMzYuY3J0MCMGCCsGAQUFBzABhhdodHRw
-# Oi8vb2NzcC5zZWN0aWdvLmNvbTANBgkqhkiG9w0BAQwFAAOCAYEABCLJuMZznf7W
-# TFaysIt3aAF7wsDgP0WEJxSQ+0f20kEbt8FxCuKPUiHn8ntfAf6uH4QZITQCbhL0
-# 0ABn6m26caMNNyeT6w06dVjwlm1yl/Ds/bxliRcicURn7ZHc2eeyRNNLMpxDEvFw
-# sCzvT99jMkfWfVEa6Yizyfa0I3xzG9QVHb2jWsqJpu2liwJw/l+45uqPLDU+QJ9X
-# MBAKG+6G1gzOrF/d8KYcCTQSQLLR/Ts7Oi8CEjl+rCkuwipvTdyqfITlLntGRwLW
-# XRZeqObtdsMvs84nhhCOdHypze+xXzShTlipUujicJQK3GxXoAeSvPS3BOYjUpmj
-# N1TAdgA1dRRHIxkh8OJU4NVsfljADHZf+5273xcSfbrubTYk+eAdLPpWTvx87cF2
-# EFHM3bBaJ96Y7Da7JPWZWpQYuUh5CLvheoO7VohL967VQKZiUZy5FK9l6tmuJ27J
-# VAreIyrOVF+FdZ0l/DjPvgF6MlRjvok4+8/qZelxPRsP03eliiirMIIGtDCCBJyg
-# AwIBAgIQDcesVwX/IZkuQEMiDDpJhjANBgkqhkiG9w0BAQsFADBiMQswCQYDVQQG
-# EwJVUzEVMBMGA1UEChMMRGlnaUNlcnQgSW5jMRkwFwYDVQQLExB3d3cuZGlnaWNl
-# cnQuY29tMSEwHwYDVQQDExhEaWdpQ2VydCBUcnVzdGVkIFJvb3QgRzQwHhcNMjUw
-# NTA3MDAwMDAwWhcNMzgwMTE0MjM1OTU5WjBpMQswCQYDVQQGEwJVUzEXMBUGA1UE
-# ChMORGlnaUNlcnQsIEluYy4xQTA/BgNVBAMTOERpZ2lDZXJ0IFRydXN0ZWQgRzQg
-# VGltZVN0YW1waW5nIFJTQTQwOTYgU0hBMjU2IDIwMjUgQ0ExMIICIjANBgkqhkiG
-# 9w0BAQEFAAOCAg8AMIICCgKCAgEAtHgx0wqYQXK+PEbAHKx126NGaHS0URedTa2N
-# DZS1mZaDLFTtQ2oRjzUXMmxCqvkbsDpz4aH+qbxeLho8I6jY3xL1IusLopuW2qft
-# JYJaDNs1+JH7Z+QdSKWM06qchUP+AbdJgMQB3h2DZ0Mal5kYp77jYMVQXSZH++0t
-# rj6Ao+xh/AS7sQRuQL37QXbDhAktVJMQbzIBHYJBYgzWIjk8eDrYhXDEpKk7RdoX
-# 0M980EpLtlrNyHw0Xm+nt5pnYJU3Gmq6bNMI1I7Gb5IBZK4ivbVCiZv7PNBYqHEp
-# NVWC2ZQ8BbfnFRQVESYOszFI2Wv82wnJRfN20VRS3hpLgIR4hjzL0hpoYGk81coW
-# J+KdPvMvaB0WkE/2qHxJ0ucS638ZxqU14lDnki7CcoKCz6eum5A19WZQHkqUJfdk
-# DjHkccpL6uoG8pbF0LJAQQZxst7VvwDDjAmSFTUms+wV/FbWBqi7fTJnjq3hj0Xb
-# Qcd8hjj/q8d6ylgxCZSKi17yVp2NL+cnT6Toy+rN+nM8M7LnLqCrO2JP3oW//1sf
-# uZDKiDEb1AQ8es9Xr/u6bDTnYCTKIsDq1BtmXUqEG1NqzJKS4kOmxkYp2WyODi7v
-# QTCBZtVFJfVZ3j7OgWmnhFr4yUozZtqgPrHRVHhGNKlYzyjlroPxul+bgIspzOwb
-# tmsgY1MCAwEAAaOCAV0wggFZMBIGA1UdEwEB/wQIMAYBAf8CAQAwHQYDVR0OBBYE
-# FO9vU0rp5AZ8esrikFb2L9RJ7MtOMB8GA1UdIwQYMBaAFOzX44LScV1kTN8uZz/n
-# upiuHA9PMA4GA1UdDwEB/wQEAwIBhjATBgNVHSUEDDAKBggrBgEFBQcDCDB3Bggr
-# BgEFBQcBAQRrMGkwJAYIKwYBBQUHMAGGGGh0dHA6Ly9vY3NwLmRpZ2ljZXJ0LmNv
-# bTBBBggrBgEFBQcwAoY1aHR0cDovL2NhY2VydHMuZGlnaWNlcnQuY29tL0RpZ2lD
-# ZXJ0VHJ1c3RlZFJvb3RHNC5jcnQwQwYDVR0fBDwwOjA4oDagNIYyaHR0cDovL2Ny
-# bDMuZGlnaWNlcnQuY29tL0RpZ2lDZXJ0VHJ1c3RlZFJvb3RHNC5jcmwwIAYDVR0g
-# BBkwFzAIBgZngQwBBAIwCwYJYIZIAYb9bAcBMA0GCSqGSIb3DQEBCwUAA4ICAQAX
-# zvsWgBz+Bz0RdnEwvb4LyLU0pn/N0IfFiBowf0/Dm1wGc/Do7oVMY2mhXZXjDNJQ
-# a8j00DNqhCT3t+s8G0iP5kvN2n7Jd2E4/iEIUBO41P5F448rSYJ59Ib61eoalhnd
-# 6ywFLerycvZTAz40y8S4F3/a+Z1jEMK/DMm/axFSgoR8n6c3nuZB9BfBwAQYK9FH
-# aoq2e26MHvVY9gCDA/JYsq7pGdogP8HRtrYfctSLANEBfHU16r3J05qX3kId+ZOc
-# zgj5kjatVB+NdADVZKON/gnZruMvNYY2o1f4MXRJDMdTSlOLh0HCn2cQLwQCqjFb
-# qrXuvTPSegOOzr4EWj7PtspIHBldNE2K9i697cvaiIo2p61Ed2p8xMJb82Yosn0z
-# 4y25xUbI7GIN/TpVfHIqQ6Ku/qjTY6hc3hsXMrS+U0yy+GWqAXam4ToWd2UQ1KYT
-# 70kZjE4YtL8Pbzg0c1ugMZyZZd/BdHLiRu7hAWE6bTEm4XYRkA6Tl4KSFLFk43es
-# aUeqGkH/wyW4N7OigizwJWeukcyIPbAvjSabnf7+Pu0VrFgoiovRDiyx3zEdmcif
-# /sYQsfch28bZeUz2rtY/9TCA6TD8dC3JE3rYkrhLULy7Dc90G6e8BlqmyIjlgp2+
-# VqsS9/wQD7yFylIz0scmbKvFoW2jNrbM1pD2T7m3XDCCBu0wggTVoAMCAQICEAhP
-# 3DNPfkVO28MPj/mSGDUwDQYJKoZIhvcNAQELBQAwaTELMAkGA1UEBhMCVVMxFzAV
-# BgNVBAoTDkRpZ2lDZXJ0LCBJbmMuMUEwPwYDVQQDEzhEaWdpQ2VydCBUcnVzdGVk
-# IEc0IFRpbWVTdGFtcGluZyBSU0E0MDk2IFNIQTI1NiAyMDI1IENBMTAeFw0yNjA4
-# MDUwMDAwMDBaFw0zNzExMDQyMzU5NTlaMGMxCzAJBgNVBAYTAlVTMRcwFQYDVQQK
-# Ew5EaWdpQ2VydCwgSW5jLjE7MDkGA1UEAxMyRGlnaUNlcnQgU0hBMjU2IFJTQTQw
-# OTYgVGltZXN0YW1wIFJlc3BvbmRlciAyMDI2IDEwggIiMA0GCSqGSIb3DQEBAQUA
-# A4ICDwAwggIKAoICAQC2e6byyf7NSvjUm0xls/04xjD4fAkOkbnGQi7+Wpx81iYx
-# fzViaxSIctuH3KSl5YEYpMuFgGsA31N2D9ATMbfZdw5uaAhuWevQKhDdZIB4Nnqc
-# fpfpWQXJiQnDdAElETC+bhSEvNLGbA8DtwUpFMQ4yyYQSPqomT92osQAv6hBi47A
-# TZS6JfVWe6XxhF4jJZ3iSAuf2Cros1czRSmWRHqMv9AfGZvp8ygYElhudpQjtcPp
-# woOl6QrZJUyV3iINvN4cO05prGV0fkjG426xDr2d3z9lcSIHkdvGPdGUrXdxfVbg
-# OUVcp2/8ISEzwKPW++Wa+E2ujI91EZtukGWDJ/xZ27k3oHKEXBRGfRTqjOU+jE3b
-# a/5++JSE/7oNHnjs5mekExYN96LV/mxUbCKJb8pBNY4r3uD7hEmk/M81XhVgwDA7
-# aMzYC3LZBg9WY5BMmbSay5ecmtJuXaB/0nKWmQmVZeqTVDgsmzHP5MQuhAJkiWNu
-# C9MmCg9TZHXbJ2/yLVSov9p16UDTLtT0+aa1vN71fHeu1qMLlLNB3WOB/ADCxr3S
-# /1hxI92Z6jKgEED/btwIvbfuXkNNhg8MtDg43c4tMZae9FvqMOt/9PvmAxF9TNIs
-# IFB8G6yb36ZJZGUL8N/pL971DyLXcK6HM5PYnH5X+eVtczhCgHCVQCF6XDAlPQID
-# AQABo4IBlTCCAZEwDAYDVR0TAQH/BAIwADAdBgNVHQ4EFgQUFMljijAu1Er7bpTz
-# 5uNAfvXszeIwHwYDVR0jBBgwFoAU729TSunkBnx6yuKQVvYv1Ensy04wDgYDVR0P
-# AQH/BAQDAgeAMBYGA1UdJQEB/wQMMAoGCCsGAQUFBwMIMIGVBggrBgEFBQcBAQSB
-# iDCBhTAkBggrBgEFBQcwAYYYaHR0cDovL29jc3AuZGlnaWNlcnQuY29tMF0GCCsG
-# AQUFBzAChlFodHRwOi8vY2FjZXJ0cy5kaWdpY2VydC5jb20vRGlnaUNlcnRUcnVz
-# dGVkRzRUaW1lU3RhbXBpbmdSU0E0MDk2U0hBMjU2MjAyNUNBMS5jcnQwXwYDVR0f
-# BFgwVjBUoFKgUIZOaHR0cDovL2NybDMuZGlnaWNlcnQuY29tL0RpZ2lDZXJ0VHJ1
-# c3RlZEc0VGltZVN0YW1waW5nUlNBNDA5NlNIQTI1NjIwMjVDQTEuY3JsMCAGA1Ud
-# IAQZMBcwCAYGZ4EMAQQCMAsGCWCGSAGG/WwHATANBgkqhkiG9w0BAQsFAAOCAgEA
-# jcU6YR6dUgrfmawJgH59KECxa9Ji8sEi2g10CBDaMiqsaxWyW5cwlT/6ZF5sFzna
-# zqVsoC85U9dqLOYqQwst+UQQoNlDHgKRLa3xoc+OReFreFhnTXSG0Vrd2E2CZqUf
-# m+5a+He1MJ/h+tNLuA+0Zzhn/Fo+FDYAHWZHx4R79ZsfRFYe9UiXpXBDf6DkUo18
-# 3Y38NYmR/XfDYf7YZ+oR9t3flbDwK+hgGMs0gNNp1w9Z2CyOyI5or/sSwomAuNQ0
-# hWC9xoU4stD8aWsD7RkcmgVRs6vlIk3zPKQ+ylcheWkMlj+CoVRlFE55pv0ZWCaF
-# t04lwP/rdGHE9qEVQZtyRE42ox7oNgC/r+Y4bSlZ3dw9K2x1xLtu6PkPKeLBFjzK
-# igwfqm3Hm+k/+lnME8F5kPZTgiy2HLEHklpryqs6QHnPXrRNeIzkAMyylnRN8P0w
-# mirS0WkU+ywpEWFZ4QNg+9xS43tTuW9x0eXh7NDc1P/sV+zWxHXKH8tFt1ncHdVz
-# qrZaYPyYMLSn2TOXajveJW1L3joiQSPsWRGxkbDDW15jERFE4LvjnGu2O9zD1nLJ
-# SMdlYZEikl4w2w+q4IN/R+TIe0H4ngCI1moJCTbevGH4punIxM1Uoi0nmX3ZK+Xb
-# RT01uowE5ViXWHng0RgsmrX/EdYUo80r3TfMlkD0/YMxggYzMIIGLwIBATBoMFQx
-# CzAJBgNVBAYTAkdCMRgwFgYDVQQKEw9TZWN0aWdvIExpbWl0ZWQxKzApBgNVBAMT
-# IlNlY3RpZ28gUHVibGljIENvZGUgU2lnbmluZyBDQSBSMzYCEAec4OTRFH+FzTlz
-# z3YtN+swCQYFKw4DAhoFAKB4MBgGCisGAQQBgjcCAQwxCjAIoAKAAKECgAAwGQYJ
-# KoZIhvcNAQkDMQwGCisGAQQBgjcCAQQwHAYKKwYBBAGCNwIBCzEOMAwGCisGAQQB
-# gjcCARUwIwYJKoZIhvcNAQkEMRYEFIWb/yqeMW4E3kinkJB9dMu01CUlMA0GCSqG
-# SIb3DQEBAQUABIICACpWTcHZmR0zJT3AghiqpBse0/QjpcmavszaK42602oo2T6y
-# VYUWr/pkWXB+TxMoLlS3GhohIQ5X6uzBP22BrWwGNfytsapEi/1dqbHn/9150jg+
-# OLiEeG/NmpWTMaVfD1UDrDFczPxxLkZmczItAvJpPI9Kj6wBtz7cGSlY+7JH87qP
-# F8pJ8x0P/5cVBAH3wJuPBHc9pInh5NxgphQ2/o3iRh2TWxR7U4Kdf5NykL7Iojfg
-# AObX1CLdFErqtaKkcuw+v6fl9HTCmI9Sqkw3/Oz7QFEqMfDxyoTz67vx+DUbtaKn
-# SzSnez8Df8pphr3yVOMASN/Zqug7ARhUnZwkDNByjqTUlJINNZN5obPI799wCy+z
-# hKboA4r6WBk888+CBNij4p20YYMqqZEqVVM+ByKG8og+rRZhRqmOjxO9718vX3D9
-# 0gqHqhwYILjmnCzzN9mpFMc4VeNvOCaFT/nze0eNuvsrJQi4OJdXlzY7LtO7GEiP
-# 2HUPGBdOx5+ffZ4Tem4c6ps4qU8UyyRmEjBzG/Crf/CuTPxreWT8Wha1SPeB2Bkk
-# Tp+6TGz07Gd2LP6PxIGLTKLJL5p6Mf7xBQOVMM5RlGuMUIGwDvlTrlXKisN9vjyU
-# iPvfoYp2B7E2XoBrBDhY6b/jJsbnb29srEsBHiAYlaXjqTKjXiRnq4VXxwYQoYID
-# JjCCAyIGCSqGSIb3DQEJBjGCAxMwggMPAgEBMH0waTELMAkGA1UEBhMCVVMxFzAV
-# BgNVBAoTDkRpZ2lDZXJ0LCBJbmMuMUEwPwYDVQQDEzhEaWdpQ2VydCBUcnVzdGVk
-# IEc0IFRpbWVTdGFtcGluZyBSU0E0MDk2IFNIQTI1NiAyMDI1IENBMQIQCE/cM09+
-# RU7bww+P+ZIYNTANBglghkgBZQMEAgEFAKBpMBgGCSqGSIb3DQEJAzELBgkqhkiG
-# 9w0BBwEwHAYJKoZIhvcNAQkFMQ8XDTI2MTIxMjAwMTQyOVowLwYJKoZIhvcNAQkE
-# MSIEII4n3v8jqSbX2SKJl8/eJzn5xxH0/bidLB+EgY2S92WiMA0GCSqGSIb3DQEB
-# AQUABIICAIZf0YcQv4wa3Jg3Zx7arpfwQZ6E3byUU4ADQPwX425Nc4QGr8bqJcyu
-# sMumnyPWd/gapaYI3ahgQJDKoPuXorOeqzvW6Hb3/056Zna7gF2d2SPyDVB/JKdn
-# t50PJZ5T8niOJja8JNTCrGmQ+cu8xlzlBgAiDV7I5n7sAO1nP/WNcw7+Xx9FCCKB
-# 9ECx1hy4WkzvQNcYJeizi7KAVfoTz3dg6R8SJFCGA6ha4dwR1VkMYVY+8bjZTylo
-# 1eK8pFl1vylZifiA40ijP06WN9hh5SS/1FxGrvrxzAXZp4XnTwQMQJ29MsehQ5PA
-# 9rAUj02LHosWs6dR+n0nKlk9w+SsigtGKPAIVCVo0JS/3bmItbZrv62APnioIrVh
-# NQPFj+oCmxq8bCHaCaebK+eiGxo847mtUONgi8PGzwu2F+8zH0erps7nKhToDNvy
-# q0Lh6GkqbrBJlbkqgC3wO5CPOA2MUWwWzV3FmJxzjHV/C7+lKHMs8000aBHotCyj
-# EoOHk6guRYf16gDtj8SZ+1VgsMpbZl4qNmSs8keoObHhkdDxaHd1rO7Bb5xG1M+M
-# 6w7lR+UMhWl2gBvUpWfhu/vNQjaaGnLE3LDXqAKC0+ZoTLsVlpAaZgjSep9mV0dq
-# qTLr/TOprYchIUHpOr+truQCifDSWOQ/DqVjzb06sXEQBONgUx1o
+# MIImiAYJKoZIhvcNAQcCoIImeTCCJnUCAQExDzANBglghkgBZQMEAgEFADB5Bgor
+# BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCBncOll6fOYlgzk
+# E3FB1wtuzwWy3/cTF6+RqbLrynLYg6CCH5owggWNMIIEdaADAgECAhAOmxiO+dAt
+# 5+/bUOIIQBhaMA0GCSqGSIb3DQEBDAUAMGUxCzAJBgNVBAYTAlVTMRUwEwYDVQQK
+# EwxEaWdpQ2VydCBJbmMxGTAXBgNVBAsTEHd3dy5kaWdpY2VydC5jb20xJDAiBgNV
+# BAMTG0RpZ2lDZXJ0IEFzc3VyZWQgSUQgUm9vdCBDQTAeFw0yMjA4MDEwMDAwMDBa
+# Fw0zMTExMDkyMzU5NTlaMGIxCzAJBgNVBAYTAlVTMRUwEwYDVQQKEwxEaWdpQ2Vy
+# dCBJbmMxGTAXBgNVBAsTEHd3dy5kaWdpY2VydC5jb20xITAfBgNVBAMTGERpZ2lD
+# ZXJ0IFRydXN0ZWQgUm9vdCBHNDCCAiIwDQYJKoZIhvcNAQEBBQADggIPADCCAgoC
+# ggIBAL/mkHNo3rvkXUo8MCIwaTPswqclLskhPfKK2FnC4SmnPVirdprNrnsbhA3E
+# MB/zG6Q4FutWxpdtHauyefLKEdLkX9YFPFIPUh/GnhWlfr6fqVcWWVVyr2iTcMKy
+# unWZanMylNEQRBAu34LzB4TmdDttceItDBvuINXJIB1jKS3O7F5OyJP4IWGbNOsF
+# xl7sWxq868nPzaw0QF+xembud8hIqGZXV59UWI4MK7dPpzDZVu7Ke13jrclPXuU1
+# 5zHL2pNe3I6PgNq2kZhAkHnDeMe2scS1ahg4AxCN2NQ3pC4FfYj1gj4QkXCrVYJB
+# MtfbBHMqbpEBfCFM1LyuGwN1XXhm2ToxRJozQL8I11pJpMLmqaBn3aQnvKFPObUR
+# WBf3JFxGj2T3wWmIdph2PVldQnaHiZdpekjw4KISG2aadMreSx7nDmOu5tTvkpI6
+# nj3cAORFJYm2mkQZK37AlLTSYW3rM9nF30sEAMx9HJXDj/chsrIRt7t/8tWMcCxB
+# YKqxYxhElRp2Yn72gLD76GSmM9GJB+G9t+ZDpBi4pncB4Q+UDCEdslQpJYls5Q5S
+# UUd0viastkF13nqsX40/ybzTQRESW+UQUOsxxcpyFiIJ33xMdT9j7CFfxCBRa2+x
+# q4aLT8LWRV+dIPyhHsXAj6KxfgommfXkaS+YHS312amyHeUbAgMBAAGjggE6MIIB
+# NjAPBgNVHRMBAf8EBTADAQH/MB0GA1UdDgQWBBTs1+OC0nFdZEzfLmc/57qYrhwP
+# TzAfBgNVHSMEGDAWgBRF66Kv9JLLgjEtUYunpyGd823IDzAOBgNVHQ8BAf8EBAMC
+# AYYweQYIKwYBBQUHAQEEbTBrMCQGCCsGAQUFBzABhhhodHRwOi8vb2NzcC5kaWdp
+# Y2VydC5jb20wQwYIKwYBBQUHMAKGN2h0dHA6Ly9jYWNlcnRzLmRpZ2ljZXJ0LmNv
+# bS9EaWdpQ2VydEFzc3VyZWRJRFJvb3RDQS5jcnQwRQYDVR0fBD4wPDA6oDigNoY0
+# aHR0cDovL2NybDMuZGlnaWNlcnQuY29tL0RpZ2lDZXJ0QXNzdXJlZElEUm9vdENB
+# LmNybDARBgNVHSAECjAIMAYGBFUdIAAwDQYJKoZIhvcNAQEMBQADggEBAHCgv0Nc
+# Vec4X6CjdBs9thbX979XB72arKGHLOyFXqkauyL4hxppVCLtpIh3bb0aFPQTSnov
+# Lbc47/T/gLn4offyct4kvFIDyE7QKt76LVbP+fT3rDB6mouyXtTP0UNEm0Mh65Zy
+# oUi0mcudT6cGAxN3J0TU53/oWajwvy8LpunyNDzs9wPHh6jSTEAZNUZqaVSwuKFW
+# juyk1T3osdz9HNj0d1pcVIxv76FQPfx2CWiEn2/K2yCNNWAcAgPLILCsWKAOQGPF
+# mCLBsln1VWvPJ6tsds5vIy30fnFqI2si/xK4VC0nftg62fC2h5b9W9FcrBjDTZ9z
+# twGpn1eqXijiuZQwggYaMIIEAqADAgECAhBiHW0MUgGeO5B5FSCJIRwKMA0GCSqG
+# SIb3DQEBDAUAMFYxCzAJBgNVBAYTAkdCMRgwFgYDVQQKEw9TZWN0aWdvIExpbWl0
+# ZWQxLTArBgNVBAMTJFNlY3RpZ28gUHVibGljIENvZGUgU2lnbmluZyBSb290IFI0
+# NjAeFw0yMTAzMjIwMDAwMDBaFw0zNjAzMjEyMzU5NTlaMFQxCzAJBgNVBAYTAkdC
+# MRgwFgYDVQQKEw9TZWN0aWdvIExpbWl0ZWQxKzApBgNVBAMTIlNlY3RpZ28gUHVi
+# bGljIENvZGUgU2lnbmluZyBDQSBSMzYwggGiMA0GCSqGSIb3DQEBAQUAA4IBjwAw
+# ggGKAoIBgQCbK51T+jU/jmAGQ2rAz/V/9shTUxjIztNsfvxYB5UXeWUzCxEeAEZG
+# bEN4QMgCsJLZUKhWThj/yPqy0iSZhXkZ6Pg2A2NVDgFigOMYzB2OKhdqfWGVoYW3
+# haT29PSTahYkwmMv0b/83nbeECbiMXhSOtbam+/36F09fy1tsB8je/RV0mIk8XL/
+# tfCK6cPuYHE215wzrK0h1SWHTxPbPuYkRdkP05ZwmRmTnAO5/arnY83jeNzhP06S
+# hdnRqtZlV59+8yv+KIhE5ILMqgOZYAENHNX9SJDm+qxp4VqpB3MV/h53yl41aHU5
+# pledi9lCBbH9JeIkNFICiVHNkRmq4TpxtwfvjsUedyz8rNyfQJy/aOs5b4s+ac7I
+# H60B+Ja7TVM+EKv1WuTGwcLmoU3FpOFMbmPj8pz44MPZ1f9+YEQIQty/NQd/2yGg
+# W+ufflcZ/ZE9o1M7a5Jnqf2i2/uMSWymR8r2oQBMdlyh2n5HirY4jKnFH/9gRvd+
+# QOfdRrJZb1sCAwEAAaOCAWQwggFgMB8GA1UdIwQYMBaAFDLrkpr/NZZILyhAQnAg
+# NpFcF4XmMB0GA1UdDgQWBBQPKssghyi47G9IritUpimqF6TNDDAOBgNVHQ8BAf8E
+# BAMCAYYwEgYDVR0TAQH/BAgwBgEB/wIBADATBgNVHSUEDDAKBggrBgEFBQcDAzAb
+# BgNVHSAEFDASMAYGBFUdIAAwCAYGZ4EMAQQBMEsGA1UdHwREMEIwQKA+oDyGOmh0
+# dHA6Ly9jcmwuc2VjdGlnby5jb20vU2VjdGlnb1B1YmxpY0NvZGVTaWduaW5nUm9v
+# dFI0Ni5jcmwwewYIKwYBBQUHAQEEbzBtMEYGCCsGAQUFBzAChjpodHRwOi8vY3J0
+# LnNlY3RpZ28uY29tL1NlY3RpZ29QdWJsaWNDb2RlU2lnbmluZ1Jvb3RSNDYucDdj
+# MCMGCCsGAQUFBzABhhdodHRwOi8vb2NzcC5zZWN0aWdvLmNvbTANBgkqhkiG9w0B
+# AQwFAAOCAgEABv+C4XdjNm57oRUgmxP/BP6YdURhw1aVcdGRP4Wh60BAscjW4HL9
+# hcpkOTz5jUug2oeunbYAowbFC2AKK+cMcXIBD0ZdOaWTsyNyBBsMLHqafvIhrCym
+# laS98+QpoBCyKppP0OcxYEdU0hpsaqBBIZOtBajjcw5+w/KeFvPYfLF/ldYpmlG+
+# vd0xqlqd099iChnyIMvY5HexjO2AmtsbpVn0OhNcWbWDRF/3sBp6fWXhz7DcML4i
+# TAWS+MVXeNLj1lJziVKEoroGs9Mlizg0bUMbOalOhOfCipnx8CaLZeVme5yELg09
+# Jlo8BMe80jO37PU8ejfkP9/uPak7VLwELKxAMcJszkyeiaerlphwoKx1uHRzNyE6
+# bxuSKcutisqmKL5OTunAvtONEoteSiabkPVSZ2z76mKnzAfZxCl/3dq3dUNw4rg3
+# sTCggkHSRqTqlLMS7gjrhTqBmzu1L90Y1KWN/Y5JKdGvspbOrTfOXyXvmPL6E52z
+# 1NZJ6ctuMFBQZH3pwWvqURR8AgQdULUvrxjUYbHHj95Ejza63zdrEcxWLDX6xWls
+# /GDnVNueKjWUH3fTv1Y8Wdho698YADR7TNx8X8z2Bev6SivBBOHY+uqiirZtg0y9
+# ShQoPzmCcn63Syatatvx157YK9hlcPmVoa1oDE5/L9Uo2bC5a4CH2RwwggY+MIIE
+# pqADAgECAhAHnODk0RR/hc05c892LTfrMA0GCSqGSIb3DQEBDAUAMFQxCzAJBgNV
+# BAYTAkdCMRgwFgYDVQQKEw9TZWN0aWdvIExpbWl0ZWQxKzApBgNVBAMTIlNlY3Rp
+# Z28gUHVibGljIENvZGUgU2lnbmluZyBDQSBSMzYwHhcNMjYwMjA5MDAwMDAwWhcN
+# MjkwNDIxMjM1OTU5WjBVMQswCQYDVQQGEwJVUzEUMBIGA1UECAwLQ29ubmVjdGlj
+# dXQxFzAVBgNVBAoMDkphc29uIEFsYmVyaW5vMRcwFQYDVQQDDA5KYXNvbiBBbGJl
+# cmlubzCCAiIwDQYJKoZIhvcNAQEBBQADggIPADCCAgoCggIBAPN6aN4B1yYWkI5b
+# 5TBj3I0VV/peETrHb6EY4BHGxt8Ap+eT+WpEpJyEtRYPxEmNJL3A38Bkg7mwzPE3
+# /1NK570ZBCuBjSAn4mSDIgIuXZnvyBO9W1OQs5d67MlJLUAEufl18tOr3ST1DeO9
+# gSjQSAE5Nql0QDxPnm93OZBon+Fz3CmE+z3MwAe2h4KdtRAnCqwM+/V7iBdbw+JO
+# xolpx+7RVjGyProTENIG3pe/hKvPb501lf8uBAADLdjZr5ip8vIWbf857Yw1Bu10
+# nVI7HW3eE8Cl5//d1ribHlzTzQLfttW+k+DaFsKZBBL56l4YAlIVRsrOiE1kdHYY
+# x6IGrEA809R7+TZA9DzGqyFiv9qmJAbL4fDwetDeyIq+Oztz1LvEdy8Rcd0JBY+J
+# 4S0eDEFIA3X0N8VcLeAwabKb9AjulKXwUeqCJLvN79CJ90UTZb2+I+tamj0dn+IK
+# MEsJ4v4Ggx72sxFr9+6XziodtTg5Luf2xd6+PhhamOxF2px9LObhBLLEMyRsCHZI
+# zVZOFKu9BpHQH7ufGB+Sa80Tli0/6LEyn9+bMYWi2ttn6lLOPThXMiQaooRUq6q2
+# u3+F4SaPlxVFLI7OJVMhar6nW6joBvELTJPmANSMjDSRFDfHRCdGbZsL/keELJNy
+# +jZctF6VvxQEjFM8/bazu6qYhrA7AgMBAAGjggGJMIIBhTAfBgNVHSMEGDAWgBQP
+# Kssghyi47G9IritUpimqF6TNDDAdBgNVHQ4EFgQU6YF0o0D5AVhKHbVocr8GaSIB
+# ibAwDgYDVR0PAQH/BAQDAgeAMAwGA1UdEwEB/wQCMAAwEwYDVR0lBAwwCgYIKwYB
+# BQUHAwMwSgYDVR0gBEMwQTA1BgwrBgEEAbIxAQIBAwIwJTAjBggrBgEFBQcCARYX
+# aHR0cHM6Ly9zZWN0aWdvLmNvbS9DUFMwCAYGZ4EMAQQBMEkGA1UdHwRCMEAwPqA8
+# oDqGOGh0dHA6Ly9jcmwuc2VjdGlnby5jb20vU2VjdGlnb1B1YmxpY0NvZGVTaWdu
+# aW5nQ0FSMzYuY3JsMHkGCCsGAQUFBwEBBG0wazBEBggrBgEFBQcwAoY4aHR0cDov
+# L2NydC5zZWN0aWdvLmNvbS9TZWN0aWdvUHVibGljQ29kZVNpZ25pbmdDQVIzNi5j
+# cnQwIwYIKwYBBQUHMAGGF2h0dHA6Ly9vY3NwLnNlY3RpZ28uY29tMA0GCSqGSIb3
+# DQEBDAUAA4IBgQAEIsm4xnOd/tZMVrKwi3doAXvCwOA/RYQnFJD7R/bSQRu3wXEK
+# 4o9SIefye18B/q4fhBkhNAJuEvTQAGfqbbpxow03J5PrDTp1WPCWbXKX8Oz9vGWJ
+# FyJxRGftkdzZ57JE00synEMS8XCwLO9P32MyR9Z9URrpiLPJ9rQjfHMb1BUdvaNa
+# yomm7aWLAnD+X7jm6o8sNT5An1cwEAob7obWDM6sX93wphwJNBJAstH9Ozs6LwIS
+# OX6sKS7CKm9N3Kp8hOUue0ZHAtZdFl6o5u12wy+zzieGEI50fKnN77FfNKFOWKlS
+# 6OJwlArcbFegB5K89LcE5iNSmaM3VMB2ADV1FEcjGSHw4lTg1Wx+WMAMdl/7nbvf
+# FxJ9uu5tNiT54B0s+lZO/HztwXYQUczdsFon3pjsNrsk9ZlalBi5SHkIu+F6g7tW
+# iEv3rtVApmJRnLkUr2Xq2a4nbslUCt4jKs5UX4V1nSX8OM++AXoyVGO+iTj7z+pl
+# 6XE9Gw/Td6WKKKswgga0MIIEnKADAgECAhANx6xXBf8hmS5AQyIMOkmGMA0GCSqG
+# SIb3DQEBCwUAMGIxCzAJBgNVBAYTAlVTMRUwEwYDVQQKEwxEaWdpQ2VydCBJbmMx
+# GTAXBgNVBAsTEHd3dy5kaWdpY2VydC5jb20xITAfBgNVBAMTGERpZ2lDZXJ0IFRy
+# dXN0ZWQgUm9vdCBHNDAeFw0yNTA1MDcwMDAwMDBaFw0zODAxMTQyMzU5NTlaMGkx
+# CzAJBgNVBAYTAlVTMRcwFQYDVQQKEw5EaWdpQ2VydCwgSW5jLjFBMD8GA1UEAxM4
+# RGlnaUNlcnQgVHJ1c3RlZCBHNCBUaW1lU3RhbXBpbmcgUlNBNDA5NiBTSEEyNTYg
+# MjAyNSBDQTEwggIiMA0GCSqGSIb3DQEBAQUAA4ICDwAwggIKAoICAQC0eDHTCphB
+# cr48RsAcrHXbo0ZodLRRF51NrY0NlLWZloMsVO1DahGPNRcybEKq+RuwOnPhof6p
+# vF4uGjwjqNjfEvUi6wuim5bap+0lgloM2zX4kftn5B1IpYzTqpyFQ/4Bt0mAxAHe
+# HYNnQxqXmRinvuNgxVBdJkf77S2uPoCj7GH8BLuxBG5AvftBdsOECS1UkxBvMgEd
+# gkFiDNYiOTx4OtiFcMSkqTtF2hfQz3zQSku2Ws3IfDReb6e3mmdglTcaarps0wjU
+# jsZvkgFkriK9tUKJm/s80FiocSk1VYLZlDwFt+cVFBURJg6zMUjZa/zbCclF83bR
+# VFLeGkuAhHiGPMvSGmhgaTzVyhYn4p0+8y9oHRaQT/aofEnS5xLrfxnGpTXiUOeS
+# LsJygoLPp66bkDX1ZlAeSpQl92QOMeRxykvq6gbylsXQskBBBnGy3tW/AMOMCZIV
+# NSaz7BX8VtYGqLt9MmeOreGPRdtBx3yGOP+rx3rKWDEJlIqLXvJWnY0v5ydPpOjL
+# 6s36czwzsucuoKs7Yk/ehb//Wx+5kMqIMRvUBDx6z1ev+7psNOdgJMoiwOrUG2Zd
+# SoQbU2rMkpLiQ6bGRinZbI4OLu9BMIFm1UUl9VnePs6BaaeEWvjJSjNm2qA+sdFU
+# eEY0qVjPKOWug/G6X5uAiynM7Bu2ayBjUwIDAQABo4IBXTCCAVkwEgYDVR0TAQH/
+# BAgwBgEB/wIBADAdBgNVHQ4EFgQU729TSunkBnx6yuKQVvYv1Ensy04wHwYDVR0j
+# BBgwFoAU7NfjgtJxXWRM3y5nP+e6mK4cD08wDgYDVR0PAQH/BAQDAgGGMBMGA1Ud
+# JQQMMAoGCCsGAQUFBwMIMHcGCCsGAQUFBwEBBGswaTAkBggrBgEFBQcwAYYYaHR0
+# cDovL29jc3AuZGlnaWNlcnQuY29tMEEGCCsGAQUFBzAChjVodHRwOi8vY2FjZXJ0
+# cy5kaWdpY2VydC5jb20vRGlnaUNlcnRUcnVzdGVkUm9vdEc0LmNydDBDBgNVHR8E
+# PDA6MDigNqA0hjJodHRwOi8vY3JsMy5kaWdpY2VydC5jb20vRGlnaUNlcnRUcnVz
+# dGVkUm9vdEc0LmNybDAgBgNVHSAEGTAXMAgGBmeBDAEEAjALBglghkgBhv1sBwEw
+# DQYJKoZIhvcNAQELBQADggIBABfO+xaAHP4HPRF2cTC9vgvItTSmf83Qh8WIGjB/
+# T8ObXAZz8OjuhUxjaaFdleMM0lBryPTQM2qEJPe36zwbSI/mS83afsl3YTj+IQhQ
+# E7jU/kXjjytJgnn0hvrV6hqWGd3rLAUt6vJy9lMDPjTLxLgXf9r5nWMQwr8Myb9r
+# EVKChHyfpzee5kH0F8HABBgr0UdqirZ7bowe9Vj2AIMD8liyrukZ2iA/wdG2th9y
+# 1IsA0QF8dTXqvcnTmpfeQh35k5zOCPmSNq1UH410ANVko43+Cdmu4y81hjajV/gx
+# dEkMx1NKU4uHQcKfZxAvBAKqMVuqte69M9J6A47OvgRaPs+2ykgcGV00TYr2Lr3t
+# y9qIijanrUR3anzEwlvzZiiyfTPjLbnFRsjsYg39OlV8cipDoq7+qNNjqFzeGxcy
+# tL5TTLL4ZaoBdqbhOhZ3ZRDUphPvSRmMThi0vw9vODRzW6AxnJll38F0cuJG7uEB
+# YTptMSbhdhGQDpOXgpIUsWTjd6xpR6oaQf/DJbg3s6KCLPAlZ66RzIg9sC+NJpud
+# /v4+7RWsWCiKi9EOLLHfMR2ZyJ/+xhCx9yHbxtl5TPau1j/1MIDpMPx0LckTetiS
+# uEtQvLsNz3Qbp7wGWqbIiOWCnb5WqxL3/BAPvIXKUjPSxyZsq8WhbaM2tszWkPZP
+# ubdcMIIG7TCCBNWgAwIBAgIQCE/cM09+RU7bww+P+ZIYNTANBgkqhkiG9w0BAQsF
+# ADBpMQswCQYDVQQGEwJVUzEXMBUGA1UEChMORGlnaUNlcnQsIEluYy4xQTA/BgNV
+# BAMTOERpZ2lDZXJ0IFRydXN0ZWQgRzQgVGltZVN0YW1waW5nIFJTQTQwOTYgU0hB
+# MjU2IDIwMjUgQ0ExMB4XDTI2MDgwNTAwMDAwMFoXDTM3MTEwNDIzNTk1OVowYzEL
+# MAkGA1UEBhMCVVMxFzAVBgNVBAoTDkRpZ2lDZXJ0LCBJbmMuMTswOQYDVQQDEzJE
+# aWdpQ2VydCBTSEEyNTYgUlNBNDA5NiBUaW1lc3RhbXAgUmVzcG9uZGVyIDIwMjYg
+# MTCCAiIwDQYJKoZIhvcNAQEBBQADggIPADCCAgoCggIBALZ7pvLJ/s1K+NSbTGWz
+# /TjGMPh8CQ6RucZCLv5anHzWJjF/NWJrFIhy24fcpKXlgRiky4WAawDfU3YP0BMx
+# t9l3Dm5oCG5Z69AqEN1kgHg2epx+l+lZBcmJCcN0ASURML5uFIS80sZsDwO3BSkU
+# xDjLJhBI+qiZP3aixAC/qEGLjsBNlLol9VZ7pfGEXiMlneJIC5/YKuizVzNFKZZE
+# eoy/0B8Zm+nzKBgSWG52lCO1w+nCg6XpCtklTJXeIg283hw7TmmsZXR+SMbjbrEO
+# vZ3fP2VxIgeR28Y90ZStd3F9VuA5RVynb/whITPAo9b75Zr4Ta6Mj3URm26QZYMn
+# /FnbuTegcoRcFEZ9FOqM5T6MTdtr/n74lIT/ug0eeOzmZ6QTFg33otX+bFRsIolv
+# ykE1jive4PuESaT8zzVeFWDAMDtozNgLctkGD1ZjkEyZtJrLl5ya0m5doH/ScpaZ
+# CZVl6pNUOCybMc/kxC6EAmSJY24L0yYKD1Nkddsnb/ItVKi/2nXpQNMu1PT5prW8
+# 3vV8d67WowuUs0HdY4H8AMLGvdL/WHEj3ZnqMqAQQP9u3Ai9t+5eQ02GDwy0ODjd
+# zi0xlp70W+ow63/0++YDEX1M0iwgUHwbrJvfpklkZQvw3+kv3vUPItdwroczk9ic
+# flf55W1zOEKAcJVAIXpcMCU9AgMBAAGjggGVMIIBkTAMBgNVHRMBAf8EAjAAMB0G
+# A1UdDgQWBBQUyWOKMC7USvtulPPm40B+9ezN4jAfBgNVHSMEGDAWgBTvb1NK6eQG
+# fHrK4pBW9i/USezLTjAOBgNVHQ8BAf8EBAMCB4AwFgYDVR0lAQH/BAwwCgYIKwYB
+# BQUHAwgwgZUGCCsGAQUFBwEBBIGIMIGFMCQGCCsGAQUFBzABhhhodHRwOi8vb2Nz
+# cC5kaWdpY2VydC5jb20wXQYIKwYBBQUHMAKGUWh0dHA6Ly9jYWNlcnRzLmRpZ2lj
+# ZXJ0LmNvbS9EaWdpQ2VydFRydXN0ZWRHNFRpbWVTdGFtcGluZ1JTQTQwOTZTSEEy
+# NTYyMDI1Q0ExLmNydDBfBgNVHR8EWDBWMFSgUqBQhk5odHRwOi8vY3JsMy5kaWdp
+# Y2VydC5jb20vRGlnaUNlcnRUcnVzdGVkRzRUaW1lU3RhbXBpbmdSU0E0MDk2U0hB
+# MjU2MjAyNUNBMS5jcmwwIAYDVR0gBBkwFzAIBgZngQwBBAIwCwYJYIZIAYb9bAcB
+# MA0GCSqGSIb3DQEBCwUAA4ICAQCNxTphHp1SCt+ZrAmAfn0oQLFr0mLywSLaDXQI
+# ENoyKqxrFbJblzCVP/pkXmwXOdrOpWygLzlT12os5ipDCy35RBCg2UMeApEtrfGh
+# z45F4Wt4WGdNdIbRWt3YTYJmpR+b7lr4d7Uwn+H600u4D7RnOGf8Wj4UNgAdZkfH
+# hHv1mx9EVh71SJelcEN/oORSjXzdjfw1iZH9d8Nh/thn6hH23d+VsPAr6GAYyzSA
+# 02nXD1nYLI7Ijmiv+xLCiYC41DSFYL3GhTiy0PxpawPtGRyaBVGzq+UiTfM8pD7K
+# VyF5aQyWP4KhVGUUTnmm/RlYJoW3TiXA/+t0YcT2oRVBm3JETjajHug2AL+v5jht
+# KVnd3D0rbHXEu27o+Q8p4sEWPMqKDB+qbceb6T/6WcwTwXmQ9lOCLLYcsQeSWmvK
+# qzpAec9etE14jOQAzLKWdE3w/TCaKtLRaRT7LCkRYVnhA2D73FLje1O5b3HR5eHs
+# 0NzU/+xX7NbEdcofy0W3Wdwd1XOqtlpg/JgwtKfZM5dqO94lbUveOiJBI+xZEbGR
+# sMNbXmMREUTgu+Oca7Y73MPWcslIx2VhkSKSXjDbD6rgg39H5Mh7QfieAIjWagkJ
+# Nt68Yfim6cjEzVSiLSeZfdkr5dtFPTW6jATlWJdYeeDRGCyatf8R1hSjzSvdN8yW
+# QPT9gzGCBkQwggZAAgEBMGgwVDELMAkGA1UEBhMCR0IxGDAWBgNVBAoTD1NlY3Rp
+# Z28gTGltaXRlZDErMCkGA1UEAxMiU2VjdGlnbyBQdWJsaWMgQ29kZSBTaWduaW5n
+# IENBIFIzNgIQB5zg5NEUf4XNOXPPdi036zANBglghkgBZQMEAgEFAKCBhDAYBgor
+# BgEEAYI3AgEMMQowCKACgAChAoAAMBkGCSqGSIb3DQEJAzEMBgorBgEEAYI3AgEE
+# MBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCAT
+# alEckdQlSOgM7fDtZT34FiclaDQbnh4i5ZjhSYodGzANBgkqhkiG9w0BAQEFAASC
+# AgAVILsN3jOE8D7k+tvQw8yTfyh9X7bfYBXe0AEH/988j/fO+DOWazhhhH+FgwHi
+# S3yGix/JABjxS20yck78Rla9Toa/jCVaiAehgyCyDWIIduPt6IM9R/PreqljpwVB
+# JfKCS7V0iB/XX7KyuNr2fQScNlwnk5uKK9IDX9TbBXtqN30+UtISiAV4d5tJbl0H
+# ipHUKJLBOicxyP7pV4mN1tS6GN08bIRtLd7h9hFS6EtcatSB7LXETmsc9VUCWpxJ
+# diPDtjDDOSwO+SHOgaytnk7BU6fc17pHJ93dCVs4cYXn2A6rQchIv5og0jDiX07Y
+# 2hKuSIKzuDRGliV/Qa9pw1iuJZq6XDFwvOgnaJf68iuXZ74eorDAan0HiBAXd6fN
+# cFfEhu6U6h3ofu3Qsq2aPxWZeS5pEX/cKcTaTwOkLGpbplZOL348sOWxE9EDcBIM
+# LlIgGzS1k9HONDVhjOIVqDzCJDMg1rMyhVToFes+1+LCKfIxXWoTIpwp7Qo68U/S
+# rYdYmZ1zJifTalxPWpYv7RrWPA69nBJ5xY45ZacdoK7X4yigAIeYCNb/16nG4GV4
+# DZUk3A8kvovSr4s4HS6A8kKkhnLhCHRo4yD7n1QcWqbKQ46Qf2janDsuWexLBueS
+# ofaEcPa/CwwJiDmaChHcIiAOn5XNGwA0GZ70+iLCbu+fzqGCAyYwggMiBgkqhkiG
+# 9w0BCQYxggMTMIIDDwIBATB9MGkxCzAJBgNVBAYTAlVTMRcwFQYDVQQKEw5EaWdp
+# Q2VydCwgSW5jLjFBMD8GA1UEAxM4RGlnaUNlcnQgVHJ1c3RlZCBHNCBUaW1lU3Rh
+# bXBpbmcgUlNBNDA5NiBTSEEyNTYgMjAyNSBDQTECEAhP3DNPfkVO28MPj/mSGDUw
+# DQYJYIZIAWUDBAIBBQCgaTAYBgkqhkiG9w0BCQMxCwYJKoZIhvcNAQcBMBwGCSqG
+# SIb3DQEJBTEPFw0yNjEyMTYwMDA4MTdaMC8GCSqGSIb3DQEJBDEiBCCj/b+X8WF1
+# o0oKWbaf32G6m3Oceoy2NQxDpecCzYVYbzANBgkqhkiG9w0BAQEFAASCAgBvus2R
+# FTot1Vk+sAekOp2TAlc73QYltBkdOjGJNFIFlkuKb5xp8PHnEP0ztxhkztgZNtV3
+# 1PTJQCtOHVu/ZIbeAe0t8XhlgVZjZhkxWlO8yTRPfYye2Y/+g7yhz4JO7Z36KOVP
+# dbNtDTUdEIyNliEgSoUBeGWNf6UCcLNv4yz5exBOjXOWd6WoogsfNlUrkN+Q5rTJ
+# bXxZ7Cu8mK9crgi0QFHUghMD2Mv2/l5Aqa+fbIr0+/VhnV6NB8n00RfJT5UXsnYo
+# +SZvXDZ9pynzujxLSeTIz1h0t6pMXPkF9HuOduQYufURBAylKOqpyjLCw0GgP5iR
+# 7QPMAYhEeMH5NWVcIR66TZzUlku7kLIXsiEKYZ3DaH+Mw+5FWGz3RhFRPsNv+6sC
+# snt1Hycpx/xNj0iL9l5VnH77Vz+OpLFuAMioQbD0rWOIXwTAQQQmyuTT5QZ6FwaA
+# dHQwmWukMieMtz3F93xRni6eZYF6BIDKM4tCJv5OCwLqn9al4xUkxTNi5YpRmV3u
+# +HjIwGXjqf1HmvBuM+U3yqxfFJGP+c8Uf2/IPHDwbhLr92BZ+4zXmUAfB+1TICpV
+# ziss5Wy1v9mmw2MfJCd/9ZDW4R/8+HZgwOL5GtseOH8jApZl136MjyohUWzWy+4x
+# LC0QqQLNZGJRHQErjDKyWhG/zJJUJDiWAUNYIg==
 # SIG # End signature block

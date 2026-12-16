@@ -19,6 +19,19 @@ foreach ($name in @('WhatsUpServerBaseURI','WUGBearerHeaders','IgnoreSSLErrors',
 $listener=[Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback,0)
 $passed=0
 function Assert-True {param([bool]$Value,[string]$Message) if(-not $Value){throw $Message}}
+if ($PSVersionTable.PSEdition -eq 'Desktop') {
+    Add-Type -TypeDefinition @'
+using System.Net;
+using System.Net.Security;
+using System.Threading.Tasks;
+public static class WugConnectionCallbackWorker {
+    public static bool Invoke(RemoteCertificateValidationCallback callback, string uri, SslPolicyErrors errors) {
+        HttpWebRequest request = (HttpWebRequest)WebRequest.Create(uri);
+        return Task.Factory.StartNew<bool>(() => callback(request, null, null, errors)).GetAwaiter().GetResult();
+    }
+}
+'@
+}
 function Invoke-RestMethod {
     [CmdletBinding()]
     param($Uri,$Method,$Headers,$Body,[switch]$SkipCertificateCheck)
@@ -54,6 +67,13 @@ try {
         if ($withDefaults) {$script:PSDefaultParameterValues=@{'Invoke-WebRequest:TimeoutSec'=17}}
         Connect-WUGServer -AutoConnect -ErrorAction Stop
         Assert-True ($global:WUGBearerHeaders.Authorization -eq 'Bearer offline-fixture-token') 'Auto-connect did not set token state.'
+        if ($PSVersionTable.PSEdition -eq 'Desktop') {
+            $callback = [Net.ServicePointManager]::ServerCertificateValidationCallback
+            $invalid = [Net.Security.SslPolicyErrors]::RemoteCertificateChainErrors
+            Assert-True ([WugConnectionCallbackWorker]::Invoke($callback, 'https://127.0.0.1/', $invalid)) 'WUG callback rejected the selected host on a worker thread.'
+            Assert-True (-not [WugConnectionCallbackWorker]::Invoke($callback, 'https://other.example/', $invalid)) 'WUG callback accepted a different host with invalid TLS.'
+            Assert-True ([WugConnectionCallbackWorker]::Invoke($callback, 'https://other.example/', [Net.Security.SslPolicyErrors]::None)) 'WUG callback rejected a valid certificate for another host.'
+        }
         $response=Get-WUGAPIResponse -Uri "$global:WhatsUpServerBaseURI/api/v1/devices/818" -Method GET
         Assert-True ($response.data[0].id -eq 818) 'API response shape changed.'
         Assert-True ($script:requestCount -eq 2) 'Unexpected request count.'
@@ -84,8 +104,8 @@ finally {
 # SIG # Begin signature block
 # MIImiAYJKoZIhvcNAQcCoIImeTCCJnUCAQExDzANBglghkgBZQMEAgEFADB5Bgor
 # BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCA2FElItMXTp8/R
-# y30W4TdQMSkZrkIOiPvNZ8gkHm8oNaCCH5owggWNMIIEdaADAgECAhAOmxiO+dAt
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCBCyVjr0ulbOopR
+# d/Y3/Pu3EJ/nzNLukYR80FV5MuOMOaCCH5owggWNMIIEdaADAgECAhAOmxiO+dAt
 # 5+/bUOIIQBhaMA0GCSqGSIb3DQEBDAUAMGUxCzAJBgNVBAYTAlVTMRUwEwYDVQQK
 # EwxEaWdpQ2VydCBJbmMxGTAXBgNVBAsTEHd3dy5kaWdpY2VydC5jb20xJDAiBgNV
 # BAMTG0RpZ2lDZXJ0IEFzc3VyZWQgSUQgUm9vdCBDQTAeFw0yMjA4MDEwMDAwMDBa
@@ -258,34 +278,34 @@ finally {
 # Z28gTGltaXRlZDErMCkGA1UEAxMiU2VjdGlnbyBQdWJsaWMgQ29kZSBTaWduaW5n
 # IENBIFIzNgIQB5zg5NEUf4XNOXPPdi036zANBglghkgBZQMEAgEFAKCBhDAYBgor
 # BgEEAYI3AgEMMQowCKACgAChAoAAMBkGCSqGSIb3DQEJAzEMBgorBgEEAYI3AgEE
-# MBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCAO
-# IpfPlQxQyDD141PtXWU4Yn3xDp7s+MclaikPtvxxmjANBgkqhkiG9w0BAQEFAASC
-# AgABbn7tlN7vEtK2TEF+NcyOKZGbLb5LGcTK3Etq0qusVR8Nzm7TKAFUBY2dX9PC
-# OzXcPTbnNOxAIEnKVHaMllL64wf6jAFit2ESzhv1FAZvrGr5/e+F4yC7xXBUf9V4
-# 8o9blqz27pd/UU7t1dqR+Fo5Gw6NNf+D00rc4ir0AHE4R1ByjLbZiQx0LYLps4so
-# LkiqkBShNboTfFDtv8Csw+UGbqLFlM0GoMms2fAlogmeqn/npaxl2WELxksVSKPN
-# a1+LkBjcGeaXlg2L2ZkEaMK7rGz6ZhxMUXK4RCMq8OUeilZaoKifaegDPHeL4QnG
-# N/dq20l7wTmX8F1sEpEo9Jdv7EP3ovVbItm1WUVy3VYviz85hDNSPAyERsPOJie/
-# 23rByc6U03bFzAC8dKTu7iLSHlLxTAgcLqVhmy84LRr9qUQ9+sp5KD54kbl0AunK
-# m5hh6oqCIL4kvSBJX7YaIo0/EDZDVrRCoDH0ZPLCn5yokKHq3V3KHGFIcid4iVyv
-# ZqJC1ogmCg43VXc0ETMDUIW1eNiISLvbb8LYMadziGdZOopXhDbcnZvK9cPzZjwL
-# qLZTAhzbrnwv45Mv8iT2HSCac7GalVRYPSqwQcQrA/wYlRHOxI8REdCffFr515ll
-# aaehM7Jvt3V901m81EtI4YFiO/minRT1fp5EiMNv1xf7VaGCAyYwggMiBgkqhkiG
+# MBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCDA
+# waUbuo71KnI9MJm8qECp1mcjf3Vw7pqfDFATmaP33jANBgkqhkiG9w0BAQEFAASC
+# AgA0IQGqw8sNyddyGgcwGld8HwY5GKDzqBWtHJsVXxGxmx9+O3io5XojcujOH63d
+# yax0FnCVoDDP+BLMApZ0rUh7Z6xO27uUkM3kbe6R9X/kMQyhsAicIYg5LJrYMi6J
+# wmQohHo2Wt7UdJQNXKUeyYhwbACcLdRHWmk8M2NwOuPx4usi9ZfXxn7cPxbfmMxA
+# r79g2iFrFx6T2JEUM0KHBw1+mLiQlYuS5zHgK4d9trgXav/svVrxtBL3X9BiqKfk
+# Cg+G8xRob5hCUIXigM2CLwoQwiqZ1ODOTRXKqD+3BE5/J3E93FhdYYtrNN9IVBMR
+# aLiO0GIVbT8N0cNGybFlQCLFyp53D1l+TDwotiJKmY8lmq8n6JqMhE3AfDiZcxbg
+# XWQSzQTWmjzDjDbKLxs3cbFF3TrJTEnxz1YW7KOtGyVEWx453qnq/U02uSV7xqZW
+# 8fs4v+85+mKrOPyq4PTAsR12rp9Q8w5f/TBn3VwEtL2cFo2+WQ8zw8PUE9fbSOCs
+# x1kum/XAhVDPNe6qJ03l3T8es+883hRi27mhquJnD4qm8g6Pb5yvDDq9tcXVDPgR
+# g/+M+FnOYgOIh4+vrBRaIhSBh2BcWQ1W5LBwTFO/Vp9HpBrAzohN6jE+MYSEDhf2
+# 7cmBIwPH97nAybFSJaoF6R3M1LoIRd5qeH0sY1qvb8KbVKGCAyYwggMiBgkqhkiG
 # 9w0BCQYxggMTMIIDDwIBATB9MGkxCzAJBgNVBAYTAlVTMRcwFQYDVQQKEw5EaWdp
 # Q2VydCwgSW5jLjFBMD8GA1UEAxM4RGlnaUNlcnQgVHJ1c3RlZCBHNCBUaW1lU3Rh
 # bXBpbmcgUlNBNDA5NiBTSEEyNTYgMjAyNSBDQTECEAhP3DNPfkVO28MPj/mSGDUw
 # DQYJYIZIAWUDBAIBBQCgaTAYBgkqhkiG9w0BCQMxCwYJKoZIhvcNAQcBMBwGCSqG
-# SIb3DQEJBTEPFw0yNjExMDgyMDM5MTFaMC8GCSqGSIb3DQEJBDEiBCC6d3PL7xV6
-# y3TFtuZrzLxhZUbiQghk46GHBMUz5KUt+zANBgkqhkiG9w0BAQEFAASCAgADVO6X
-# 35X3khaqFZ4J8V8GdYBN/lFgUG2yFnngoqiEOIr4m42YyBtM9EiTPud1+pCCnzAV
-# 4DsW9hwYWPiQ5u3FyrLKigZdfcdP667Z1+n4Mp+4xDl99qigKfWrobh+U4nYVGlk
-# h16F+7CfjZlips3O7+mq/Us97u8RC5RitRtgpg8sOpSzwQvzl8jlyh0Ap7KF+/jy
-# EQghJfT3D3tyuOiAf0O67JzrTHLq7ZlouRXeg6t+3oEmsu9qI8vEdKDDLueHzZAB
-# vsf1m68/Ho23UyuTuxCEyBpCH5UlCGUIqKg6R+DyeGKUCOyibdB8fEoBUTq6VFD7
-# bC3uZl4qesmM4GVznoMBoM/3vXvLDwJQMlQCe93Xu0gmMeS8/ZCfpgRw9jpRdXPU
-# +15RIhsYwdoC6FY3Fwlo1+n7geFBl9fgLRd0wAPPIDM9IOwgU+oaHF9phcyKDuL1
-# FNgu/22XnF+yeDWu9gM5uScnIfSiCyUq60z/7TyTMf1x9ltF7KE5wPhcUr4RSIxA
-# BYiR/R1RWj1sMS7IhAOiuwvJoiZ0tyEMWXlAxbkAdFPI2NqxFu/Z4TL7ra7epcGr
-# x14ClbRfgHQkN01UE5X8/DnTZFkoWdR36OooyWGHSKZ+2mqmTrtAVZXE44XVFnm9
-# wk8qyx/+oUEWkR8RMb7c0VDZfuutF7Et0+OkFQ==
+# SIb3DQEJBTEPFw0yNjEyMTQwMjQyNThaMC8GCSqGSIb3DQEJBDEiBCC/3n/AVnAP
+# NvdoP9V+mcTuzkoP+CTroAbO1cZoq8a2BTANBgkqhkiG9w0BAQEFAASCAgBmKdMU
+# bph5NuO074dy0FV7x5uQbDeAsUZCJ9rXbtA//lOUYvNpe2UzwJCvQYfluJUHao5Z
+# 7ouikx+X6qI0YRG6KtbXnL6nqpGQtVDL4n3Jnj3oDKFnDHPKxwCldfKAJyzEIme2
+# yk93vpxEG6p81ZkAHC80G4tR2Bi8sGJELrH3dB9CwDLnEtOBKExh+epCpRFY/o20
+# XYoGejIk7Ek+55FlwUDEOray4eg4h0UKPBf5T1OkGfF1ePsLrt/Rd1pyFWJVq6KV
+# oEWFhhV5tx252SjavOELkgg3zOgZQGR5aEepavnBeopfXcA0l3M5kbdkCU8ljBpB
+# M4RRILvmn8kBzBY+wAX5E0eoyplizE4XnYyM9ecFuied7Qol26g1MCz6t4MVJ3R6
+# 49+DtN46LqtrxJ01E33dGIqZSHyanj1pBhxqFUwIKd3ZayyUpDTsbKqWHsTdRLvx
+# D8A+Sn4MdvnwlQNScvoi/rbPKD7h8PEb7jlX1lT9rJ+atOZBJ05mMRyItM6fBup4
+# AS+NOun9CmBUcLJEK2XqMIAb9DTSzEYuft1eIRNWN00LIaIbCqJ9uHzxk+3Qs9kV
+# SLMuVgMwy62zMlj4VcpI614FPBKeDdwU2i/EaU/Rx4NQYTTFDf+0OghmwoBQeS/q
+# 80u/XOrBbR+XvzhiXOaDOjlHr/hWiKNzF6F3hQ==
 # SIG # End signature block

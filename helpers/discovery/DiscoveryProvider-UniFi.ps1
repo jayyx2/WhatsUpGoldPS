@@ -9,6 +9,8 @@
     variables in REST custom-header property bags.
 #>
 
+. (Join-Path $PSScriptRoot '..\DiscoveryCertificateValidation.ps1')
+
 function Invoke-UniFiNetworkApi {
     [CmdletBinding()]
     param(
@@ -25,22 +27,8 @@ function Invoke-UniFiNetworkApi {
         $invokeParams['SkipCertificateCheck'] = $true
     }
     elseif ($IgnoreCertificateErrors) {
-        if (-not ([System.Management.Automation.PSTypeName]'UniFiCertificateValidation').Type) {
-            Add-Type -TypeDefinition @'
-using System.Net.Security;
-using System.Security.Cryptography.X509Certificates;
-public static class UniFiCertificateValidation {
-    public static bool Validate(object sender, X509Certificate certificate, X509Chain chain, SslPolicyErrors errors) {
-        return true;
-    }
-    public static RemoteCertificateValidationCallback CreateCallback() {
-        return new RemoteCertificateValidationCallback(Validate);
-    }
-}
-'@
-        }
         [System.Net.ServicePointManager]::ServerCertificateValidationCallback =
-            [UniFiCertificateValidation]::CreateCallback()
+            Get-DiscoveryIgnoreCertificateCallback
     }
 
     try {
@@ -702,8 +690,8 @@ Register-DiscoveryProvider -Name 'UniFi' `
 # SIG # Begin signature block
 # MIImiAYJKoZIhvcNAQcCoIImeTCCJnUCAQExDzANBglghkgBZQMEAgEFADB5Bgor
 # BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCBuewnSecBvio8N
-# yCIMGeKvkIAHEoj1WEC0FFYouv93kaCCH5owggWNMIIEdaADAgECAhAOmxiO+dAt
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCAZGbHchY2ca58B
+# lo4iSnOBJlp50FNaTPQJZyCgI0sggaCCH5owggWNMIIEdaADAgECAhAOmxiO+dAt
 # 5+/bUOIIQBhaMA0GCSqGSIb3DQEBDAUAMGUxCzAJBgNVBAYTAlVTMRUwEwYDVQQK
 # EwxEaWdpQ2VydCBJbmMxGTAXBgNVBAsTEHd3dy5kaWdpY2VydC5jb20xJDAiBgNV
 # BAMTG0RpZ2lDZXJ0IEFzc3VyZWQgSUQgUm9vdCBDQTAeFw0yMjA4MDEwMDAwMDBa
@@ -876,34 +864,34 @@ Register-DiscoveryProvider -Name 'UniFi' `
 # Z28gTGltaXRlZDErMCkGA1UEAxMiU2VjdGlnbyBQdWJsaWMgQ29kZSBTaWduaW5n
 # IENBIFIzNgIQB5zg5NEUf4XNOXPPdi036zANBglghkgBZQMEAgEFAKCBhDAYBgor
 # BgEEAYI3AgEMMQowCKACgAChAoAAMBkGCSqGSIb3DQEJAzEMBgorBgEEAYI3AgEE
-# MBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCC8
-# rFlXJU612NnCcyXTwodQqaNFoLKNJAiptVC10grpCTANBgkqhkiG9w0BAQEFAASC
-# AgBZQNu47KUofjdhRk67zUdU5ltOSABXduX8ziX7rUZS3CRso80j4ALF34wzyNNN
-# PqFOcAYY5olEzBQN/Grm1PTVGncBjpDjvB9DGC/eGc2jLmnxGg9r8yo0wmaQCjFp
-# cIOHWYN8xffKjt+LZKYgi+YwPyK9GnImihvnwETHSvLG3NuSJ6SVI38grtXzCjA9
-# J6sbcE7EkQNBTgxfjOlahkt3iyrIk11tQDIxqwT5WL7yb40CD7PJlGdiFh1PVWSz
-# JnucZuCSKXuVn4laYeoTGAzRJ0HZgtpxlhNXIvEVY4zuAjiN6XNvsTHFUyQBREGI
-# 9iPg165JkN9O5LieZM0HICDqLIy+QpQ6rz+W/kAJv0nyvMQn+GM548QgfRkVl4eV
-# XJOavkAy04BQj9Yv1oMSuHwBwGrcYeTeXnsWU2td5YdQUeFGmX45SE5kXvqjt5ke
-# g262I+d9OUi6owFvUeAUx2REpW8UaHIbrBgk63tDWdSfC0FVE3BYOZk9uu7vKTfr
-# 28aWbN1zrle7Kp/YyV/a3+fp9QR8ymqr2wrScGHyN2lXM3s2hrAiNS3Nn9HOqC5O
-# lw+TlP/4LNdK5cinQ1n01WwbgUgGB6SJ2/OUi0ft42/bCGHdMWcAwfxHrcC94DkJ
-# wsfVVDChnrRWxJYDGy0Gkpo/GboTYr8mOvU2UiTQ9/SayaGCAyYwggMiBgkqhkiG
+# MBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCCc
+# vXUpXA/HtdRU3PEpZLX15Pl29Wjnvk1AggPblOU03DANBgkqhkiG9w0BAQEFAASC
+# AgDSKPFGwkOSZlv8mKgtJ9eizvZyZ72rtdis7EBp9EHxbd64DayBraVGQ5ms0a69
+# 5sBUauc6w3MOwPy8VZzJJFrIzpoBC7LyF5YPMyuWoCM8gow3AH3FJnA+BUR08Tjl
+# nCQy0IjJXaBpgbozyvApSm5ba0dEVZhNjGaKZNytXwj/4S6b3td3rOeBANKZclsf
+# yvVTgNbXQl63yPMx+u0DMdNybHLn1jJlPg+/BraDteBW0lMt7BaQHYM7hDagPgXt
+# eiYJqQLM0gpbTvSJVnR1DEjvPmhH4immWd8kwfMHirJDWqtEr17C7saAq4wJaXCw
+# yoplvJrByd7D90EFzYu0hr4lk9iuf2PjT+Wdj8t7iG/21ida9Ne2G0/h2E3B2pbL
+# pz7t+g074jwoU6A8Ou4FO1Xxdyxct7XqFEf3+5qtaPfRHniRWBPzNjRGMSz4W2iT
+# CWg7/Eh+hqvD9uXWMkoHoNNRgT6aVZHO6TVKJo1hThWxZT6FS1nJxHXhj5b4extR
+# 3P0ABvT5dsljOSDjm67447XuB4Z4TMgZZrwFCKVIOyOEeio2KtSudwogNKe7Y/qS
+# vOe/LzcpOpcHA7Jin8LsEje/ruHH690PiVY9C1Cjl0OoM3qKJo/eeJ53mSjDIRNA
+# TomW1b/l0uFN5cEwVcr9riTmuXVZtHd5qR5XA75w9bCTwKGCAyYwggMiBgkqhkiG
 # 9w0BCQYxggMTMIIDDwIBATB9MGkxCzAJBgNVBAYTAlVTMRcwFQYDVQQKEw5EaWdp
 # Q2VydCwgSW5jLjFBMD8GA1UEAxM4RGlnaUNlcnQgVHJ1c3RlZCBHNCBUaW1lU3Rh
 # bXBpbmcgUlNBNDA5NiBTSEEyNTYgMjAyNSBDQTECEAhP3DNPfkVO28MPj/mSGDUw
 # DQYJYIZIAWUDBAIBBQCgaTAYBgkqhkiG9w0BCQMxCwYJKoZIhvcNAQcBMBwGCSqG
-# SIb3DQEJBTEPFw0yNjEyMDEwMTQ1NDZaMC8GCSqGSIb3DQEJBDEiBCCfgXuxpVIO
-# gqqZk32AAlYc1CF1zJPbbp9MOe7od094GjANBgkqhkiG9w0BAQEFAASCAgBR6jg2
-# AktGDAQ2qsvTr5MeFRVu7imcowP5G8e9BcNMwJ+d12cmGvnlIfaKW9B+C/Q8uF4m
-# OwOkkuUT03nTAh+K12pdtQNZnda3h8Ybee6uP0GxS5uFhjTQGKHX9DRdT1qzvotK
-# dxIEiW8mSsoB3unofq7zMDsH0/FLVMEMPNEeabl4wweNl90eFOyqB8dEGDj5ziQB
-# ljKz8QTMVuXnV6DmrRAIB2qVJNKe8lK6K1c/BqPffCaIKnJY2WVr2/G4ocWd9B/y
-# aIH0feYNTZvfxqEQNEzfwuoBjAjxXX8/eNcL6cSOckulbmdr4XgB9GLEBQq+ipky
-# Cb2w+4xoAAweO1lLcZPmSPTbeZ2201zbA/0FPzHZHC/I+aNK6D0N3+Mk1zisgI0Z
-# rAT9onmgwgcMjo+/8+sFsl4169SwtvYuVMVgczictomboTiDU8mOPZycs7nRZ5u3
-# wapTp2WTAY/d6H4FMg5r6d1c6SzufdzQKTzl6i+i/8x6m2nMeoIoR/kkwuJcVT7G
-# PvUVLDGoh8BmqrVMFEHUsuRo3Z1/WQIYuMsL8BQyMo8ckXG4MjdUqul28etprPz2
-# RFBslUcWMXNlVfwKPvYTvLgaKAifXUGe1l/oeEjSkQ1FalfkSzTO4WYu8nVrtbnQ
-# hlm5sYf1AGqSPtWL440w2mQC9cPFBdSFh3DGKA==
+# SIb3DQEJBTEPFw0yNjEyMTQwMjQyMzBaMC8GCSqGSIb3DQEJBDEiBCD1q9/q/pxX
+# sn5u30U1i0N+eBTtKA90TYJUjojeJhjIJjANBgkqhkiG9w0BAQEFAASCAgBllkMy
+# IJ6eUWhvI5A9rR9xDTZCdjDMX4wMFrEMjQs8sUxQslJusax5W8QDGbv2I8EoxtPO
+# YZM207Cmq4y4G9/JW4RkZpCGMZjzVH5C9MEpxhcFFKyMiJS/NL8yoT91ZWZqeSVn
+# jgFaUxdcxW12geXIc+mfIpYxb8IRbUyGQ9UYi7R/GXjKl711Fnpl+ebd2NTbTZX3
+# r6i123r1sDDicy0SL35EmgcvyvSuerLiDLOumFVOanSVtpVFu3lZx4ISRbQWthYI
+# d+AWzT1h+TLOhSdI+hJt/aixFW+yNp9qe3nQ4GlRjNdENiJ6eBv7JXyztBZScFc7
+# Gkownvjk1iYlk0xBx3x5SYs0cLAH/JksD85ydOUQpxLjQmPVKkRmHKsW9DPoxw9t
+# cwRM2xqtzJgH5qIGL9feqid97zE0oF2SIOS242E1haksyNu6hLMLzT5FRQYlbI53
+# Anhv8lJ4B9+cFmKNrdw9WHhSdHdMmn3Nz4yh5KZ+M+DnKLBIL74kAdo8yTD+tRgq
+# 5nJzXmy3Vc+szCrvxsMn8+DdU9BZnj421B+d9Hs2iEIgtkJOpO41J9LT7hHipYJd
+# jKTANTSnpOGgkZ+hcUEOJog1W+77qFLtFKFJXC6sDqJIqOPBMjYx8Ts+GVWs+dsn
+# 0BuIU1iT3/phrtDGhq3qZgPXzxyazAliobKe7A==
 # SIG # End signature block

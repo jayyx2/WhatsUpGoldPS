@@ -36,7 +36,7 @@
 
 .PARAMETER Provider
     Which provider to schedule. Required when Mode = 'Provider'.
-    Valid: any Setup-*-Discovery.ps1 provider listed in the ValidateSet.
+    Valid: any provider in DiscoveryProviderCatalog.ps1.
 
 .PARAMETER Action
     What the discovery script should do.
@@ -84,6 +84,11 @@
     When Mode = 'Runner', which providers to include.
     Example: -RunnerProviders Proxmox,HyperV
     Default: all providers.
+.PARAMETER ProviderTargets
+    Hashtable of provider names to targets for catalog providers without named runner parameters.
+.PARAMETER ProviderOptions
+    Nested hashtable of catalog-declared options for providers without named runner parameters,
+    usable in Provider or Runner mode.
 .PARAMETER AzureTarget
     Azure tenant ID for runner reporting or strict WUG push.
 .PARAMETER AzureSubscriptionFilter
@@ -274,11 +279,9 @@ param(
     [string]$Mode,
 
     [Parameter(ParameterSetName = 'Register')]
-    [ValidateSet('AWS', 'Azure', 'Bigleaf', 'Certificates', 'CiscoWLC', 'ConfigDrift', 'CUCM', 'Docker', 'F5', 'Fortinet', 'GCP', 'HyperV', 'Linux', 'LoadMaster', 'MSCluster', 'MSSQL', 'NetworkNeighbors', 'Nutanix', 'NvidiaSmi', 'OCI', 'Proxmox', 'Redfish', 'UniFi', 'VMware', 'WindowsAttributes', 'WindowsDiskIO')]
     [string]$Provider,
 
     [Parameter(ParameterSetName = 'Register')]
-    [ValidateSet('PushToWUG', 'ExportJSON', 'ExportCSV', 'Dashboard', 'DashboardAndPush', 'ShowTable', 'MetricsDashboard', 'TestCredential', 'ExportToWUG', 'Validate', 'PlanWUGDevices', 'MatchWUGDevices', 'ReconcileHealth', 'None')]
     [string]$Action = 'Dashboard',
 
     [Parameter(ParameterSetName = 'Register')]
@@ -324,8 +327,13 @@ param(
     [string]$WUGServer,
 
     [Parameter(ParameterSetName = 'Register')]
-    [ValidateSet('AWS', 'Azure', 'Bigleaf', 'Certificates', 'CiscoWLC', 'ConfigDrift', 'CUCM', 'Docker', 'F5', 'Fortinet', 'GCP', 'HyperV', 'Linux', 'LoadMaster', 'MSCluster', 'MSSQL', 'NetworkNeighbors', 'Nutanix', 'NvidiaSmi', 'OCI', 'Proxmox', 'Redfish', 'UniFi', 'VMware', 'WindowsAttributes', 'WindowsDiskIO')]
     [string[]]$RunnerProviders,
+
+    [Parameter(ParameterSetName = 'Register')]
+    [hashtable]$ProviderTargets,
+
+    [Parameter(ParameterSetName = 'Register')]
+    [hashtable]$ProviderOptions,
 
     [Parameter(ParameterSetName = 'Register')]
     [ValidatePattern('^[A-Za-z0-9._-]+$')]
@@ -685,33 +693,12 @@ $discoveryDir = $scriptDir
 $testDir      = Join-Path (Split-Path $scriptDir -Parent) 'test'
 $runnerScript = Join-Path $testDir 'Invoke-WUGDiscoveryRunner.ps1'
 
-$providerScripts = @{
-    AWS      = Join-Path $discoveryDir 'Setup-AWS-Discovery.ps1'
-    Azure    = Join-Path $discoveryDir 'Setup-Azure-Discovery.ps1'
-    Bigleaf  = Join-Path $discoveryDir 'Setup-Bigleaf-Discovery.ps1'
-    Certificates = Join-Path $discoveryDir 'Setup-Certificates-Discovery.ps1'
-    CiscoWLC = Join-Path $discoveryDir 'Setup-CiscoWLC-Discovery.ps1'
-    ConfigDrift = Join-Path $discoveryDir 'Setup-ConfigDrift-Discovery.ps1'
-    CUCM     = Join-Path $discoveryDir 'Setup-CUCM-Discovery.ps1'
-    Docker   = Join-Path $discoveryDir 'Setup-Docker-Discovery.ps1'
-    F5       = Join-Path $discoveryDir 'Setup-F5-Discovery.ps1'
-    Fortinet = Join-Path $discoveryDir 'Setup-Fortinet-Discovery.ps1'
-    GCP      = Join-Path $discoveryDir 'Setup-GCP-Discovery.ps1'
-    HyperV   = Join-Path $discoveryDir 'Setup-HyperV-Discovery.ps1'
-    Linux    = Join-Path $discoveryDir 'Setup-Linux-Discovery.ps1'
-    LoadMaster = Join-Path $discoveryDir 'Setup-LoadMaster-Discovery.ps1'
-    MSCluster = Join-Path $discoveryDir 'Setup-MSCluster-Discovery.ps1'
-    MSSQL    = Join-Path $discoveryDir 'Setup-MSSQL-Discovery.ps1'
-    NetworkNeighbors = Join-Path $discoveryDir 'Setup-NetworkNeighbors-Discovery.ps1'
-    Nutanix  = Join-Path $discoveryDir 'Setup-Nutanix-Discovery.ps1'
-    NvidiaSmi = Join-Path $discoveryDir 'Setup-NvidiaSmi-Discovery.ps1'
-    OCI      = Join-Path $discoveryDir 'Setup-OCI-Discovery.ps1'
-    Proxmox  = Join-Path $discoveryDir 'Setup-Proxmox-Discovery.ps1'
-    Redfish  = Join-Path $discoveryDir 'Setup-Redfish-Discovery.ps1'
-    UniFi    = Join-Path $discoveryDir 'Setup-UniFi-Discovery.ps1'
-    VMware   = Join-Path $discoveryDir 'Setup-VMware-Discovery.ps1'
-    WindowsAttributes = Join-Path $discoveryDir 'Setup-WindowsAttributes-Discovery.ps1'
-    WindowsDiskIO = Join-Path $discoveryDir 'Setup-WindowsDiskIO-Discovery.ps1'
+. (Join-Path $discoveryDir 'DiscoveryProviderCatalog.ps1')
+. (Join-Path $discoveryDir 'DiscoveryTaskArguments.ps1')
+$providerCatalog = Get-DiscoveryProviderCatalog
+$providerScripts = @{}
+foreach ($name in $providerCatalog.Keys) {
+    $providerScripts[$name] = Join-Path $discoveryDir $providerCatalog[$name].Script
 }
 
 # Restrict a directory's ACL to current user + SYSTEM + Administrators
@@ -751,7 +738,7 @@ if ($Show) {
         }
         else {
             foreach ($t in $tasks) {
-                $info = Get-ScheduledTaskInfo -TaskName $t.TaskName -TaskPath $t.TaskPath -ErrorAction SilentlyContinue
+                $info = Get-ScheduledTaskInfo -TaskName $t.TaskName -TaskPath $t.TaskPath -ErrorAction Stop
                 $lastRun = if ($info.LastRunTime -and $info.LastRunTime -ne [datetime]::MinValue) {
                     $info.LastRunTime.ToString('yyyy-MM-dd HH:mm')
                 } else { '(never)' }
@@ -759,13 +746,14 @@ if ($Show) {
                     $info.NextRunTime.ToString('yyyy-MM-dd HH:mm')
                 } else { '(none)' }
                 Write-Host "  $($t.TaskName)" -ForegroundColor White -NoNewline
-                Write-Host "  State=$($t.State)  Last=$lastRun  Next=$nextRun" -ForegroundColor Gray
+                $lastResult = if ($lastRun -eq '(never)') { '(not run)' } else {
+                    '0x{0:X8}' -f ([long]$info.LastTaskResult -band 0xFFFFFFFFL)
+                }
+                Write-Host "  State=$($t.State)  Last=$lastRun  Result=$lastResult  Next=$nextRun" -ForegroundColor Gray
             }
         }
     }
-    catch {
-        Write-Host '  No tasks found (folder may not exist yet).' -ForegroundColor Yellow
-    }
+    catch { Write-Error "Unable to list discovery scheduled tasks in '${TaskFolder}': $_" }
     Write-Host ''
     return
 }
@@ -848,13 +836,32 @@ if ($Mode -eq 'WUGAction') {
 # ============================================================================
 # region  Validation
 # ============================================================================
-if ($Action -in @('MetricsDashboard', 'TestCredential', 'ExportToWUG', 'Validate', 'PlanWUGDevices', 'MatchWUGDevices')) {
-    $valid = $Mode -eq 'Provider' -and (
-        ($Action -in @('MetricsDashboard', 'TestCredential') -and $Provider -eq 'Azure') -or
-        ($Action -eq 'ExportToWUG' -and $Provider -eq 'CiscoWLC') -or
-        ($Action -eq 'Validate' -and $Provider -in @('Linux', 'NvidiaSmi')) -or
-        ($Action -in @('PlanWUGDevices', 'MatchWUGDevices') -and $Provider -eq 'LoadMaster'))
-    if (-not $valid) { throw "Action '$Action' is not supported for the selected provider." }
+foreach ($name in @($Provider) + @($RunnerProviders)) {
+    if ($name -and -not $providerCatalog.Contains($name)) { throw "Unknown discovery provider '$name'." }
+}
+$runnerParameters = if (Test-Path -LiteralPath $runnerScript) {
+    @((Get-Command -Name $runnerScript -CommandType ExternalScript -ErrorAction Stop).Parameters.Keys)
+}
+elseif ($Mode -eq 'Runner') { throw "Runner script not found: $runnerScript" }
+else { @() }
+if ($ProviderTargets -and $Mode -ne 'Runner') {
+    throw 'ProviderTargets requires Runner mode; use Target for Provider mode.'
+}
+$inputProviders = if ($Mode -eq 'Provider') { @($Provider) } else { @($RunnerProviders) }
+Assert-DiscoveryProviderInputs -Catalog $providerCatalog -Providers $inputProviders -ProviderTargets $ProviderTargets `
+    -ProviderOptions $ProviderOptions -NamedParameters $runnerParameters
+if ($Mode -eq 'Provider' -and $Provider -and -not $providerCatalog[$Provider].BuiltIn -and
+    $Action -in @('PushToWUG', 'DashboardAndPush') -and -not $providerCatalog[$Provider].StrictProviderPush) {
+    throw "Provider '$Provider' requires explicit push support before scheduling action '$Action'."
+}
+$specialActions = @($providerCatalog.Values | ForEach-Object { $_.SpecialActions })
+if ($Action -notin (@('PushToWUG', 'ExportJSON', 'ExportCSV', 'Dashboard', 'DashboardAndPush', 'ShowTable', 'None') + $specialActions)) {
+    throw "Unknown discovery action '$Action'."
+}
+if ($Action -in $specialActions) {
+    if ($Mode -ne 'Provider' -or -not $Provider -or $Action -notin $providerCatalog[$Provider].SpecialActions) {
+        throw "Action '$Action' is not supported for the selected provider."
+    }
 }
 if ($Action -eq 'TestCredential') {
     if (-not $ApproveTemporaryCredentialTest -or @($Target).Count -ne 1 -or
@@ -901,7 +908,7 @@ if ($UsePowerShellCore) {
     }
 }
 if ($PSBoundParameters.ContainsKey('ApiPort') -and
-    ($Mode -ne 'Provider' -or $Provider -notin @('Docker', 'F5', 'Fortinet', 'LoadMaster', 'Nutanix', 'Proxmox', 'Redfish', 'UniFi', 'VMware'))) {
+    ($Mode -ne 'Provider' -or -not $Provider -or -not $providerCatalog[$Provider].Wizard.ApiPort)) {
     throw '-ApiPort requires a Provider with an API port.'
 }
 if ($PSBoundParameters.ContainsKey('ApiPort') -and $PSBoundParameters.ContainsKey('LoadMasterApiPort')) {
@@ -915,18 +922,16 @@ if ($PSBoundParameters.ContainsKey('AWSRegion') -and
     -not ($Mode -eq 'Runner' -and $RunnerProviders -contains 'AWS')) {
     throw '-AWSRegion requires AWS to be explicitly selected in Runner mode.'
 }
-if ($SnmpProfile -and $Mode -eq 'Provider' -and $Provider -notin @('CiscoWLC', 'CUCM', 'NetworkNeighbors')) {
-    throw '-SnmpProfile requires a Cisco WLC, CUCM or Network Neighbors provider.'
+if ($SnmpProfile -and $Mode -eq 'Provider' -and (-not $Provider -or -not $providerCatalog[$Provider].UsesSnmpProfile)) {
+    throw '-SnmpProfile requires a provider that supports SNMP profiles.'
 }
 if ($PSBoundParameters.ContainsKey('UniFiMaxDevicesPerSite') -and
     -not (($Mode -eq 'Provider' -and $Provider -eq 'UniFi') -or
         ($Mode -eq 'Runner' -and $RunnerProviders -contains 'UniFi'))) {
     throw '-UniFiMaxDevicesPerSite requires UniFi to be explicitly selected.'
 }
-$strictProviderPush = $Mode -eq 'Provider' -and $Provider -in @(
-    'AWS', 'Azure', 'Bigleaf', 'GCP', 'Linux', 'NetworkNeighbors', 'Nutanix',
-    'NvidiaSmi', 'OCI', 'Proxmox', 'Redfish', 'VMware', 'WindowsAttributes', 'WindowsDiskIO'
-) -and $Action -in @('PushToWUG', 'DashboardAndPush')
+$strictProviderPush = $Mode -eq 'Provider' -and $Provider -and $providerCatalog[$Provider].StrictProviderPush -and
+    $Action -in @('PushToWUG', 'DashboardAndPush')
 if ($Action -eq 'ReconcileHealth' -or $loadMasterWUGAction) {
     if ($Mode -ne 'Provider' -or $Provider -ne 'LoadMaster' -or $AuthMethod -ne 'Password' -or
         -not $Target -or -not $WUGRestCredentialId -or $Target.Count -ne @($WUGRestCredentialId).Count -or
@@ -1013,8 +1018,10 @@ if (($RequiredVpnTunnels -or $RequiredHaMembers -or $RequiredLicenseStatuses) -a
 }
 
 $configDriftOptions = @{}
-foreach ($entry in @(@('ConfigDriftProfile', 'Profile'), @('ConfigDriftCommand', 'Command'), @('ConfigDriftPolicyPack', 'PolicyPack'), @('ConfigDriftStorePath', 'StorePath'))) {
-    if ($PSBoundParameters.ContainsKey($entry[0])) { $configDriftOptions[$entry[0]] = @{ Name = $entry[1]; Value = (Get-Variable -Name $entry[0] -ValueOnly) } }
+foreach ($entry in @(Get-DiscoveryTuningOptionCatalog | Where-Object { $_.RunnerParameter -in @('ConfigDriftProfile', 'ConfigDriftCommand', 'ConfigDriftPolicyPack', 'ConfigDriftStorePath') })) {
+    if ($PSBoundParameters.ContainsKey($entry.RunnerParameter)) {
+        $configDriftOptions[$entry.RunnerParameter] = @{ Name = $entry.SetupParameter; Value = (Get-Variable -Name $entry.RunnerParameter -ValueOnly) }
+    }
 }
 if ($ConfigDriftFromWUGGroup -and (($Mode -eq 'Provider' -and $Target) -or
     ($Mode -eq 'Runner' -and $ConfigDriftTarget))) {
@@ -1041,13 +1048,11 @@ if ($ConfigDriftProfile -in @('linux', 'generic') -and -not $ConfigDriftCommand)
 }
 
 $certificateOptions = @{}
-foreach ($entry in @(@('CertificatesUseWUGDevices', 'UseWUGDevices'), @('CertificatesPorts', 'Ports'),
-    @('CertificatesConnectTimeoutMs', 'ConnectTimeoutMs'), @('CertificatesWarningDays', 'WarningDays'),
-    @('CertificatesCriticalDays', 'CriticalDays'), @('CertificatesAlertDays', 'AlertDays'))) {
-    if ($PSBoundParameters.ContainsKey($entry[0])) {
-        $value = Get-Variable -Name $entry[0] -ValueOnly
-        if ($entry[0] -eq 'CertificatesUseWUGDevices') { $value = [bool]$value }
-        $certificateOptions[$entry[0]] = @{ Name = $entry[1]; Value = $value }
+foreach ($entry in @(Get-DiscoveryTuningOptionCatalog | Where-Object { $_.Provider -eq 'Certificates' })) {
+    if ($PSBoundParameters.ContainsKey($entry.RunnerParameter)) {
+        $value = Get-Variable -Name $entry.RunnerParameter -ValueOnly
+        if ($entry.RunnerParameter -eq 'CertificatesUseWUGDevices') { $value = [bool]$value }
+        $certificateOptions[$entry.RunnerParameter] = @{ Name = $entry.SetupParameter; Value = $value }
     }
 }
 if ($certificateOptions.Count -and -not (($Mode -eq 'Provider' -and $Provider -eq 'Certificates') -or
@@ -1074,39 +1079,17 @@ if ($PSBoundParameters.ContainsKey('AWSUnitPrice') -or $PSBoundParameters.Contai
 }
 
 $providerTuningOptions = @{}
-foreach ($entry in @(@('NetworkNeighborsProtocols', 'Protocols', 'NetworkNeighbors'), @('NetworkNeighborsSnmpPort', 'SnmpPort', 'NetworkNeighbors'),
-    @('NetworkNeighborsUseSsh', 'UseSsh', 'NetworkNeighbors'), @('NetworkNeighborsSshCredentialName', 'SshCredentialName', 'NetworkNeighbors'),
-    @('RedfishNoDeepWalk', 'NoDeepWalk', 'Redfish'), @('RedfishWalkMaxResources', 'WalkMaxResources', 'Redfish'),
-    @('LinuxSshCredentialName', 'SshCredentialName', 'Linux'),
-    @('LinuxSshPort', 'SshPort', 'Linux'), @('LinuxTimeoutSeconds', 'TimeoutSeconds', 'Linux'),
-    @('LinuxDiskWarnPercent', 'DiskWarnPercent', 'Linux'), @('LinuxDiskFailPercent', 'DiskFailPercent', 'Linux'),
-    @('LinuxPatchWarnDays', 'PatchWarnDays', 'Linux'), @('LinuxPatchFailDays', 'PatchFailDays', 'Linux'),
-    @('LinuxAllowedPort', 'AllowedPort', 'Linux'),
-    @('AWSIncludeCostAndQuota', 'IncludeCostAndQuota', 'AWS'), @('AWSCostReportPath', 'CostReportPath', 'AWS'), @('AWSUnitPrice', 'UnitPrice', 'AWS'),
-    @('AzureIncludeCostAndQuota', 'IncludeCostAndQuota', 'Azure'), @('AzureQuotaLocation', 'QuotaLocation', 'Azure'),
-    @('AzureCostReportPath', 'CostReportPath', 'Azure'), @('AzureUnitPrice', 'UnitPrice', 'Azure'), @('AzureMetricsTimespan', 'MetricsTimespan', 'Azure'),
-    @('AzureMaxPerformanceMonitorsPerDevice', 'MaxPerformanceMonitorsPerDevice', 'Azure'),
-    @('ConfigDriftSshCredentialName', 'SshCredentialName', 'ConfigDrift'), @('ConfigDriftSshPort', 'SshPort', 'ConfigDrift'),
-    @('ConfigDriftTimeoutSeconds', 'TimeoutSeconds', 'ConfigDrift'), @('ConfigDriftIgnorePattern', 'IgnorePattern', 'ConfigDrift'),
-    @('ConfigDriftUseGolden', 'UseGolden', 'ConfigDrift'),
-    @('ConfigDriftFromWUGGroup', 'FromWUGGroup', 'ConfigDrift'),
-    @('ConfigDriftUpdateBaseline', 'UpdateBaseline', 'ConfigDrift'), @('ConfigDriftApproveBaseline', 'ApproveBaseline', 'ConfigDrift'),
-    @('MSClusterCounterClass', 'CounterClass', 'MSCluster'), @('MSClusterMaxPerfMonitorsPerNode', 'MaxPerfMonitorsPerNode', 'MSCluster'),
-    @('MSClusterIncludeClusterPerformanceCounters', 'IncludeClusterPerformanceCounters', 'MSCluster'),
-    @('MSSQLExcludeDatabase', 'ExcludeDatabase', 'MSSQL'), @('MSSQLExcludeInstance', 'ExcludeInstance', 'MSSQL'),
-    @('MSSQLIncludeCounter', 'IncludeCounter', 'MSSQL'), @('MSSQLIncludeInstanceCounter', 'IncludeInstanceCounter', 'MSSQL'),
-    @('WindowsAttributesIncludeAttribute', 'IncludeAttribute', 'WindowsAttributes'),
-    @('WindowsDiskIODiskType', 'DiskType', 'WindowsDiskIO'), @('WindowsDiskIOIncludeCounter', 'IncludeCounter', 'WindowsDiskIO'),
-    @('WindowsDiskIOExcludeInstance', 'ExcludeInstance', 'WindowsDiskIO'))) {
-    if ($PSBoundParameters.ContainsKey($entry[0])) {
-        if (-not (($Mode -eq 'Provider' -and $Provider -eq $entry[2]) -or
-            ($Mode -eq 'Runner' -and $RunnerProviders -contains $entry[2]))) {
-            throw "$($entry[0]) requires $($entry[2]) to be explicitly selected."
+foreach ($entry in @(Get-DiscoveryTuningOptionCatalog)) {
+    if ($configDriftOptions.ContainsKey($entry.RunnerParameter) -or $certificateOptions.ContainsKey($entry.RunnerParameter)) { continue }
+    if ($PSBoundParameters.ContainsKey($entry.RunnerParameter)) {
+        if (-not (($Mode -eq 'Provider' -and $Provider -eq $entry.Provider) -or
+            ($Mode -eq 'Runner' -and $RunnerProviders -contains $entry.Provider))) {
+            throw "$($entry.RunnerParameter) requires $($entry.Provider) to be explicitly selected."
         }
-        $value = Get-Variable -Name $entry[0] -ValueOnly
-        if ($entry[1] -eq 'UnitPrice') { $value = ConvertTo-DiscoveryCloudUnitPrice -UnitPrice $value }
-        if ($entry[0] -in @('NetworkNeighborsUseSsh', 'RedfishNoDeepWalk', 'AWSIncludeCostAndQuota', 'AzureIncludeCostAndQuota', 'ConfigDriftUseGolden', 'ConfigDriftUpdateBaseline', 'ConfigDriftApproveBaseline', 'MSClusterIncludeClusterPerformanceCounters')) { $value = [bool]$value }
-        $providerTuningOptions[$entry[0]] = @{ Name = $entry[1]; Value = $value; Provider = $entry[2] }
+        $value = Get-Variable -Name $entry.RunnerParameter -ValueOnly
+        if ($entry.SetupParameter -eq 'UnitPrice') { $value = ConvertTo-DiscoveryCloudUnitPrice -UnitPrice $value }
+        if ($entry.RunnerParameter -in @('NetworkNeighborsUseSsh', 'RedfishNoDeepWalk', 'AWSIncludeCostAndQuota', 'AzureIncludeCostAndQuota', 'ConfigDriftUseGolden', 'ConfigDriftUpdateBaseline', 'ConfigDriftApproveBaseline', 'MSClusterIncludeClusterPerformanceCounters')) { $value = [bool]$value }
+        $providerTuningOptions[$entry.RunnerParameter] = @{ Name = $entry.SetupParameter; Value = $value; Provider = $entry.Provider }
     }
 }
 
@@ -1124,8 +1107,8 @@ if ($PushToWUG -and $Mode -ne 'Runner') {
     return
 }
 if ($Mode -eq 'Runner' -and $PushToWUG) {
-    if (-not $RunnerProviders -or @($RunnerProviders | Where-Object { $_ -notin @('AWS', 'Azure', 'Bigleaf', 'Certificates', 'CiscoWLC', 'ConfigDrift', 'CUCM', 'Docker', 'F5', 'Fortinet', 'GCP', 'HyperV', 'Linux', 'LoadMaster', 'MSCluster', 'MSSQL', 'NetworkNeighbors', 'NvidiaSmi', 'Nutanix', 'Proxmox', 'Redfish', 'UniFi', 'VMware', 'WindowsAttributes', 'WindowsDiskIO') }).Count) {
-        Write-Error 'Runner WUG push requires explicitly selecting only AWS, Azure, Bigleaf, Certificates, CiscoWLC, ConfigDrift, CUCM, Docker, F5, Fortinet, GCP, HyperV, Linux, LoadMaster, MSCluster, MSSQL, NetworkNeighbors, NvidiaSmi, Nutanix, Proxmox, Redfish, UniFi, VMware, WindowsAttributes and/or WindowsDiskIO.'
+    if (-not $RunnerProviders -or @($RunnerProviders | Where-Object { -not $providerCatalog[$_].RunnerPush }).Count) {
+        Write-Error 'Runner WUG push requires explicitly selecting providers that support runner pushes.'
         return
     }
     if ($RunnerProviders -contains 'Proxmox' -and ($ProxmoxTarget -notmatch '^[A-Za-z0-9._-]+$' -or
@@ -1186,91 +1169,6 @@ if ($Mode -eq 'Provider') {
         Set-RestrictedDirectoryAcl -Path $logDir
     }
 
-    # Build script-level arguments (no powershell.exe flags)
-    # The script path is kept separate to avoid double-quote issues in -Command
-    $scriptArgs = ''
-
-    if ($Target) {
-        $targetStr = ($Target | ForEach-Object { "'" + $_.Replace("'", "''") + "'" }) -join ','
-        $scriptArgs += " -Target $targetStr"
-    }
-    if ($Action) {
-        $scriptArgs += " -Action $Action"
-    }
-    if ($loadMasterWUGAction -or $gcpWUGAction -or $azureWUGAction -or $proxmoxWUGAction) {
-        $scriptArgs += " -WUGRestCredentialId $($WUGRestCredentialId -join ',')"
-    }
-    if ($azureWUGAction) { $scriptArgs += ' -ConfirmSubscriptionVisibility' }
-    if ($PSBoundParameters.ContainsKey('ApiPort')) { $scriptArgs += " -ApiPort $ApiPort" }
-    elseif ($loadMasterWUGAction) { $scriptArgs += " -ApiPort $LoadMasterApiPort" }
-    if ($Provider -eq 'Proxmox' -and $ProxmoxPinnedCertificateSha256) {
-        $scriptArgs += " -PinnedCertificateSha256 '$ProxmoxPinnedCertificateSha256'"
-    }
-    if ($Provider -eq 'Azure' -and $AzureSubscriptionFilter) {
-        $scriptArgs += " -SubscriptionFilter '$($AzureSubscriptionFilter.Replace("'", "''"))'"
-    }
-    if ($Provider -eq 'OCI' -and $OCIRegion) {
-        $scriptArgs += " -Region '$($OCIRegion.Replace("'", "''"))'"
-    }
-    if ($Provider -eq 'UniFi' -and $PSBoundParameters.ContainsKey('UniFiMaxDevicesPerSite')) {
-        $scriptArgs += " -MaxDevicesPerSite $UniFiMaxDevicesPerSite"
-    }
-    if ($strictProviderPush) {
-        $scriptArgs += ' -RequireCompletePush'
-    }
-    if ($WUGServer) {
-        $scriptArgs += " -WUGServer '$($WUGServer.Replace("'", "''"))'"
-    }
-    if ($OutputPath) {
-        $scriptArgs += " -OutputPath '$($OutputPath.Replace("'", "''"))'"
-    }
-    if ($AuthMethod) {
-        if ($Provider -in @('CUCM', 'CiscoWLC', 'NetworkNeighbors')) {
-            # SNMP providers use -SnmpVersion instead of -AuthMethod
-            $snmpVer = switch ($AuthMethod) { 'SnmpV1' { 1 } 'SnmpV2' { 2 } 'SnmpV3' { 3 } default { throw 'Invalid SNMP authentication method.' } }
-            $scriptArgs += " -SnmpVersion $snmpVer"
-        }
-        else {
-            $scriptArgs += " -AuthMethod $AuthMethod"
-        }
-    }
-    if ($SnmpProfile) { $scriptArgs += " -SnmpProfile '$SnmpProfile'" }
-    if ($IncludeProtect) { $scriptArgs += ' -IncludeProtect' }
-    if ($UseSeparateProtectKey) { $scriptArgs += ' -UseSeparateProtectKey' }
-    if ($AllowApiKeyInMonitorLibrary) { $scriptArgs += ' -AllowApiKeyInMonitorLibrary' }
-    foreach ($name in @('RequiredVpnTunnels', 'RequiredHaMembers', 'RequiredLicenseStatuses')) {
-        $values = Get-Variable -Name $name -ValueOnly
-        if ($values) { $scriptArgs += " -$name $(($values | ForEach-Object { "'" + $_.Replace("'", "''") + "'" }) -join ',')" }
-    }
-    if ($Provider -eq 'ConfigDrift') {
-        foreach ($option in $configDriftOptions.Values) {
-            $quoted = @($option.Value | ForEach-Object { "'" + $_.Replace("'", "''") + "'" }) -join ','
-            $scriptArgs += " -$($option.Name) $quoted"
-        }
-    }
-    foreach ($option in $certificateOptions.Values) {
-        if ($option.Name -eq 'UseWUGDevices') {
-            if ($option.Value) { $scriptArgs += ' -UseWUGDevices' }
-        }
-        else { $scriptArgs += " -$($option.Name) $($option.Value -join ',')" }
-    }
-    foreach ($option in $providerTuningOptions.Values) {
-        if ($option.Name -in @('UseSsh', 'NoDeepWalk', 'IncludeCostAndQuota', 'UseGolden', 'UpdateBaseline', 'ApproveBaseline', 'IncludeClusterPerformanceCounters')) {
-            if ($option.Value) { $scriptArgs += " -$($option.Name)" }
-        }
-        elseif ($option.Name -eq 'UnitPrice') {
-            $pairs = @($option.Value.GetEnumerator() | ForEach-Object { "'$($_.Key)'=" + $_.Value.ToString('R', [Globalization.CultureInfo]::InvariantCulture) })
-            $scriptArgs += " -UnitPrice @{$($pairs -join ';')}"
-        }
-        else {
-            $quoted = @($option.Value | ForEach-Object { "'" + ([string]$_).Replace("'", "''") + "'" }) -join ','
-            $scriptArgs += " -$($option.Name) $quoted"
-        }
-    }
-    $scriptArgs += ' -NonInteractive'
-    # Legacy $psArgs kept for display purposes
-    $psArgs = "-NoProfile -NonInteractive -ExecutionPolicy $ExecutionPolicy -File `"$scriptPath`"$scriptArgs"
-
     if (-not $TaskName) {
         $TaskName = "DiscoverySync-$Provider"
     }
@@ -1316,7 +1214,7 @@ if ($Mode -eq 'Provider') {
                 }
             }
             if ($AuthMethod) {
-                if ($Provider -in @('CUCM', 'CiscoWLC', 'NetworkNeighbors')) {
+                if ($providerCatalog[$Provider].UsesSnmpProfile) {
                     $snmpVer = switch ($AuthMethod) { 'SnmpV1' { 1 } 'SnmpV2' { 2 } 'SnmpV3' { 3 } default { throw 'Invalid SNMP authentication method.' } }
                     $vaultArgs['SnmpVersion'] = $snmpVer
                 }
@@ -1325,7 +1223,7 @@ if ($Mode -eq 'Provider') {
                 }
             }
             if ($SnmpProfile) { $vaultArgs['SnmpProfile'] = $SnmpProfile }
-            if ($Provider -in @('CUCM', 'CiscoWLC', 'NetworkNeighbors')) {
+            if ($providerCatalog[$Provider].UsesSnmpProfile) {
                 $vaultArgs['CollectCredentialsOnly'] = $true
                 if ($Provider -eq 'CiscoWLC') { $vaultArgs['Community'] = '' }
             }
@@ -1353,71 +1251,7 @@ elseif ($Mode -eq 'Runner') {
         Set-RestrictedDirectoryAcl -Path $logDir
     }
 
-    # Build script-level arguments (no powershell.exe flags)
     $scriptPath = $runnerScript
-    $scriptArgs = ' -NonInteractive'
-
-    if ($RunnerProviders) {
-        foreach ($rp in $RunnerProviders) {
-            $scriptArgs += " -Run$rp 1"
-        }
-    }
-    foreach ($name in @('AWSRegion', 'AzureTarget', 'AzureSubscriptionFilter', 'CertificatesTarget', 'CiscoWLCTarget', 'ConfigDriftTarget', 'CUCMTarget', 'DockerTarget', 'F5Target', 'FortinetTarget', 'GCPTarget', 'HyperVTarget', 'LoadMasterTarget', 'NutanixTarget', 'OCITarget', 'OCIRegion', 'ProxmoxTarget', 'VMwareTarget', 'WindowsAttributesTarget', 'WindowsDiskIOTarget', 'LinuxTarget', 'MSClusterTarget', 'MSSQLTarget', 'NetworkNeighborsTarget', 'NvidiaSmiTarget', 'RedfishTarget', 'UniFiTarget', 'RequiredVpnTunnels', 'RequiredHaMembers', 'RequiredLicenseStatuses')) {
-        $targets = Get-Variable -Name $name -ValueOnly
-        if ($targets) {
-            $targetStr = ($targets | ForEach-Object { "'" + $_.Replace("'", "''") + "'" }) -join ','
-            $scriptArgs += " -$name $targetStr"
-        }
-    }
-    foreach ($name in $configDriftOptions.Keys) {
-        $quoted = @($configDriftOptions[$name].Value | ForEach-Object { "'" + $_.Replace("'", "''") + "'" }) -join ','
-        $scriptArgs += " -$name $quoted"
-    }
-    foreach ($name in $certificateOptions.Keys) {
-        $option = $certificateOptions[$name]
-        if ($name -eq 'CertificatesUseWUGDevices') {
-            if ($option.Value) { $scriptArgs += " -$name" }
-        }
-        else { $scriptArgs += " -$name $($option.Value -join ',')" }
-    }
-    foreach ($name in $providerTuningOptions.Keys) {
-        $option = $providerTuningOptions[$name]
-        if ($option.Name -in @('UseSsh', 'NoDeepWalk', 'IncludeCostAndQuota', 'UseGolden', 'UpdateBaseline', 'ApproveBaseline', 'IncludeClusterPerformanceCounters')) {
-            if ($option.Value) { $scriptArgs += " -$name" }
-        }
-        elseif ($option.Name -eq 'UnitPrice') {
-            $pairs = @($option.Value.GetEnumerator() | ForEach-Object { "'$($_.Key)'=" + $_.Value.ToString('R', [Globalization.CultureInfo]::InvariantCulture) })
-            $scriptArgs += " -$name @{$($pairs -join ';')}"
-        }
-        else {
-            $quoted = @($option.Value | ForEach-Object { "'" + ([string]$_).Replace("'", "''") + "'" }) -join ','
-            $scriptArgs += " -$name $quoted"
-        }
-    }
-    if ($PSBoundParameters.ContainsKey('DockerApiPort')) { $scriptArgs += " -DockerApiPort $DockerApiPort" }
-    if ($ProxmoxPinnedCertificateSha256) { $scriptArgs += " -ProxmoxPinnedCertificateSha256 '$ProxmoxPinnedCertificateSha256'" }
-    if ($ProxmoxWUGRestCredentialId) { $scriptArgs += " -ProxmoxWUGRestCredentialId $ProxmoxWUGRestCredentialId" }
-    foreach ($name in @('F5ApiPort', 'FortinetApiPort', 'LoadMasterApiPort', 'NutanixApiPort', 'ProxmoxApiPort', 'RedfishApiPort', 'UniFiApiPort', 'VMwareApiPort')) {
-        if ($PSBoundParameters.ContainsKey($name)) { $scriptArgs += " -$name $(Get-Variable -Name $name -ValueOnly)" }
-    }
-    if ($PSBoundParameters.ContainsKey('UniFiMaxDevicesPerSite')) { $scriptArgs += " -UniFiMaxDevicesPerSite $UniFiMaxDevicesPerSite" }
-    if ($LoadMasterAuthMethod) { $scriptArgs += " -LoadMasterAuthMethod $LoadMasterAuthMethod" }
-    if ($LoadMasterWUGRestCredentialId) { $scriptArgs += " -LoadMasterWUGRestCredentialId $LoadMasterWUGRestCredentialId" }
-    if ($GCPWUGRestCredentialId) { $scriptArgs += " -GCPWUGRestCredentialId $GCPWUGRestCredentialId" }
-    if ($AzureWUGRestCredentialId) { $scriptArgs += " -AzureWUGRestCredentialId $AzureWUGRestCredentialId" }
-    if ($Mode -eq 'Runner' -and $AzureConfirmSubscriptionVisibility) { $scriptArgs += ' -AzureConfirmSubscriptionVisibility' }
-    if ($SnmpProfile) { $scriptArgs += " -SnmpProfile '$SnmpProfile'" }
-    if ($IncludeProtect) { $scriptArgs += ' -IncludeProtect' }
-    if ($UseSeparateProtectKey) { $scriptArgs += ' -UseSeparateProtectKey' }
-    if ($PushToWUG) { $scriptArgs += ' -PushToWUG' }
-    if ($PushToWUG -and $AllowApiKeyInMonitorLibrary) { $scriptArgs += ' -AllowApiKeyInMonitorLibrary' }
-    if (($PushToWUG -or $ConfigDriftFromWUGGroup) -and $WUGServer) { $scriptArgs += " -WUGServer '$($WUGServer.Replace("'", "''"))'" }
-
-    if ($OutputPath) {
-        $scriptArgs += " -OutputPath '$($OutputPath.Replace("'", "''"))'"
-    }
-    # Legacy $psArgs kept for display purposes
-    $psArgs = "-NoProfile -NonInteractive -ExecutionPolicy $ExecutionPolicy -File `"$runnerScript`"$scriptArgs"
 
     if (-not $TaskName) {
         if ($RunnerProviders) {
@@ -1464,6 +1298,120 @@ if (-not (Test-Path -LiteralPath $scriptPath)) {
     Write-Error "Script not found at: $scriptPath -- task NOT registered."
     return
 }
+if ($Mode -eq 'Provider' -and $Provider -and -not $providerCatalog[$Provider].BuiltIn -and $strictProviderPush -and
+    -not (Get-Command -Name $scriptPath -CommandType ExternalScript -ErrorAction Stop).Parameters.ContainsKey('RequireCompletePush')) {
+    throw "Provider '$Provider' must accept RequireCompletePush before a strict push can be scheduled."
+}
+
+# Build a typed argument map before serialization.
+$runnerArguments = @{}
+if ($Mode -eq 'Provider' -and $Target) {
+    $scriptParameters = (Get-Command -Name $scriptPath -CommandType ExternalScript -ErrorAction Stop).Parameters
+    $targetParameter = if ($scriptParameters.ContainsKey('Target')) { $scriptParameters['Target'] }
+        else { $scriptParameters.Values | Where-Object { $_.Aliases -contains 'Target' } | Select-Object -First 1 }
+    if (-not $targetParameter) { throw "Provider '$Provider' does not accept a Target parameter." }
+    if ($targetParameter.ParameterType.IsArray) { $runnerArguments.Add('Target', @($Target)) }
+    elseif ($Target.Count -eq 1) { $runnerArguments.Add('Target', $Target[0]) }
+    else { throw "Provider '$Provider' requires a single target." }
+}
+if ($Mode -eq 'Provider' -and $Action) { $runnerArguments.Add('Action', $Action) }
+if ($Mode -eq 'Provider' -and $ProviderOptions -and $ProviderOptions.ContainsKey($Provider)) {
+    foreach ($entry in @(Get-DiscoveryTuningOptionCatalog | Where-Object { $_.Provider -eq $Provider })) {
+        if ($ProviderOptions[$Provider].Contains($entry.RunnerParameter)) {
+            $runnerArguments.Add($entry.SetupParameter, $ProviderOptions[$Provider][$entry.RunnerParameter])
+        }
+    }
+}
+if ($loadMasterWUGAction -or $gcpWUGAction -or $azureWUGAction -or $proxmoxWUGAction) {
+    if ($loadMasterWUGAction) { $runnerArguments.Add('WUGRestCredentialId', @($WUGRestCredentialId)) }
+    else { $runnerArguments.Add('WUGRestCredentialId', $WUGRestCredentialId[0]) }
+}
+if ($azureWUGAction) { $runnerArguments.Add('ConfirmSubscriptionVisibility', $true) }
+if ($Mode -eq 'Provider' -and $PSBoundParameters.ContainsKey('ApiPort')) { $runnerArguments.Add('ApiPort', $ApiPort) }
+elseif ($loadMasterWUGAction) { $runnerArguments.Add('ApiPort', $LoadMasterApiPort) }
+if ($Mode -eq 'Provider' -and $Provider -eq 'Proxmox' -and $ProxmoxPinnedCertificateSha256) {
+    $runnerArguments.Add('PinnedCertificateSha256', $ProxmoxPinnedCertificateSha256)
+}
+if ($Mode -eq 'Provider' -and $Provider -eq 'Azure' -and $AzureSubscriptionFilter) {
+    $runnerArguments.Add('SubscriptionFilter', $AzureSubscriptionFilter)
+}
+if ($Mode -eq 'Provider' -and $Provider -eq 'OCI' -and $OCIRegion) {
+    $runnerArguments.Add('Region', $OCIRegion)
+}
+if ($PSBoundParameters.ContainsKey('UniFiMaxDevicesPerSite')) {
+    $limitName = if ($Mode -eq 'Provider') { 'MaxDevicesPerSite' } else { 'UniFiMaxDevicesPerSite' }
+    $runnerArguments.Add($limitName, $UniFiMaxDevicesPerSite)
+}
+if ($strictProviderPush) { $runnerArguments.Add('RequireCompletePush', $true) }
+if ($OutputPath) { $runnerArguments.Add('OutputPath', $OutputPath) }
+if (($Mode -eq 'Provider' -or ($Mode -eq 'Runner' -and ($PushToWUG -or $ConfigDriftFromWUGGroup))) -and $WUGServer) {
+    $runnerArguments.Add('WUGServer', $WUGServer)
+}
+if ($Mode -eq 'Provider' -and $AuthMethod) {
+    if ($providerCatalog[$Provider].UsesSnmpProfile) {
+        $snmpVer = switch ($AuthMethod) { 'SnmpV1' { 1 } 'SnmpV2' { 2 } 'SnmpV3' { 3 } default { throw 'Invalid SNMP authentication method.' } }
+        $runnerArguments.Add('SnmpVersion', $snmpVer)
+    }
+    else {
+        $runnerArguments.Add('AuthMethod', $AuthMethod)
+    }
+}
+if ($SnmpProfile) { $runnerArguments.Add('SnmpProfile', $SnmpProfile) }
+if ($IncludeProtect) { $runnerArguments.Add('IncludeProtect', $true) }
+if ($UseSeparateProtectKey) { $runnerArguments.Add('UseSeparateProtectKey', $true) }
+if ($Mode -eq 'Provider' -and $Provider -eq 'Fortinet') {
+    foreach ($name in @('RequiredVpnTunnels', 'RequiredHaMembers', 'RequiredLicenseStatuses')) {
+        $values = Get-Variable -Name $name -ValueOnly
+        if ($values) { $runnerArguments.Add($name, @($values)) }
+    }
+}
+if ($AllowApiKeyInMonitorLibrary -and ($Mode -eq 'Provider' -or $PushToWUG)) { $runnerArguments.Add('AllowApiKeyInMonitorLibrary', $true) }
+if ($Mode -eq 'Runner' -and $PushToWUG) { $runnerArguments.Add('PushToWUG', $true) }
+if ($Mode -eq 'Runner' -and $RunnerProviders) {
+    $genericProviders = @()
+    foreach ($rp in $RunnerProviders) {
+        $toggle = $providerCatalog[$rp].RunnerToggle
+        if ($toggle -in $runnerParameters) { $runnerArguments.Add($toggle, $true) }
+        else { $genericProviders += $rp }
+    }
+    if ($genericProviders.Count) { $runnerArguments.Add('Providers', @($genericProviders)) }
+    foreach ($name in @('ProviderTargets', 'ProviderOptions')) {
+        $value = Get-Variable -Name $name -ValueOnly
+        if ($value) { $runnerArguments.Add($name, $value) }
+    }
+}
+if ($Mode -eq 'Runner') {
+    $targetParameters = @($providerCatalog.Values | ForEach-Object { $_.RunnerTarget } | Where-Object { $_ -and $_ -in $runnerParameters })
+    $targetParameters += @('AzureSubscriptionFilter', 'OCIRegion', 'RequiredVpnTunnels', 'RequiredHaMembers', 'RequiredLicenseStatuses')
+    foreach ($name in $targetParameters) {
+        $targets = Get-Variable -Name $name -ValueOnly
+        if ($targets) { $runnerArguments.Add($name, $targets) }
+    }
+    if ($PSBoundParameters.ContainsKey('DockerApiPort')) { $runnerArguments.Add('DockerApiPort', $DockerApiPort) }
+    if ($ProxmoxPinnedCertificateSha256) { $runnerArguments.Add('ProxmoxPinnedCertificateSha256', $ProxmoxPinnedCertificateSha256) }
+    if ($ProxmoxWUGRestCredentialId) { $runnerArguments.Add('ProxmoxWUGRestCredentialId', $ProxmoxWUGRestCredentialId) }
+    foreach ($name in @('F5ApiPort', 'FortinetApiPort', 'LoadMasterApiPort', 'NutanixApiPort', 'ProxmoxApiPort', 'RedfishApiPort', 'UniFiApiPort', 'VMwareApiPort')) {
+        if ($PSBoundParameters.ContainsKey($name)) { $runnerArguments.Add($name, (Get-Variable -Name $name -ValueOnly)) }
+    }
+    if ($LoadMasterAuthMethod) { $runnerArguments.Add('LoadMasterAuthMethod', $LoadMasterAuthMethod) }
+    if ($LoadMasterWUGRestCredentialId) { $runnerArguments.Add('LoadMasterWUGRestCredentialId', $LoadMasterWUGRestCredentialId) }
+    if ($GCPWUGRestCredentialId) { $runnerArguments.Add('GCPWUGRestCredentialId', $GCPWUGRestCredentialId) }
+    if ($AzureWUGRestCredentialId) { $runnerArguments.Add('AzureWUGRestCredentialId', $AzureWUGRestCredentialId) }
+    if ($AzureConfirmSubscriptionVisibility) { $runnerArguments.Add('AzureConfirmSubscriptionVisibility', $true) }
+}
+foreach ($options in @($configDriftOptions, $certificateOptions, $providerTuningOptions)) {
+    foreach ($name in $options.Keys) {
+        $option = $options[$name]
+        $parameterName = if ($Mode -eq 'Provider') { $option.Name } else { $name }
+        $value = $option.Value
+        if ($value -is [System.Management.Automation.SwitchParameter]) { $value = [bool]$value }
+        $runnerArguments.Add($parameterName, $value)
+    }
+}
+$runnerArguments.Add('NonInteractive', $true)
+$runnerScriptArgs = ConvertTo-DiscoveryTaskArguments -Arguments $runnerArguments
+$argumentNames = @((ConvertFrom-DiscoveryTaskArguments -ScriptArgs $runnerScriptArgs -Script $scriptPath).Keys | Sort-Object) -join ', '
+
 
 # Build the full command as a proper multi-line script, then encode as Base64
 # for -EncodedCommand. This avoids ALL quoting issues with Task Scheduler.
@@ -1478,6 +1426,8 @@ if (-not (Test-Path -LiteralPath $scriptPath)) {
 $escapedLogDir = $logDir.Replace("'", "''")
 $escapedTaskName = $TaskName.Replace("'", "''")
 $escapedScriptPath = $scriptPath.Replace("'", "''")
+$escapedArgumentHelper = (Join-Path $discoveryDir 'DiscoveryTaskArguments.ps1').Replace("'", "''")
+$encodedScriptArgs = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($runnerScriptArgs))
 $fullCommand = @"
 `$ErrorActionPreference = 'Continue'
 `$logDir  = '$escapedLogDir'
@@ -1518,7 +1468,9 @@ Write-Host ''
 try {
     `$script:discoveryTaskErrorCount = 0
     `$global:LASTEXITCODE = 0
-    & '$escapedScriptPath'$scriptArgs 2>&1 | ForEach-Object {
+    . '$escapedArgumentHelper'
+    `$taskArguments = ConvertFrom-DiscoveryTaskArguments -ScriptArgs ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('$encodedScriptArgs'))) -Script '$escapedScriptPath'
+    Invoke-DiscoveryTaskScript -Script '$escapedScriptPath' -Arguments `$taskArguments 2>&1 | ForEach-Object {
         if (`$_ -is [System.Management.Automation.ErrorRecord]) {
             `$script:discoveryTaskErrorCount++
             Write-Error -ErrorRecord `$_ -ErrorAction Continue
@@ -1558,129 +1510,6 @@ else {
         $wrapperArgs = "-NoProfile -NonInteractive -ExecutionPolicy $ExecutionPolicy -EncodedCommand $encodedCommand"
     }
     else {
-        # Build the ScriptArgs string for the task runner (key=value;key=value)
-        # Built directly from typed parameters to avoid quoting/parsing issues.
-        $runnerParts = [System.Collections.Generic.List[string]]::new()
-        if ($Mode -eq 'Provider' -and $Target) {
-            if (@($Target | Where-Object { $_ -match '[,;]' }).Count) {
-                $encodedValue = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes((ConvertTo-Json -InputObject @($Target) -Compress)))
-                $runnerParts.Add("Target:json64=$encodedValue")
-            }
-            else { $runnerParts.Add("Target=$($Target -join ',')") }
-        }
-        if ($Mode -eq 'Provider' -and $Action) { $runnerParts.Add("Action=$Action") }
-        if ($loadMasterWUGAction -or $gcpWUGAction -or $azureWUGAction -or $proxmoxWUGAction) {
-            $runnerParts.Add("WUGRestCredentialId=$($WUGRestCredentialId -join ',')")
-        }
-        if ($azureWUGAction) { $runnerParts.Add('ConfirmSubscriptionVisibility=true') }
-        if ($Mode -eq 'Provider' -and $PSBoundParameters.ContainsKey('ApiPort')) { $runnerParts.Add("ApiPort=$ApiPort") }
-        elseif ($loadMasterWUGAction) { $runnerParts.Add("ApiPort=$LoadMasterApiPort") }
-        if ($Mode -eq 'Provider' -and $Provider -eq 'Proxmox' -and $ProxmoxPinnedCertificateSha256) {
-            $runnerParts.Add("PinnedCertificateSha256=$ProxmoxPinnedCertificateSha256")
-        }
-        if ($Mode -eq 'Provider' -and $Provider -eq 'Azure' -and $AzureSubscriptionFilter) {
-            $json = ConvertTo-Json -InputObject $AzureSubscriptionFilter -Compress
-            $encodedValue = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($json))
-            $runnerParts.Add("SubscriptionFilter:json64=$encodedValue")
-        }
-        if ($Mode -eq 'Provider' -and $Provider -eq 'OCI' -and $OCIRegion) {
-            $json = ConvertTo-Json -InputObject $OCIRegion -Compress
-            $encodedValue = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($json))
-            $runnerParts.Add("Region:json64=$encodedValue")
-        }
-        if ($PSBoundParameters.ContainsKey('UniFiMaxDevicesPerSite')) {
-            $limitName = if ($Mode -eq 'Provider') { 'MaxDevicesPerSite' } else { 'UniFiMaxDevicesPerSite' }
-            $runnerParts.Add("$limitName=$UniFiMaxDevicesPerSite")
-        }
-        if ($strictProviderPush) {
-            $runnerParts.Add('RequireCompletePush=true')
-        }
-        if ($OutputPath) {
-            $encodedValue = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes((ConvertTo-Json -InputObject $OutputPath -Compress)))
-            $runnerParts.Add("OutputPath:json64=$encodedValue")
-        }
-        if (($Mode -eq 'Provider' -or ($Mode -eq 'Runner' -and ($PushToWUG -or $ConfigDriftFromWUGGroup))) -and $WUGServer) {
-            if ($WUGServer -match '[,;]') {
-                $encodedValue = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes((ConvertTo-Json -InputObject $WUGServer -Compress)))
-                $runnerParts.Add("WUGServer:json64=$encodedValue")
-            }
-            else { $runnerParts.Add("WUGServer=$WUGServer") }
-        }
-        if ($Mode -eq 'Provider' -and $AuthMethod) {
-            if ($Provider -in @('CUCM', 'CiscoWLC', 'NetworkNeighbors')) {
-                $snmpVer = switch ($AuthMethod) { 'SnmpV1' { 1 } 'SnmpV2' { 2 } 'SnmpV3' { 3 } default { throw 'Invalid SNMP authentication method.' } }
-                $runnerParts.Add("SnmpVersion=$snmpVer")
-            }
-            else {
-                $runnerParts.Add("AuthMethod=$AuthMethod")
-            }
-        }
-        if ($SnmpProfile) { $runnerParts.Add("SnmpProfile=$SnmpProfile") }
-        if ($IncludeProtect) { $runnerParts.Add('IncludeProtect=true') }
-        if ($UseSeparateProtectKey) { $runnerParts.Add('UseSeparateProtectKey=true') }
-        if ($Mode -eq 'Provider' -and $Provider -eq 'Fortinet') {
-            foreach ($name in @('RequiredVpnTunnels', 'RequiredHaMembers', 'RequiredLicenseStatuses')) {
-                $values = Get-Variable -Name $name -ValueOnly
-                if ($values) { $runnerParts.Add("$name=$($values -join ',')") }
-            }
-        }
-        if ($AllowApiKeyInMonitorLibrary -and ($Mode -eq 'Provider' -or $PushToWUG)) { $runnerParts.Add('AllowApiKeyInMonitorLibrary=true') }
-        if ($Mode -eq 'Runner' -and $PushToWUG) { $runnerParts.Add('PushToWUG=true') }
-        if ($Mode -eq 'Runner' -and $RunnerProviders) {
-            foreach ($rp in $RunnerProviders) { $runnerParts.Add("Run$rp=true") }
-        }
-        if ($Mode -eq 'Runner') {
-            foreach ($name in @('AWSRegion', 'AzureTarget', 'AzureSubscriptionFilter', 'CertificatesTarget', 'CiscoWLCTarget', 'ConfigDriftTarget', 'CUCMTarget', 'DockerTarget', 'F5Target', 'FortinetTarget', 'GCPTarget', 'HyperVTarget', 'LoadMasterTarget', 'NutanixTarget', 'OCITarget', 'OCIRegion', 'ProxmoxTarget', 'VMwareTarget', 'WindowsAttributesTarget', 'WindowsDiskIOTarget', 'LinuxTarget', 'MSClusterTarget', 'MSSQLTarget', 'NetworkNeighborsTarget', 'NvidiaSmiTarget', 'RedfishTarget', 'UniFiTarget', 'RequiredVpnTunnels', 'RequiredHaMembers', 'RequiredLicenseStatuses')) {
-                $targets = Get-Variable -Name $name -ValueOnly
-                if ($targets) {
-                    if (@($targets | Where-Object { $_ -match '[,;]' }).Count) {
-                        $encodedValue = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes((ConvertTo-Json -InputObject $targets -Compress)))
-                        $runnerParts.Add("${name}:json64=$encodedValue")
-                    }
-                    else { $runnerParts.Add("$name=$($targets -join ',')") }
-                }
-            }
-            if ($PSBoundParameters.ContainsKey('DockerApiPort')) { $runnerParts.Add("DockerApiPort=$DockerApiPort") }
-            if ($ProxmoxPinnedCertificateSha256) { $runnerParts.Add("ProxmoxPinnedCertificateSha256=$ProxmoxPinnedCertificateSha256") }
-            if ($ProxmoxWUGRestCredentialId) { $runnerParts.Add("ProxmoxWUGRestCredentialId=$ProxmoxWUGRestCredentialId") }
-            foreach ($name in @('F5ApiPort', 'FortinetApiPort', 'LoadMasterApiPort', 'NutanixApiPort', 'ProxmoxApiPort', 'RedfishApiPort', 'UniFiApiPort', 'VMwareApiPort')) {
-                if ($PSBoundParameters.ContainsKey($name)) { $runnerParts.Add("$name=$(Get-Variable -Name $name -ValueOnly)") }
-            }
-            if ($LoadMasterAuthMethod) { $runnerParts.Add("LoadMasterAuthMethod=$LoadMasterAuthMethod") }
-            if ($LoadMasterWUGRestCredentialId) { $runnerParts.Add("LoadMasterWUGRestCredentialId=$LoadMasterWUGRestCredentialId") }
-            if ($GCPWUGRestCredentialId) { $runnerParts.Add("GCPWUGRestCredentialId=$GCPWUGRestCredentialId") }
-            if ($AzureWUGRestCredentialId) { $runnerParts.Add("AzureWUGRestCredentialId=$AzureWUGRestCredentialId") }
-            if ($AzureConfirmSubscriptionVisibility) { $runnerParts.Add('AzureConfirmSubscriptionVisibility=true') }
-        }
-        foreach ($name in $configDriftOptions.Keys) {
-            $option = $configDriftOptions[$name]
-            $parameterName = if ($Mode -eq 'Provider') { $option.Name } else { $name }
-            $value = if ($name -in @('ConfigDriftCommand', 'ConfigDriftPolicyPack')) { ,@($option.Value) } else { $option.Value }
-            $json = ConvertTo-Json -InputObject $value -Compress -Depth 3
-            $encodedValue = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($json))
-            $runnerParts.Add("${parameterName}:json64=$encodedValue")
-        }
-        foreach ($name in $certificateOptions.Keys) {
-            $option = $certificateOptions[$name]
-            $parameterName = if ($Mode -eq 'Provider') { $option.Name } else { $name }
-            $value = if ($name -eq 'CertificatesPorts') { ,@($option.Value) } else { $option.Value }
-            $json = ConvertTo-Json -InputObject $value -Compress -Depth 3
-            $encodedValue = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($json))
-            $runnerParts.Add("${parameterName}:json64=$encodedValue")
-        }
-        foreach ($name in $providerTuningOptions.Keys) {
-            $option = $providerTuningOptions[$name]
-            $parameterName = if ($Mode -eq 'Provider') { $option.Name } else { $name }
-            $value = if ($name -in @('NetworkNeighborsProtocols', 'LinuxAllowedPort', 'AzureQuotaLocation', 'ConfigDriftIgnorePattern',
-                'MSClusterCounterClass', 'MSSQLExcludeDatabase', 'MSSQLExcludeInstance', 'MSSQLIncludeCounter',
-                'MSSQLIncludeInstanceCounter', 'WindowsAttributesIncludeAttribute', 'WindowsDiskIOIncludeCounter', 'WindowsDiskIOExcludeInstance')) { ,@($option.Value) } else { $option.Value }
-            $json = ConvertTo-Json -InputObject $value -Compress -Depth 3
-            $encodedValue = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($json))
-            $runnerParts.Add("${parameterName}:json64=$encodedValue")
-        }
-        $runnerParts.Add("NonInteractive=true")
-        $runnerScriptArgs = $runnerParts -join ';'
-
         $vaultArg = if ($UseSystemVault) { ' -VaultScope LocalMachine' } else { ' -VaultScope CurrentUser' }
         $wrapperArgs = "-NoProfile -NonInteractive -ExecutionPolicy $ExecutionPolicy -File `"$taskRunner`" -Script `"$scriptPath`" -ScriptArgs `"$runnerScriptArgs`" -LogDir `"$logDir`" -TaskName `"$TaskName`"$vaultArg"
     }
@@ -1740,7 +1569,7 @@ Write-Host "   Task Name : $TaskName" -ForegroundColor White
 Write-Host "   Folder    : $TaskFolder" -ForegroundColor White
 Write-Host "   Trigger   : $TriggerType $(if ($TriggerType -eq 'Hourly') { "every ${RepeatIntervalMinutes}min" } else { "at $TimeOfDay" })" -ForegroundColor White
 Write-Host "   Script    : $scriptPath" -ForegroundColor White
-Write-Host "   Args     : $scriptArgs" -ForegroundColor White
+Write-Host "   Parameters: $argumentNames" -ForegroundColor White
 Write-Host "   Wrapper  : $(if ($wrapperArgs -match 'Invoke-DiscoveryTask') { 'Invoke-DiscoveryTask.ps1 (signed, -File)' } elseif ($wrapperArgs -match 'EncodedCommand') { '-EncodedCommand (legacy)' } else { 'direct' })" -ForegroundColor DarkGray
 Write-Host "   Output    : $OutputPath" -ForegroundColor White
 Write-Host "   Logs      : $logDir" -ForegroundColor White
@@ -1796,7 +1625,7 @@ if ($registered) {
     Write-Host ''
     Write-Host '  -- Verify these are correct before running --' -ForegroundColor DarkCyan
     Write-Host "  Script : $scriptPath" -ForegroundColor Gray
-    Write-Host "  Args   :$scriptArgs" -ForegroundColor Gray
+    Write-Host "  Parameters: $argumentNames" -ForegroundColor Gray
     Write-Host "  Run as : $(if ($UseSystemVault) { 'SYSTEM (LocalMachine vault)' } else { $currentUser })" -ForegroundColor $(if ($UseSystemVault) { 'Green' } else { 'Gray' })
     Write-Host ''
     Write-Host '  Each run writes a timestamped log to:' -ForegroundColor White
@@ -1821,109 +1650,21 @@ if ($registered) {
         Write-Host '  =================================================================' -ForegroundColor DarkCyan
         Write-Host ''
 
-        # Execute the SAME script directly so user sees all output live
-        $runArgs = @{}
+        $runArgs = ConvertFrom-DiscoveryTaskArguments -ScriptArgs $runnerScriptArgs -Script $scriptPath
         $previousVaultScope = $env:WUG_VAULT_SCOPE
         try {
             $env:WUG_VAULT_SCOPE = if ($UseSystemVault) { 'LocalMachine' } else { 'CurrentUser' }
-            if ($Mode -eq 'Provider') {
-                if ($Target) {
-                    # Azure/OCI accept a single string via alias; all others accept string[]
-                    $singleTargetProviders = @('Azure', 'OCI')
-                    $runArgs['Target'] = if ($singleTargetProviders -contains $Provider) { $Target[0] } else { $Target }
+            $script:discoveryRunNowErrors = 0
+            $global:LASTEXITCODE = 0
+            Invoke-DiscoveryTaskScript -Script $scriptPath -Arguments $runArgs 2>&1 | ForEach-Object {
+                if ($_ -is [System.Management.Automation.ErrorRecord]) {
+                    $script:discoveryRunNowErrors++
+                    Write-Error -ErrorRecord $_ -ErrorAction Continue
                 }
-                if ($Action)     { $runArgs['Action']     = $Action }
-                if ($loadMasterWUGAction -or $gcpWUGAction -or $azureWUGAction -or $proxmoxWUGAction) {
-                    $runArgs['WUGRestCredentialId'] = if ($gcpWUGAction -or $azureWUGAction -or $proxmoxWUGAction) { $WUGRestCredentialId[0] } else { $WUGRestCredentialId }
-                }
-                if ($azureWUGAction) { $runArgs['ConfirmSubscriptionVisibility'] = $true }
-                if ($PSBoundParameters.ContainsKey('ApiPort')) { $runArgs['ApiPort'] = $ApiPort }
-                elseif ($loadMasterWUGAction) { $runArgs['ApiPort'] = $LoadMasterApiPort }
-                if ($Provider -eq 'Proxmox' -and $ProxmoxPinnedCertificateSha256) { $runArgs['PinnedCertificateSha256'] = $ProxmoxPinnedCertificateSha256 }
-                if ($Provider -eq 'Azure' -and $AzureSubscriptionFilter) { $runArgs['SubscriptionFilter'] = $AzureSubscriptionFilter }
-                if ($Provider -eq 'OCI' -and $OCIRegion) { $runArgs['Region'] = $OCIRegion }
-                if ($Provider -eq 'UniFi' -and $PSBoundParameters.ContainsKey('UniFiMaxDevicesPerSite')) { $runArgs['MaxDevicesPerSite'] = $UniFiMaxDevicesPerSite }
-                if ($strictProviderPush) {
-                    $runArgs['RequireCompletePush'] = $true
-                }
-                if ($WUGServer)  { $runArgs['WUGServer']  = $WUGServer }
-                if ($IncludeProtect) { $runArgs['IncludeProtect'] = $true }
-                if ($UseSeparateProtectKey) { $runArgs['UseSeparateProtectKey'] = $true }
-                if ($Provider -eq 'ConfigDrift') {
-                    foreach ($option in $configDriftOptions.Values) { $runArgs[$option.Name] = $option.Value }
-                }
-                foreach ($option in $certificateOptions.Values) { $runArgs[$option.Name] = $option.Value }
-                foreach ($option in $providerTuningOptions.Values) { $runArgs[$option.Name] = $option.Value }
-                if ($AllowApiKeyInMonitorLibrary) { $runArgs['AllowApiKeyInMonitorLibrary'] = $true }
-                foreach ($name in @('RequiredVpnTunnels', 'RequiredHaMembers', 'RequiredLicenseStatuses')) {
-                    $values = Get-Variable -Name $name -ValueOnly
-                    if ($values) { $runArgs[$name] = $values }
-                }
-                if ($AuthMethod) {
-                    if ($Provider -in @('CUCM', 'CiscoWLC', 'NetworkNeighbors')) {
-                        $snmpVer = switch ($AuthMethod) { 'SnmpV1' { 1 } 'SnmpV2' { 2 } 'SnmpV3' { 3 } default { throw 'Invalid SNMP authentication method.' } }
-                        $runArgs['SnmpVersion'] = $snmpVer
-                    }
-                    else {
-                        $runArgs['AuthMethod'] = $AuthMethod
-                    }
-                }
-                if ($SnmpProfile) { $runArgs['SnmpProfile'] = $SnmpProfile }
-                $runArgs['OutputPath']     = $OutputPath
-                $runArgs['NonInteractive'] = $true
-                $script:discoveryRunNowErrors = 0
-                & $providerScripts[$Provider] @runArgs 2>&1 | ForEach-Object {
-                    if ($_ -is [System.Management.Automation.ErrorRecord]) {
-                        $script:discoveryRunNowErrors++
-                        Write-Error -ErrorRecord $_ -ErrorAction Continue
-                    }
-                    else { $_ }
-                }
-                if ($script:discoveryRunNowErrors) { throw 'Discovery emitted errors during -RunNow; see the transcript for details.' }
+                else { $_ }
             }
-            elseif ($Mode -eq 'Runner') {
-                $runArgs['NonInteractive'] = $true
-                if ($OutputPath) { $runArgs['OutputPath'] = $OutputPath }
-                if ($IncludeProtect) { $runArgs['IncludeProtect'] = $true }
-                if ($UseSeparateProtectKey) { $runArgs['UseSeparateProtectKey'] = $true }
-                if ($PushToWUG) { $runArgs['PushToWUG'] = $true }
-                if ($PushToWUG -and $AllowApiKeyInMonitorLibrary) { $runArgs['AllowApiKeyInMonitorLibrary'] = $true }
-                if (($PushToWUG -or $ConfigDriftFromWUGGroup) -and $WUGServer) { $runArgs['WUGServer'] = $WUGServer }
-                if ($RunnerProviders) {
-                    foreach ($rp in $RunnerProviders) {
-                        $runArgs["Run$rp"] = $true
-                    }
-                }
-                foreach ($name in @('AWSRegion', 'AzureTarget', 'AzureSubscriptionFilter', 'CertificatesTarget', 'CiscoWLCTarget', 'ConfigDriftTarget', 'CUCMTarget', 'DockerTarget', 'F5Target', 'FortinetTarget', 'GCPTarget', 'HyperVTarget', 'LoadMasterTarget', 'NutanixTarget', 'OCITarget', 'OCIRegion', 'ProxmoxTarget', 'VMwareTarget', 'WindowsAttributesTarget', 'WindowsDiskIOTarget', 'LinuxTarget', 'MSClusterTarget', 'MSSQLTarget', 'NetworkNeighborsTarget', 'NvidiaSmiTarget', 'RedfishTarget', 'UniFiTarget', 'RequiredVpnTunnels', 'RequiredHaMembers', 'RequiredLicenseStatuses')) {
-                    $targets = Get-Variable -Name $name -ValueOnly
-                    if ($targets) { $runArgs[$name] = $targets }
-                }
-                foreach ($name in $configDriftOptions.Keys) { $runArgs[$name] = $configDriftOptions[$name].Value }
-                foreach ($name in $certificateOptions.Keys) { $runArgs[$name] = $certificateOptions[$name].Value }
-                foreach ($name in $providerTuningOptions.Keys) { $runArgs[$name] = $providerTuningOptions[$name].Value }
-                if ($PSBoundParameters.ContainsKey('DockerApiPort')) { $runArgs.DockerApiPort = $DockerApiPort }
-                if ($ProxmoxPinnedCertificateSha256) { $runArgs.ProxmoxPinnedCertificateSha256 = $ProxmoxPinnedCertificateSha256 }
-                if ($ProxmoxWUGRestCredentialId) { $runArgs.ProxmoxWUGRestCredentialId = $ProxmoxWUGRestCredentialId }
-                foreach ($name in @('F5ApiPort', 'FortinetApiPort', 'LoadMasterApiPort', 'NutanixApiPort', 'ProxmoxApiPort', 'RedfishApiPort', 'UniFiApiPort', 'VMwareApiPort')) {
-                    if ($PSBoundParameters.ContainsKey($name)) { $runArgs[$name] = Get-Variable -Name $name -ValueOnly }
-                }
-                if ($PSBoundParameters.ContainsKey('UniFiMaxDevicesPerSite')) { $runArgs.UniFiMaxDevicesPerSite = $UniFiMaxDevicesPerSite }
-                if ($LoadMasterAuthMethod) { $runArgs.LoadMasterAuthMethod = $LoadMasterAuthMethod }
-                if ($LoadMasterWUGRestCredentialId) { $runArgs.LoadMasterWUGRestCredentialId = $LoadMasterWUGRestCredentialId }
-                if ($GCPWUGRestCredentialId) { $runArgs.GCPWUGRestCredentialId = $GCPWUGRestCredentialId }
-                if ($AzureWUGRestCredentialId) { $runArgs.AzureWUGRestCredentialId = $AzureWUGRestCredentialId }
-                if ($AzureConfirmSubscriptionVisibility) { $runArgs.AzureConfirmSubscriptionVisibility = $true }
-                if ($SnmpProfile) { $runArgs.SnmpProfile = $SnmpProfile }
-                $script:discoveryRunNowErrors = 0
-                & $runnerScript @runArgs 2>&1 | ForEach-Object {
-                    if ($_ -is [System.Management.Automation.ErrorRecord]) {
-                        $script:discoveryRunNowErrors++
-                        Write-Error -ErrorRecord $_ -ErrorAction Continue
-                    }
-                    else { $_ }
-                }
-                if ($script:discoveryRunNowErrors) { throw 'Discovery emitted errors during -RunNow; see the transcript for details.' }
-            }
+            if ($script:discoveryRunNowErrors) { throw 'Discovery emitted errors during -RunNow; see the transcript for details.' }
+            if ($LASTEXITCODE) { throw "Discovery failed during -RunNow with exit code $LASTEXITCODE; see the transcript for details." }
         }
         finally {
             $env:WUG_VAULT_SCOPE = $previousVaultScope
@@ -1959,8 +1700,8 @@ if ($registered) {
 # SIG # Begin signature block
 # MIImiAYJKoZIhvcNAQcCoIImeTCCJnUCAQExDzANBglghkgBZQMEAgEFADB5Bgor
 # BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCBaN8NGrOGCes3O
-# /RJbN7ozct2wAqg4HD1fzhKT5nZwE6CCH5owggWNMIIEdaADAgECAhAOmxiO+dAt
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCB3z2Oenu14fE9O
+# Ej9fezx07YO+wC3S2T/i3RW6GJoSpaCCH5owggWNMIIEdaADAgECAhAOmxiO+dAt
 # 5+/bUOIIQBhaMA0GCSqGSIb3DQEBDAUAMGUxCzAJBgNVBAYTAlVTMRUwEwYDVQQK
 # EwxEaWdpQ2VydCBJbmMxGTAXBgNVBAsTEHd3dy5kaWdpY2VydC5jb20xJDAiBgNV
 # BAMTG0RpZ2lDZXJ0IEFzc3VyZWQgSUQgUm9vdCBDQTAeFw0yMjA4MDEwMDAwMDBa
@@ -2133,34 +1874,34 @@ if ($registered) {
 # Z28gTGltaXRlZDErMCkGA1UEAxMiU2VjdGlnbyBQdWJsaWMgQ29kZSBTaWduaW5n
 # IENBIFIzNgIQB5zg5NEUf4XNOXPPdi036zANBglghkgBZQMEAgEFAKCBhDAYBgor
 # BgEEAYI3AgEMMQowCKACgAChAoAAMBkGCSqGSIb3DQEJAzEMBgorBgEEAYI3AgEE
-# MBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCCy
-# V7J8kAKWDnldovatgvI2wKfms1s1qCz0FtvwCPH9gzANBgkqhkiG9w0BAQEFAASC
-# AgAxj6/NBOMXyZUdTr4tY/EkYsO3aliqMeD38n4/mmop0kPcxAQCqHxGV7l9b5Hz
-# MLWJ8jHbPxVC6sXvzRqkBJ7BmukVmYtK+OVdcpBEpUYykZBuv2BtuLVXUgXETx2N
-# pL7S2AvAfSa/dq+hs99trWBEomlZcZ1q/VAGrAI09JimfnMOYAm/pMw9++7p4avf
-# UBt326dpmEXUNVuCc3qC4cVR5PAiU4/6LmdfIkum5/kPOdMdeZexbWQom1UQS9h4
-# X1uDmwOf9ohXu/f+/Yw3XLc//5RH0W3eHphtGmu9bPuou4W5yk/VOvE5Z+YYFtr3
-# i+22nvkXUWVKUFPXAc1epEyl/a3+BFUjC9KzIqRCRq0RMOVkKYjWOFWbw6lvwxK7
-# sWmireJ3ZAvTmq/Mz1zqxXw3Y/blJnz4vlEzl+2SRlOOyLmHEaMO68igkcW8FIFv
-# 1xEMVNjNi3+d+a1IoNni20DXbqomq/+Yia8FDC76BVk9vVKZNcyodtBQNilt9NYg
-# LsFUS+qp9GRqyLqxMeQbpvkFA+uxFKCWTt0OXZAFEyRU51Xz/EsCFShHY60Y+fuc
-# u0B75pA8u3RTwv6xfBzTmELMGJNGPnyX6yw5cAuNRhG8BQEXCdL/0x3JEAuaizwl
-# A6cCE/RJt0W/IzvoGpfI8rpwzvkOWwjECZ1Dg95cFAQRwKGCAyYwggMiBgkqhkiG
+# MBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCC5
+# 7FLf/4zCmryqmhtYm85JTQrj3QR9EEmStIxHEn+9LTANBgkqhkiG9w0BAQEFAASC
+# AgAaYA9jgK763T5Xc67DtlEZ0JweWQtD/9gXdRcoQrkFKzTpcURsHHA7rCN1pp5U
+# OcecqLKSjcGeDb+y/gySINjGz4K9zLZZQvfnyME9IITOqnYVNsO6no0ncFPaUEjn
+# aqG5u/jQnijNYZq2sPQr7gsLM1mnqW9kEGB22xoPTPBZnWUaJa7S67CHbVE9wECZ
+# U+VC1M/FlbxizfR49Up3bpxN5o+vYQS+OLG4ApJLR1hSA39B9prLYNnveiiXX3bW
+# AJ3aYbUPR/yyljHqPmHxRuwY8yHn2w8mmvmHl2CRcYl8ZvG9fpNGNkOGbDt6tI5E
+# 65ifPHb/+70qVMsS7DK0cYQLM3hl9wsSEpiCCHiw94vPkpdgKjqifvw50Avonve3
+# zUJNEwou10C4dq8i5guGJupjVIosSMmGObWq8g0nIn32kC4cR5YV+QX19A/lG2Bf
+# u2jdQcFgJ6RcRS9CzbaOII8lD2gJoxzOHmiLDZVKV/TG+jKTJIwmx0vXGDdK+bVz
+# tdxXaxGPQ/TtxsK0ksbSJhMxCOc3TShGXv0yVCmAQWGrTreV71NJ/FKjohgPq5SX
+# WpolVQssE+EA6mWz5nqA/BYlk7XXMD34oUdZ8wgxDuRYA1vtjS9tbjN3sjOcA6AE
+# MTFvVn0t4myJyQNZehQ0UmxzXsw9Y2aMuEeMJ0gcNbU/NKGCAyYwggMiBgkqhkiG
 # 9w0BCQYxggMTMIIDDwIBATB9MGkxCzAJBgNVBAYTAlVTMRcwFQYDVQQKEw5EaWdp
 # Q2VydCwgSW5jLjFBMD8GA1UEAxM4RGlnaUNlcnQgVHJ1c3RlZCBHNCBUaW1lU3Rh
 # bXBpbmcgUlNBNDA5NiBTSEEyNTYgMjAyNSBDQTECEAhP3DNPfkVO28MPj/mSGDUw
 # DQYJYIZIAWUDBAIBBQCgaTAYBgkqhkiG9w0BCQMxCwYJKoZIhvcNAQcBMBwGCSqG
-# SIb3DQEJBTEPFw0yNjEyMTExNjUyNTBaMC8GCSqGSIb3DQEJBDEiBCDzQDvxqI25
-# 4dmLgVu/JQ9u6mMGd/JF/IPT1Fu0vyaVBjANBgkqhkiG9w0BAQEFAASCAgCPzRv1
-# /s+xmWxFOI6ug70YkzBpJvr/JbstAIYxg8mL6hxTC13fZvBgY4i39ZLSurWIBuJT
-# WQ95MBr/sFbbA+aBDMbmlww2Scj+T1MYePxlSQABjgJmFwgLrTp7PdDfiw8euAAV
-# m93mfbvRBc5t56VRrDw5wKFqWYKnEjYvjw1WmpakFZ5jZ6gkw+LyHAKkvzVgN8QM
-# 1ndxNSv7W5HkKTnXH+GYGAgp2hoBP5bR7CiLLzLj35v38qspTJvRx0hFwK2fsU3y
-# icGztQht5fP7dowvtlyGwJS9aNmGqWaigLK596hdS1QonYCPd/+bWV+avID6lSDm
-# TLWpFItU7Z1errg0QHKGSLMZY/oDM4wMmIyV4bpnlE0OgnGj4X/0+mSnW2YJilfp
-# RSyhr8+xcI0DUM7FUxmxZbWfevX4Zpe9/33EI2gZJIYV3XB+sxXrDONXOUEekSdi
-# eazdpfzOGgW7H7kP+8IckYjaUITONlbayl2kJ7zQ0XNSXvPsGRhMKqUBi96fWK2a
-# 1L5/Ht+A6H7ktxGiTheIhS6xZUpJDDp7klEE4iSdB3+PwmbABhJiW2UhtYB3DAc2
-# 0/tr9Fklin8Z2YISqLCVt7LM6zPoDUzLemUAJ6YyDu2D5IxswyGEbtDFgw456FNp
-# ejfel51qmfZMt1RqZW/yfozpcQFWlAjGu4E9sA==
+# SIb3DQEJBTEPFw0yNjEyMTYwMDA4MTFaMC8GCSqGSIb3DQEJBDEiBCAUrzrgpJsk
+# DxOOt2DmUIWQZaJ7TbBqqyxPsqkYZhM7CTANBgkqhkiG9w0BAQEFAASCAgAeVbJm
+# TsTLAh7iYbWiMInfBGTCZNjsMAjNAjoGqwr5VKx8oruYTDjl3cOgy+izZoAWSlsm
+# pjRfyQUxxpPJbSfpycBxNJoNORuJptBNd+QDmQo07k7vn0hejKCt5Tig3br+Mmpq
+# VlBQ3NxWz8KUy3qsz6EUsRTiwNtXqViDOZ3LLYjSV5ktvtWycR0ZQ/PuJe4OXPi8
+# XIgXSdH6skeDNY38eMsGQp17hkBhGMZ0xLrM5OxnJQ2kjAK1bchvXPB8cRx/KwGR
+# 17M2aZUIB9EAjmddJ3LWJTF1TJpimvA8bynXZfbKCsTUZedWXnXTn4rHyMbTv8DW
+# dn4iXWPQbfzhgXWIt3yVUNdemv9pyCRAVd+IpxvlsekiLUJFRoEXgRIIwJH3lMHe
+# V/aZ/3kCDuaVsWiwQmUiGw4Y+k6oky+GdwdLwMHW7npwec8V8eemB9gNSzsL4xoG
+# bPjWz4Xq96QT/rE8f+xH0mmuO4/xjP5mmKNO2P9fIVnVIT1UiqFnwcc2XnidJO9l
+# 6Yoym/4o+XCV6q7qmsLv02cKW1Q8ytdEPvBbYXJ3fa4k0Q/z3cZzOfSfJCHzvKLh
+# Q4obwuwPae/J/IKx+joNM5gXo06iTyHbcKO/UD3QpRCdH9TAvUM2q8gufMHPe8tu
+# Ae7yVEJ1a+MwwFMg45R3CyMc1Hunnva+XyXRyQ==
 # SIG # End signature block

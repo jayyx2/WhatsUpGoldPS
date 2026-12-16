@@ -46,6 +46,26 @@ if (Test-Path -Path $discoveryPath) {
     }
 }
 
+$inventoryHelpers = Join-Path -Path $PSScriptRoot -ChildPath 'helpers\inventory\InventoryHelpers.ps1'
+if (Test-Path -LiteralPath $inventoryHelpers -PathType Leaf) {
+    . $inventoryHelpers
+}
+
+$inventoryAttributeSync = Join-Path -Path $PSScriptRoot -ChildPath 'helpers\inventory\InventoryAttributeSync.ps1'
+if (Test-Path -LiteralPath $inventoryAttributeSync -PathType Leaf) {
+    . $inventoryAttributeSync
+}
+
+$inventoryHistory = Join-Path -Path $PSScriptRoot -ChildPath 'helpers\inventory\InventoryHistory.ps1'
+if (Test-Path -LiteralPath $inventoryHistory -PathType Leaf) {
+    . $inventoryHistory
+}
+
+$inventoryScheduledRun = Join-Path -Path $PSScriptRoot -ChildPath 'helpers\inventory\Invoke-WUGInventoryScheduledRun.ps1'
+if (Test-Path -LiteralPath $inventoryScheduledRun -PathType Leaf) {
+    . $inventoryScheduledRun
+}
+
 Export-ModuleMember -Function Get-WUGProduct
 Export-ModuleMember -Function Add-WUGDeviceTemplate
 Export-ModuleMember -Function Add-WUGDeviceTemplates
@@ -140,6 +160,18 @@ Export-ModuleMember -Function Get-WUGPerformanceMonitor
 Export-ModuleMember -Function Set-WUGPerformanceMonitor
 Export-ModuleMember -Function Get-WUGDiscoveryProvider
 Export-ModuleMember -Function Start-WUGDiscoveryWizard
+Export-ModuleMember -Function ConvertFrom-WUGSnmpInventory
+Export-ModuleMember -Function Get-WUGSnmpInventory
+Export-ModuleMember -Function Get-WUGInventory
+Export-ModuleMember -Function New-WUGInventoryRecord
+Export-ModuleMember -Function Get-WUGInventoryReportData
+Export-ModuleMember -Function Export-WUGInventoryReports
+Export-ModuleMember -Function Sync-WUGInventoryAttributes
+Export-ModuleMember -Function Export-WUGInventorySnapshot
+Export-ModuleMember -Function Import-WUGInventorySnapshot
+Export-ModuleMember -Function Compare-WUGInventorySnapshots
+Export-ModuleMember -Function Export-WUGInventoryHistoryReport
+Export-ModuleMember -Function Invoke-WUGInventoryScheduledRun
 
 
 # SIG # Begin signature block

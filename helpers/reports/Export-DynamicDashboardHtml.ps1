@@ -19,6 +19,7 @@
           uses the first one found.
         - If no status-like field is found, up to 5 low-cardinality string fields
           (fewer than 10 unique values) are auto-detected and used as card groups.
+        A selected card in each group can be combined with selections from other groups.
 
         Column titles are auto-humanised from PascalCase (e.g. "IPAddress" becomes
         "IP Address"). A -StatusField can mark a column for automatic colour-coded
@@ -122,7 +123,7 @@
     }
 
     end {
-        # Disable strict mode inside this function — the dynamic object
+        # Disable strict mode inside this function -- the dynamic object
         # manipulation (property enumeration, cardinality checks, JSON
         # building) uses .Count on variables that may be single objects
         # rather than arrays. Callers with Set-StrictMode -Version Latest
@@ -165,11 +166,11 @@
                         $flat[$prop.Name] = ''
                     }
                     elseif ($items[0] -is [string] -or $items[0] -is [ValueType]) {
-                        # Array of simple values — join with comma
+                        # Array of simple values -- join with comma
                         $flat[$prop.Name] = ($items | ForEach-Object { "$_" }) -join ', '
                     }
                     else {
-                        # Array of objects — pick a display name or flatten each
+                        # Array of objects -- pick a display name or flatten each
                         $parts = @()
                         foreach ($obj in $items) {
                             $props = @($obj.PSObject.Properties)
@@ -202,7 +203,7 @@
                     }
                 }
                 elseif ($val.PSObject.Properties.Count -gt 0 -and $val -isnot [string] -and $val -isnot [ValueType] -and $val -isnot [datetime]) {
-                    # Single nested object — flatten to key=value
+                    # Single nested object -- flatten to key=value
                     $kvPairs = @()
                     foreach ($p in ($val.PSObject.Properties | Select-Object -First 5)) {
                         $pv = $p.Value
@@ -337,7 +338,7 @@
             $cardGroups += @{ groupLabel = $label; cards = $cards }
         }
         if ($cardGroups.Count -eq 0) {
-            # No card fields at all — just show a Total card
+            # No card fields at all -- just show a Total card
             $cardGroups += @{ groupLabel = 'Summary'; cards = @(@{ label = 'Total'; filterField = '__total__' }) }
         }
 

@@ -491,13 +491,13 @@ switch ($currentChoice) {
         # One library read: per-name search returns device assignments, which never match by name.
         $existingActiveNames = @{}
         try {
-            $activeLibrary = Get-WUGMonitorLibraryMap -Type active
+            $activeLibrary = Get-WUGMonitorLibraryMap -Type active -RejectDuplicateNames
             foreach ($actName in @($uniqueActiveMonitors.Keys)) {
                 if ($activeLibrary.ContainsKey($actName)) { $existingActiveNames[$actName] = [int]$activeLibrary[$actName] }
             }
         }
         catch {
-            Write-Warning "    Could not read the active monitor library: $($_.Exception.Message). Monitors may be created again."
+            throw "Could not read the active monitor library; active monitors were not created: $($_.Exception.Message)"
         }
 
         $toCreateActive = @($uniqueActiveMonitors.Keys | Where-Object { -not $existingActiveNames.ContainsKey($_) })
@@ -805,8 +805,8 @@ Write-Host "Re-run anytime to discover new GCP resources." -ForegroundColor Cyan
 # SIG # Begin signature block
 # MIImiAYJKoZIhvcNAQcCoIImeTCCJnUCAQExDzANBglghkgBZQMEAgEFADB5Bgor
 # BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCCwt79N2sUyUFtC
-# uHfzc6alOLrY+CO0xAcdz52MCYH+mKCCH5owggWNMIIEdaADAgECAhAOmxiO+dAt
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCA/tm/AoJYqRKq+
+# 1k8QmQKKscRM6XkUPJqAcmdVWFUaEqCCH5owggWNMIIEdaADAgECAhAOmxiO+dAt
 # 5+/bUOIIQBhaMA0GCSqGSIb3DQEBDAUAMGUxCzAJBgNVBAYTAlVTMRUwEwYDVQQK
 # EwxEaWdpQ2VydCBJbmMxGTAXBgNVBAsTEHd3dy5kaWdpY2VydC5jb20xJDAiBgNV
 # BAMTG0RpZ2lDZXJ0IEFzc3VyZWQgSUQgUm9vdCBDQTAeFw0yMjA4MDEwMDAwMDBa
@@ -979,34 +979,34 @@ Write-Host "Re-run anytime to discover new GCP resources." -ForegroundColor Cyan
 # Z28gTGltaXRlZDErMCkGA1UEAxMiU2VjdGlnbyBQdWJsaWMgQ29kZSBTaWduaW5n
 # IENBIFIzNgIQB5zg5NEUf4XNOXPPdi036zANBglghkgBZQMEAgEFAKCBhDAYBgor
 # BgEEAYI3AgEMMQowCKACgAChAoAAMBkGCSqGSIb3DQEJAzEMBgorBgEEAYI3AgEE
-# MBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCDZ
-# vUcNfnc4M1yq7/Z5tBPIzsJpeIQ22ywvMf5JNmHYsDANBgkqhkiG9w0BAQEFAASC
-# AgBFM+OnKnqm+rdFVHZxyUPJL/XhJ77d0aEmDR4o6Uzeer793lLf119AGJarrhpH
-# KIP8y7wnlSJ3n9upLk+6iGOm4VF9/YdgLFBpQ7FB/NOGo9CEDO4egOR961tV4j5D
-# UmLdgqFbt4GIVk/0oC4tPoAuusoqhT3nC6MpgLNit42QDD8EDhZoExzf83AfcjXc
-# DVAR8Bf/D5pfab5CSvuzTlYpP+fE4iAx9Mrzi3ROHajAXCSPeBNfPwZ1ARdw95Me
-# z+ly7XRGxVvCx3uuj+ZF/WCf08Hs08ytOF565sXnuFWNWlF4FXn41WxAXt5MspQ2
-# X3iv1nbdHI1U3lLfHfytYoLvrjxHpV9yJus71mJu29tbzcxbRc88jBmT7s2AC2do
-# 8J+Rb0Vtt0UcSg6q9q55Pv4Cf2V3ZVJ4wkcRQgKUrCqFG8865xyeNg++w64B3fP1
-# Wvts2346eJN1eGJkQFWW+cODPdGPUlK+lepRTpuyN+AF7P/O1Fs4qSDbI89Hpdk2
-# jtx0bc4zArstvrrSCpHw1/YEvlesMoim4tVyfnLI973vScxChWmzVrrudx3G9KUT
-# HenZDWbcEdRlKmXOJp8gEHdrp48e3A5q3kxlOd3tQuWo4ZD6muXcNKJyF73kMbE1
-# KptfyKx9V+44PsISY5mrjIUWemilkW9fXvRP5jGRm8QYSaGCAyYwggMiBgkqhkiG
+# MBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCAY
+# Syz6PfpX0TzrMyV/HehLDpMaLhKaH7e0lK2qF+QuwzANBgkqhkiG9w0BAQEFAASC
+# AgBBLcfFy7Afv7f1BawASZXN4zPq5IQhH83MTUL3mF+jQ+jShFrIgSVGXXUOJ2BF
+# ylgFTTa/lAxF9SjJHo72KXA4bNHIrch51ge/mhGh72zorkxXagNJwqiWS8pP4Oyv
+# x9zYnOoebQJJmbNE+n7YB3Bh79DAgQyn6p30M4zuFB2gDuNr5tDbtbpk1HeQe7Rm
+# SA1rpuUpvkojG3Vbenu64c3xfkR30iVPlYfHg/b2pfSgs+MQHU125ZPe5xeNtPcW
+# GA64+t8kWwuLGNZjrhqPnQ5K86Y3zyDy4+Nkk51FtjJmNlLB+k7XGe/Nx7MRoXdO
+# pHGq/7jjsiK7GfykS7pyogcesiEd7KwM2blnwnUNbXdKw/h2BlVcyQqXSjBderNd
+# 1VdGL4nQVBU1wr43F9TP6mwKYdy7UysJikTEIETiDi0QghDsdk0PQ8P+4qzSGpKp
+# asJQJRXpqtcGy+PivBz/J+vnD/EL22CGTAHwSf6ycOrjaIDA1JFm6KTZrbdXB695
+# ghh2ZYCjNuB0BqlDA/+RM+eagqHl0ldUiYB+YzhIo+YW1ea8PuoR2zs9EOYVQ7b/
+# yOH0fWLzSoIhKArWLnTridB639GtOvWZXI6eNHu7+eZPGffKWy1Y4xDsVLu1SDHc
+# v2KyjBWBML4FwSMXNETLeRLO+1kwpclEmxK72hyumlmlIaGCAyYwggMiBgkqhkiG
 # 9w0BCQYxggMTMIIDDwIBATB9MGkxCzAJBgNVBAYTAlVTMRcwFQYDVQQKEw5EaWdp
 # Q2VydCwgSW5jLjFBMD8GA1UEAxM4RGlnaUNlcnQgVHJ1c3RlZCBHNCBUaW1lU3Rh
 # bXBpbmcgUlNBNDA5NiBTSEEyNTYgMjAyNSBDQTECEAhP3DNPfkVO28MPj/mSGDUw
 # DQYJYIZIAWUDBAIBBQCgaTAYBgkqhkiG9w0BCQMxCwYJKoZIhvcNAQcBMBwGCSqG
-# SIb3DQEJBTEPFw0yNjEyMjIxNDQyMzJaMC8GCSqGSIb3DQEJBDEiBCCC5u3HRCIG
-# EGJ3xA5u6I3EkHzIHvCrtErLtdkF6SCz3DANBgkqhkiG9w0BAQEFAASCAgCpxx1w
-# Mc/kzsTkjGZBu4byPtkgpRxp9D08RsEDCZ8KXsOJOBh4/P4qqGnOOXupMoDUZzeD
-# UySF6ZBQMsYqVpS+1+w5tOdmea7dpYJ3kMU4sH1gcPuY+gf916t8TZFZ3JIo+0dp
-# OsAboy0xsIqnvx8+jx6LSBkUH4Ys3vSjj6X1vtCQL3RpGBYCxUJdZnXyjOqIJ+Vv
-# 1PF3uMOOD+AXoPBLp1DeA2a6yVFlrS0ab98PX8ygdwr3A6dnPvjx+Qpxso+z0nY+
-# 0DnM1hc10stuW9yAS3QLvDfGRMu2GAAVDetMY4YKRPU7KHAom6ujhNSLvMp9gvzu
-# aNqCgBmZdzkyJ+S82FT3t//OtVTVnCmXicm9X9/TSywhEW9DFWgDurqD82Fm6vhw
-# +oF/dyaizurgMofD8I6OFXiEtrQfaWOaR1Ju3qdQ2kaRxdg+rtF2KbcTe6Y3MVHM
-# 9LhvrQeNb2PI55lsJuEaptfrCjZo9hTkGX8vDK7xWtS7+ClHm+WTCTkJxEPjLLGA
-# orOUuxH4C10z6frtWyEII6oyy8BZVn2/m8JTXreeomAq7fdX468GKGH89nxlYrQh
-# +nESIoB/ugwqRPxNn9lL41U1jmYNNhKH/DeGse7WrhDMP6TVg5Twx/3pMFVnJ+6+
-# nWZtLeyB4h4zNrvj08ZNJ+ogAxwKWZE4SAKb3Q==
+# SIb3DQEJBTEPFw0yNjEyMjIxODI5MjlaMC8GCSqGSIb3DQEJBDEiBCAmZdq2mf1g
+# YOGJ1aT1iMuz9ds7hKRsWFBeFlRUQlQE1TANBgkqhkiG9w0BAQEFAASCAgAvJQxF
+# NsS6HV7ZkHbINhIjsh7Wu4Q6Frhz1Mq3NZf412j89HpNggSzccKgXcjb/+jm7GiN
+# r5JH4/xbkuymNV4xgbvOHL+ExPWOQSTHvySgDZGJsglV2ZN1sY2JbnJMps/XRGz7
+# dt59pjXT6jLdrzj/ZXLs2NqstDfC4I9yLb+kXIiecNqpFam14tsvMS8+O+fHAS/6
+# exmCxVzrDW5+U3c8RWl8j8nPnFmIA/NUBmnc74GHCNt1oG0I1E85sgcOf08L+2kZ
+# rNCIbCzKXauYIFgQaq/3iAiC0SKeNwnTv2HvCRk6PcX3o1K3kcpMmSX4rmZk9Nyg
+# pn/IDy4iUWrO9qpvzXy8JNqqGZJUQiUVw5E6uGKubNbQKdpbl4Ezlv9gWoiKBAhb
+# 8VyKwlypMKftzHRV3/smRiqQK0NkdtA8OU8tWQbdT9SmgMtb0AC13pgSPTMzqHrx
+# EzJM4rhbMvY0FY+jx3xRpmynD+BLsqzJKv20MCSoSxMERAIh4e5Cvvs9Rd9XvIkR
+# KQmR+JYG/aDbeZzLzBXnulieReqMcsIjupRBc65x5Q8Kb/jlrURILryjNpaePiNe
+# Gkfb5D3/6a41kwFurzKllSF5avqaYUPaTnTd3hxyasaBxh/OjNexXsRruqQtZBWB
+# sPGdGOvYw2T1dqQlTwQ4GXgeK0TduHCsYxWx7w==
 # SIG # End signature block

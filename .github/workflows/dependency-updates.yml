@@ -1,0 +1,148 @@
+﻿name: Bundled dependency updates
+
+on:
+  schedule:
+    - cron: '23 9 * * 1'
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - '.github/scripts/Update-BundledDependencies.ps1'
+      - '.github/workflows/dependency-updates.yml'
+      - 'helpers/test/Invoke-WUGBundledDependencyTest.ps1'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bundled-dependency-updates
+  cancel-in-progress: false
+
+jobs:
+  update:
+    if: github.event_name != 'pull_request'
+    runs-on: windows-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+      pull-requests: write
+    defaults:
+      run:
+        shell: powershell
+    steps:
+      - name: Preserve Windows line endings for signed scripts
+        run: git config --global core.autocrlf true
+
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check for an existing update pull request
+        id: existing
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          $json = & gh pr list --repo $env:GH_REPO --head 'automation/bundled-dependency-updates' --state open --json number
+          if ($LASTEXITCODE -ne 0) { throw 'Could not check for an existing dependency update pull request.' }
+          $pullRequests = $json | ConvertFrom-Json
+          $open = @($pullRequests).Count -gt 0
+          "open=$open" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          if ($open) { Write-Output 'An update pull request is already open; leaving its branch unchanged.' }
+
+      - name: Prepare updated prebuilds
+        id: update
+        if: steps.existing.outputs.open != 'true'
+        run: |
+          & .\.github\scripts\Update-BundledDependencies.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $changed = @(git status --porcelain)
+          if ($LASTEXITCODE -ne 0) { throw 'Could not inspect changes.' }
+          "changed=$($changed.Count -gt 0)" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+
+      - name: Test updated bundles on Windows PowerShell
+        if: steps.update.outputs.changed == 'true'
+        run: .\helpers\test\Invoke-WUGBundledDependencyTest.ps1
+
+      - name: Test updated bundles on PowerShell Core
+        if: steps.update.outputs.changed == 'true'
+        shell: pwsh
+        run: .\helpers\test\Invoke-WUGBundledDependencyTest.ps1
+
+      - name: Open draft update pull request
+        if: steps.update.outputs.changed == 'true'
+        uses: peter-evans/create-pull-request@197560e40247a4a511e4a792e6dbcfbcabd37b03 # v8.1.4
+        with:
+          branch: automation/bundled-dependency-updates
+          title: 'Update bundled SNMP and SSH dependencies'
+          commit-message: 'Update bundled SNMP and SSH dependencies'
+          draft: true
+          add-paths: |
+            helpers/snmp/WhatsUpGoldPS.Snmp/lib/SharpSnmpLib-prebuilt.zip
+            helpers/ssh/WhatsUpGoldPS.Ssh/lib/SSH.NET-prebuilt.zip
+            helpers/snmp/WhatsUpGoldPS.Snmp/Private/Get-SharpSnmpLibPackageLocal.ps1
+            helpers/snmp/WhatsUpGoldPS.Snmp/Public/Import-SharpSnmpLib.ps1
+            helpers/ssh/WhatsUpGoldPS.Ssh/WhatsUpGoldPS.Ssh.psm1
+            helpers/test/Invoke-WUGBundledDependencyTest.ps1
+            README.MD
+          body: |
+            ### Requirements
+
+            * This template is required. Any request that does not include enough information may be closed at the maintainers' discretion.
+            * Have you (put an X between the brackets on each line to confirm):
+                * [ ] Written new test cases to ensure no regression bugs occur?
+                * [ ] Ensured all test cases are now passing?
+                * [ ] Ensured that PowerShell Script Analyser issues and warnings are completely resolved?
+                * [ ] Updated any help or documentation that may be impacted by your changes?
+
+            ### Description of the Change
+
+            Update the bundled NuGet dependencies, runtime assemblies, license metadata,
+            pinned archive hashes, and expected assembly versions. Review upstream release
+            notes, framework support, licenses, and SSH/SNMP interoperability.
+            **The modified PowerShell files must be signed locally before merging.**
+            Approve any pending pull request workflows after signing.
+
+            ### Testing
+
+            The update workflow runs `.\helpers\test\Invoke-WUGBundledDependencyTest.ps1`
+            on Windows PowerShell 5.1 and PowerShell Core before opening this draft.
+            Full CI, real-device interoperability, and signature verification are not yet run.
+
+            ### Associated/Resolved Issues
+
+            None.
+
+            > Note: By creating a pull request, you are expected to comply with this project's Code of Conduct.
+
+            <!--
+
+                This template is based upon the work by the Atom project, https://github.com/atom/atom/
+
+            -->
+
+  verify-prebuild:
+    if: github.event_name == 'pull_request'
+    runs-on: windows-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: powershell
+    steps:
+      - name: Preserve Windows line endings for signed scripts
+        run: git config --global core.autocrlf true
+
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Rebuild current bundled dependencies
+        run: .\.github\scripts\Update-BundledDependencies.ps1 -ForceRebuild
+
+      - name: Test prebuilds on Windows PowerShell
+        run: .\helpers\test\Invoke-WUGBundledDependencyTest.ps1
+
+      - name: Test prebuilds on PowerShell Core
+        shell: pwsh
+        run: .\helpers\test\Invoke-WUGBundledDependencyTest.ps1

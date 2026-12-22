@@ -74,7 +74,7 @@ function Set-WUGCertificatePolicy {
 
     if ($CertificatePin -and $PSVersionTable.PSEdition -ne 'Core') {
         [System.Net.ServicePointManager]::ServerCertificateValidationCallback =
-            Get-WUGCertificatePinCallback -HostName $HostName -Sha256 $CertificatePin
+            Get-WUGCertificatePinCallback -HostName $HostName -Sha256 $CertificatePin -AllowCertificateNameMismatch
     }
     elseif ($IgnoreCertificateErrors -and $PSVersionTable.PSEdition -ne 'Core') {
         $global:_WUGAllowedSSLHosts = @($policy.HostName)
@@ -124,19 +124,21 @@ function Get-WUGCertificateInvocationParameters {
 function Get-WUGCertificatePinCallback {
     param(
         [Parameter(Mandatory = $true)][string]$HostName,
-        [Parameter(Mandatory = $true)][ValidatePattern('^[0-9a-fA-F]{64}$')][string]$Sha256
+        [Parameter(Mandatory = $true)][ValidatePattern('^[0-9a-fA-F]{64}$')][string]$Sha256,
+        [switch]$AllowCertificateNameMismatch
     )
-    if (-not ([System.Management.Automation.PSTypeName]'WugCertificatePinValidator').Type) {
+    if (-not ([System.Management.Automation.PSTypeName]'WugCertificatePinValidatorV2').Type) {
         Add-Type -TypeDefinition @'
 using System;
 using System.Net;
 using System.Net.Security;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
-public static class WugCertificatePinValidator {
-    public static RemoteCertificateValidationCallback Create(string expectedHost, string expectedSha256) {
+public static class WugCertificatePinValidatorV2 {
+    public static RemoteCertificateValidationCallback Create(string expectedHost, string expectedSha256, bool allowNameMismatch) {
         return delegate(object sender, X509Certificate certificate, X509Chain chain, SslPolicyErrors errors) {
-            if (certificate == null || (errors & (SslPolicyErrors.RemoteCertificateNameMismatch | SslPolicyErrors.RemoteCertificateNotAvailable)) != 0) return false;
+            if (certificate == null || (errors & SslPolicyErrors.RemoteCertificateNotAvailable) != 0) return false;
+            if (!allowNameMismatch && (errors & SslPolicyErrors.RemoteCertificateNameMismatch) != 0) return false;
             HttpWebRequest request = sender as HttpWebRequest;
             if (request != null && !String.Equals(request.RequestUri.Host, expectedHost, StringComparison.OrdinalIgnoreCase)) return false;
             using (var leaf = new X509Certificate2(certificate)) {
@@ -153,7 +155,7 @@ public static class WugCertificatePinValidator {
 }
 '@
     }
-    return [WugCertificatePinValidator]::Create($HostName, $Sha256)
+    return [WugCertificatePinValidatorV2]::Create($HostName, $Sha256, [bool]$AllowCertificateNameMismatch)
 }
 
 function Invoke-WUGPinnedHttpRequest {
@@ -163,7 +165,8 @@ function Invoke-WUGPinnedHttpRequest {
         [ValidateSet('GET','HEAD','POST','PUT','DELETE','PATCH','OPTIONS')][string]$Method = 'GET',
         [hashtable]$Headers,
         [string]$Body,
-        [Parameter(Mandatory = $true)][ValidatePattern('^[0-9a-fA-F]{64}$')][string]$CertificatePin
+        [Parameter(Mandatory = $true)][ValidatePattern('^[0-9a-fA-F]{64}$')][string]$CertificatePin,
+        [switch]$AllowCertificateNameMismatch
     )
     $uriObject = [Uri]$Uri
     if ($uriObject.Scheme -ine 'https') { throw 'Certificate pinning requires HTTPS.' }
@@ -175,7 +178,7 @@ function Invoke-WUGPinnedHttpRequest {
     $request.AllowAutoRedirect = $true
     $request.KeepAlive = $true
     $request.ConnectionGroupName = [guid]::NewGuid().ToString()
-    $request.ServerCertificateValidationCallback = Get-WUGCertificatePinCallback -HostName $uriObject.Host -Sha256 $CertificatePin
+    $request.ServerCertificateValidationCallback = Get-WUGCertificatePinCallback -HostName $uriObject.Host -Sha256 $CertificatePin -AllowCertificateNameMismatch:$AllowCertificateNameMismatch
     if ($Headers) {
         foreach ($key in $Headers.Keys) {
             if ($key -ieq 'Content-Type') { $request.ContentType = [string]$Headers[$key] }
@@ -202,7 +205,9 @@ function Invoke-WUGPinnedHttpRequest {
         $reader = New-Object IO.StreamReader($response.GetResponseStream(), [Text.Encoding]::UTF8)
         $text = $reader.ReadToEnd()
         if ([string]::IsNullOrWhiteSpace($text)) { return $null }
-        return (ConvertFrom-Json -InputObject $text -Depth 100 -ErrorAction Stop)
+        $jsonParams = @{ InputObject = $text; ErrorAction = 'Stop' }
+        if ((Get-Command ConvertFrom-Json).Parameters.ContainsKey('Depth')) { $jsonParams.Depth = 100 }
+        return (ConvertFrom-Json @jsonParams)
     }
     finally {
         if ($requestStream) { $requestStream.Dispose() }
@@ -387,8 +392,8 @@ function Remove-WUGCertificatePin {
 # SIG # Begin signature block
 # MIImiAYJKoZIhvcNAQcCoIImeTCCJnUCAQExDzANBglghkgBZQMEAgEFADB5Bgor
 # BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCByvthvEleTVWdR
-# ubaldPum/OO6fIzFJdn4aX1vpL+OU6CCH5owggWNMIIEdaADAgECAhAOmxiO+dAt
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCDIXXMHYbFQ17ep
+# YRxoB7cySyQTHkMiQqMA8MKWCGmV0qCCH5owggWNMIIEdaADAgECAhAOmxiO+dAt
 # 5+/bUOIIQBhaMA0GCSqGSIb3DQEBDAUAMGUxCzAJBgNVBAYTAlVTMRUwEwYDVQQK
 # EwxEaWdpQ2VydCBJbmMxGTAXBgNVBAsTEHd3dy5kaWdpY2VydC5jb20xJDAiBgNV
 # BAMTG0RpZ2lDZXJ0IEFzc3VyZWQgSUQgUm9vdCBDQTAeFw0yMjA4MDEwMDAwMDBa
@@ -561,34 +566,34 @@ function Remove-WUGCertificatePin {
 # Z28gTGltaXRlZDErMCkGA1UEAxMiU2VjdGlnbyBQdWJsaWMgQ29kZSBTaWduaW5n
 # IENBIFIzNgIQB5zg5NEUf4XNOXPPdi036zANBglghkgBZQMEAgEFAKCBhDAYBgor
 # BgEEAYI3AgEMMQowCKACgAChAoAAMBkGCSqGSIb3DQEJAzEMBgorBgEEAYI3AgEE
-# MBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCC2
-# tqia8M3Tt29K2TcKH4/yRX83eyDfzvr5ir32GDquSDANBgkqhkiG9w0BAQEFAASC
-# AgDVzcgrAT72/oQG+Pxm93JnD3cJahIRo3urMmCdzIO31euPXb7ZVVhxjc7vto8m
-# MNHudYkD5hwTKT6PpxCsA40N8B8l99heVQkp+POx1nksyVz+sTi0BkLjW9OyF+w3
-# hZMPPcz0oSbtaaDDVQYHNmDYqQx1TF81YOu5iHP9i34jm+E7ARykulr3W7Bxm6bL
-# DXAgo7VWXbixIpTw0I+SOUg/WumLBl7Vo9qMKyuyP1/EHqccP35jN1rXmsxAZ41f
-# O3dPIdefFj7tHdn0cPloZV3O2X+77FAWdgDE8M0KgnYyhMIAQv6MpPbJ7nPNfb6U
-# 34C5iCL2p7NX/k9TQFttKvWTOjQm5CpFIsPNClBHl695VH/U2UbSxCcUvpJuIwHY
-# YbuxgtcaHQHofbwvZL8QeYMJLC9BkrL9mJ9GB1pLZA+Lj3tjiP2rN3HqbrPkhuDP
-# Fvc2EZYmfnzY7TCvSlFgVgrTk45pxZXJQzaMy6HrHIbS601sjPxdRKahhRw1qOll
-# 88Itg1nAv82B9aRczi/XOiAsS2NzrETI/1EKP0s0yiYQzwnCej16jvwqYsQx638E
-# 9Vr/oDpRn22Q4Kn0jpm7L9ZNG0/+1V3EUkdM1F0SEDN2oylvzoNDW1Qfl9gj6Xl3
-# WWdaZaeCy5PMXPRZMixvmEck13IqQGASBoJjvUY8GnvC3KGCAyYwggMiBgkqhkiG
+# MBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCBO
+# nH62vxJyiuN/zHiNG3AhnIFvSJXWtoMBGuowJI4GYjANBgkqhkiG9w0BAQEFAASC
+# AgC9msIRdQ95aPUyLcP826JfT4y1m3YuDAM/eeqqT5FTywQa/Oj6DfZSneQsYEy2
+# pkTMZRiHjbl8AVSfv27kO/Ha0Fun88fU3bSnzbqjX1W+t4GaJG+c39NGrxnQf6Tf
+# UKKe0LC3GkMT9a8eddOGVvtLOEHKGQiDwsngBZlju3trmNqFHjDjK+hza1Y1O00J
+# P+cs/hv3up82hld2gaO+zvJbLLtv+hh6/W4EQWf21FZbC7zRDHg9MlRgG4f0Gb4v
+# rcUdMQxMKB14B77J8vHkdc4BFwZ9p9Duu09Nu12JBWRqKhHxdBJ599xHq1Hfdf7k
+# ZYdZ7AHFZHTtbKIoFLg5KDkvPJ0kiMWecLYOto7ujuJ1TCZGW/HCaQWu3GlfVzN5
+# GR0KTftJCIMcUXEvd45TcNThsiPlwighvv5OUTciuZTFXid9pFEVToMbw/jM0Ig5
+# wXuXM3MdIGcntg4d3vLmAFgBLiEP+PbmNOHGTKGkxWUigH+oSaTYhqA7yIAtLIKk
+# x9GMcI2HtsZhJR2+ytkGpqBWMXhvC3IrrCCyRBkVYiLbvcmyLegq91ubIfHR1/GK
+# eA+ZzihdOe8hT+ej8HgzpdWBcKTVU4kV0an6rHz7A1ItPZp3K3FNrkjT+9irwQHk
+# P7aIKKg976xp4CdUOvASxdxpV12R7XHhPuaZNv2iA5IK1KGCAyYwggMiBgkqhkiG
 # 9w0BCQYxggMTMIIDDwIBATB9MGkxCzAJBgNVBAYTAlVTMRcwFQYDVQQKEw5EaWdp
 # Q2VydCwgSW5jLjFBMD8GA1UEAxM4RGlnaUNlcnQgVHJ1c3RlZCBHNCBUaW1lU3Rh
 # bXBpbmcgUlNBNDA5NiBTSEEyNTYgMjAyNSBDQTECEAhP3DNPfkVO28MPj/mSGDUw
 # DQYJYIZIAWUDBAIBBQCgaTAYBgkqhkiG9w0BCQMxCwYJKoZIhvcNAQcBMBwGCSqG
-# SIb3DQEJBTEPFw0yNjEyMjIxNTE2MzRaMC8GCSqGSIb3DQEJBDEiBCB8TUFj0xkn
-# 0hTrImGfCf7nIMlrsiv/oHi1IM530doIGjANBgkqhkiG9w0BAQEFAASCAgAyEkVP
-# va7rDvmAo3NdiF8HGfPTAvBoT8cOPPie3KBTISD6PG61Y3Cn9Nh9OURIiraaSTR1
-# L/P4eyqG8oQnHfQfO+xBTOJuUZCRD5K1vpwN/UCpI3lKJb6InRFcYhOCZyyZ1FdZ
-# rOLlSkkPhO4rQQ5aRwftQe/xn0P+hl+BwpXPI/ZsBHYCR84jopoJZIoY3eOvH3cr
-# Qty54eVXnRJBtrFF5sxyK9falZyzvs+htaTeDb39gJFCMvF/buwKXK7PFhmEyDzE
-# +CU5r/a+pok1dncPAtEdw6H4goKIN3h/MzOFyjTU7c/WVYxiG5f0jWrbrZowFVgn
-# ztlGpZaFn0n4czUduglU73ON+z6d0QkdIkMRl108CkQTAG5/18hpPbojsVrnOAI7
-# 2GUGQozSX9+vlskj7omcYdEtMzWmiLm+RdhntdNuc2BScVyHzdse0lStpCe9ailr
-# UKii85UPi6UoR7P6dHeWS5GP1j5F+y3UVYvTV7zWWDEsK+2/0KMyxd7xGpsNq6e3
-# jajPGqycikZmUWlreL6yz/babkQ3ZuU8QokxVW/gIVzdKzR2jFp2+pMkhKf006fO
-# uVw2NkQfhZio+opa1oGLN+zfsedJcazBN5mqKIhBgU2djWvGlyvB5F8TPLxELkFe
-# PGYTqG5DI6t+kLzZLRxghOEpr+R/iAQQApUt1A==
+# SIb3DQEJBTEPFw0yNjEyMjIxNzUzNTNaMC8GCSqGSIb3DQEJBDEiBCBCG2ct107l
+# aVTKKPUD78AY5AXJm+6BaNi+nd2wYaK+xTANBgkqhkiG9w0BAQEFAASCAgA9yLeP
+# QT+RAMsueyh4seHZUx4taZApKJDelCoGbSxKemUzET9JUaSnR08bu7ebm4XgReB4
+# mry4VACD5HkJrXAV58FP4zUmdJMqIvw9SbFAdaDPC3hxSaTxhbOY4T0anZZb0j8j
+# NmL8oDATyLaUcId3CBc48PdFfNnqo3WXPu/zyOfgcGQeEMS1CSMU1QGyA4cIhwfO
+# dVXAxRkhVXk1e+ETdZwL5Czh6pEjaG9L5fYUR8fuV227Ejc0wWiJVjMsIpLET4zE
+# uqT1HM+vYatSO9VZ5PPsNBnIhLx/xwKNeiVAk6NyGE2yob1Nhdg7KujvlvncKr7c
+# c8D7rIKtMwl/jN1BHHA4/35oSfGiWzbYZgykdDTH/h8BloqTYVPJgQLv/uSjd/k6
+# Feq56+b3kVsCnK07P27QKW3mB6wtCHmMq5lFP8G/A44gFJ6qdleBBOZm1R/d4iPJ
+# OslY6eTd9zFvTWbmPQCkqk3dPL0O+R92riBq+0CkzAshCH75fqy7UjHqj9MY4QUA
+# qtws+DPVxD/7njCuhAhTEIToeTydDv1XFVLz5S+haiH1QbKVzq5s++Ht76L9ZKOM
+# hiARR3BD4C4aKwzELEhJIz8kmsdD5QIG7/h8JSx13s9HVgrVR4E7dKLExbP/1OJO
+# ZXaADJRfC6EKFx5jONLVYWf0lLGyhJQwSxIv5A==
 # SIG # End signature block

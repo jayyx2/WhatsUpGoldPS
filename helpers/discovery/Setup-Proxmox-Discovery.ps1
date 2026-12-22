@@ -659,13 +659,13 @@ switch ($currentChoice) {
         # One library read: per-name search returns device assignments, which never match by name.
         $existingActiveNames = @{}  # name -> library ID
         try {
-            $activeLibrary = Get-WUGMonitorLibraryMap -Type active
+            $activeLibrary = Get-WUGMonitorLibraryMap -Type active -RejectDuplicateNames
             foreach ($actName in @($uniqueActiveMonitors.Keys)) {
                 if ($activeLibrary.ContainsKey($actName)) { $existingActiveNames[$actName] = [int]$activeLibrary[$actName] }
             }
         }
         catch {
-            Write-Warning "    Could not read the active monitor library: $($_.Exception.Message). Monitors may be created again."
+            throw "Could not read the active monitor library; active monitors were not created: $($_.Exception.Message)"
         }
 
         $toCreateActive = @($uniqueActiveMonitors.Keys | Where-Object { -not $existingActiveNames.ContainsKey($_) })
@@ -801,13 +801,13 @@ switch ($currentChoice) {
 
         $existingPerfNames = @{}  # name -> monitor library id
         try {
-            $perfLibrary = Get-WUGMonitorLibraryMap -Type performance
+            $perfLibrary = Get-WUGMonitorLibraryMap -Type performance -RejectDuplicateNames
             foreach ($monName in @($uniquePerfMonitors.Keys)) {
                 if ($perfLibrary.ContainsKey($monName)) { $existingPerfNames[$monName] = "$($perfLibrary[$monName])" }
             }
         }
         catch {
-            Write-Warning "    Could not read the performance monitor library: $($_.Exception.Message). Monitors may be created again."
+            throw "Could not read the performance monitor library; performance monitors were not created: $($_.Exception.Message)"
         }
 
         $toCreatePerf = @($uniquePerfMonitors.Keys | Where-Object { -not $existingPerfNames.ContainsKey($_) })
@@ -1549,8 +1549,8 @@ Write-Host "Re-run anytime to discover new Proxmox nodes/VMs." -ForegroundColor 
 # SIG # Begin signature block
 # MIImiAYJKoZIhvcNAQcCoIImeTCCJnUCAQExDzANBglghkgBZQMEAgEFADB5Bgor
 # BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCAKE608SMNH6Q/F
-# h8OjasVWUpQYg4uDMxfIbbi5urKxDKCCH5owggWNMIIEdaADAgECAhAOmxiO+dAt
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCBEzqhkwdC2g+52
+# TmjZ8p38gaLYorGcAJPBI2ihZDbTEqCCH5owggWNMIIEdaADAgECAhAOmxiO+dAt
 # 5+/bUOIIQBhaMA0GCSqGSIb3DQEBDAUAMGUxCzAJBgNVBAYTAlVTMRUwEwYDVQQK
 # EwxEaWdpQ2VydCBJbmMxGTAXBgNVBAsTEHd3dy5kaWdpY2VydC5jb20xJDAiBgNV
 # BAMTG0RpZ2lDZXJ0IEFzc3VyZWQgSUQgUm9vdCBDQTAeFw0yMjA4MDEwMDAwMDBa
@@ -1723,34 +1723,34 @@ Write-Host "Re-run anytime to discover new Proxmox nodes/VMs." -ForegroundColor 
 # Z28gTGltaXRlZDErMCkGA1UEAxMiU2VjdGlnbyBQdWJsaWMgQ29kZSBTaWduaW5n
 # IENBIFIzNgIQB5zg5NEUf4XNOXPPdi036zANBglghkgBZQMEAgEFAKCBhDAYBgor
 # BgEEAYI3AgEMMQowCKACgAChAoAAMBkGCSqGSIb3DQEJAzEMBgorBgEEAYI3AgEE
-# MBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCC7
-# GTIOWwUIjCyr6YosBF3qERJrCuYEe1/fw3i+fgsgNTANBgkqhkiG9w0BAQEFAASC
-# AgDR4IeaTdG8TB3d1CC5Bw8fexMId8sq7rEWb2M5qTfvEOb27PxuUdqqU6fTDcgE
-# z5x36YRejz6p4RdTgSCQzhTGUM8gFr5QP+HDziXMeyLc5yTev+fTqUyUWtapf9PH
-# KQrO0K6uKmvoDn5a5IcRXvHRdYKTKbqGZrwJcwHS20/5U1lKjbnHq91Dqk+UiOMH
-# smwM9+NTziHmx0pyGJjYlzguG++8OTRt7YazU8+R41z6DdxnG8yE6amQkYXfO5oU
-# cgkX2ovaK2RCNhKynFLQWx2YGkSOlLd5ITI302tgSA3IxdKb6MABNPZzK2frvoto
-# C6lHqVgORxDNkKcCuzJUbFmT/JWMvQQZ9ytHIs/6wq+nEhFoT1E7TcMdwtiVQPFU
-# 3w86LhQcV2jV9gGkeJgn6Lgp2QD2Q6Sk/zsrYfRW1eTR2cfmfkk/+H27tA1IM4RA
-# T4bfG/1V7dd8MAEAV7lxOHVzWaVHtnovdJoniNTPVxTHusHdF/pLArBcTPePCW+M
-# xHNxvimQWHColmNULGzUBoc6RAs8TP/DEbueiixN3YCTnXMy47WzPuYhFo9jM6w0
-# ox148hYQmiilCbAH2kdxQLCMbfTfrpntjEFKGpuccHsdfVTrfJfeOX6kha2zuB6P
-# D5x65ee80ho79XJ3Ika7uOg44VJorQpzamtxmud4ywE7TqGCAyYwggMiBgkqhkiG
+# MBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCCg
+# 2P1t3xbhQrEJk2/ypFA3mhwfWJeK+keK7fubr/8ShTANBgkqhkiG9w0BAQEFAASC
+# AgA5wPIcE5+UH1phpGUHjfv3/nPw95Rq+KvshK8tGASqQK25IjQLFI+89vCktIDR
+# ucDrD3BLyRcmrbInBywqbCFtBqM19GRPfdQiJ59vPgYgfi3eDyC3avFpSHm8LXnA
+# We0Zgy9XxIsCq5ei/tNOkvuVjv8+fH9UG+arDeMMO4aaxLBwpv6lQQPtE/7tNYGb
+# wTzUwh1MIfc2/3PJupmVKWF18mPyIptwCeScHLVqooU01XWIzIPUTvAqRX2VKYK4
+# xpHH3ZKftn8mgKt1g37K7OMemKkySmxGrLGhrPF1Z30nyXUFqISUrUT/H57KdYLh
+# v7uXVqSmu0G8eD3EzUl4JPja4XtGR/siYXeHd/aTWBShxVNuikCvIhC/pnQkY97j
+# AZDBKUloPVeC9CKl7dcEDwyxMqPxw1jPt3g/MOAWGm4bA+wm4h6qBcwbxgFukt+J
+# FM0xvr67hR8w7OEGlCvi9SFrVByM9a4TiXyEegOjYYjmPNFWmcMB9bcDa9stKpIb
+# knZcJ1nb368A+zRek6iNU7mEsMRKYCMZAr9Y12v/Px8/uJqYMHmMmCE5HplCIBfo
+# 4RiYG3kmNppkH2WRn67UClTuj2WA9UqDONHbTDjMglsJBoQsW11X8XwLq6wUjxT7
+# HOLyisLDtLzE2KzGGLkvHFBYopjE6lWTM3ppSgo9d5w2GqGCAyYwggMiBgkqhkiG
 # 9w0BCQYxggMTMIIDDwIBATB9MGkxCzAJBgNVBAYTAlVTMRcwFQYDVQQKEw5EaWdp
 # Q2VydCwgSW5jLjFBMD8GA1UEAxM4RGlnaUNlcnQgVHJ1c3RlZCBHNCBUaW1lU3Rh
 # bXBpbmcgUlNBNDA5NiBTSEEyNTYgMjAyNSBDQTECEAhP3DNPfkVO28MPj/mSGDUw
 # DQYJYIZIAWUDBAIBBQCgaTAYBgkqhkiG9w0BCQMxCwYJKoZIhvcNAQcBMBwGCSqG
-# SIb3DQEJBTEPFw0yNjEyMjIxNDQyNTVaMC8GCSqGSIb3DQEJBDEiBCCuudZ2U9Dh
-# JYLHLZJwJhdHLoC8OGKz9fiSvDOSINqz2TANBgkqhkiG9w0BAQEFAASCAgAHPjXO
-# WRnKjMUyc0XC4dDV8vDOoKw8ob/+QTat73ZThX7I0/CmXR9OORxR5Gajs2N7rp3T
-# emha71oUvffdrQfsb1rPDBJL00Ztubp/5bGxNxuPwAP5gGgAVufxVRsqMZEmuy/C
-# 8A2D5az6hd98KNJvjCGIZ+IOuNtvUyxgKsHSvEeAjyEg0YhDnTCV6Vbv0UnSBm3j
-# bpxC1C9EllzbdcVYuquucP4u6j3o5zxZuzGdxZPmxHfKjxjt95zekydMGPrbm+UP
-# 8nNn5bNLqmzAPsENj2911vSHT38mQ9y2sYljD+NS7fixCy633KBcez6k397Kj3pZ
-# dCQ900D8YtFcema6/Y3pYdaEgFm9zHZ/2i84o/3BlVtJnVFJvwRyrG6ZmmYmDGB0
-# SfgMk3A/KIF3Aww01NC51AULrzKncYPuA/9FAyR2QicOFNUSHe8Dsp083/luPyOd
-# FqqH5FhTL5wyonRfZV9KKo19P9CQMzANNTUV9gRjNjR1m60+suRAGEAHHuq1EiEy
-# 2GnSAf6A3+L02Q+uFU62I9Rd3Zz4CmwV3R20CqxuaTAQ9Ee4jjP1bnRPPNxIW/7D
-# NoZ21+eVS0yGfZgm7zg8a8tyfVXh5nr6mloQBUvOJ1/PC93jbHuts2ek7AvxOLUU
-# OIz46KS5EqiAvbOFsh2fI3mfEz3oK2gNFyDCmQ==
+# SIb3DQEJBTEPFw0yNjEyMjIxODI5MjFaMC8GCSqGSIb3DQEJBDEiBCDwQaUb+ufW
+# wOYx81WkivRKCgr46WSS/Q3dZp88X2JnfzANBgkqhkiG9w0BAQEFAASCAgB+zaqX
+# YhJL4Ihc/Gajlto/LdIY/3Y2xZUvZBrIEYX0WSWVH9QL4nwGUnecURToxifQD0ZH
+# aaioMYb1BGY6es7xdywGfVlHt2TNJLkFHK94YrdekPFOezKtsdapp+Vf71aZmUx5
+# ZG/VaDGwyIglh+4mtzMGWOAeIYBLH/PR4can+1wUjrjneQMS9BcQbXA2JzHbCZZt
+# /dGY0J9IfwlGdPD20xlNH0+toVfXMPuLJBhCDb8sbHtmRewvCOYOG3tGux5gOEAe
+# 5eB4fApFIJuUJGnEvbMWvQXHD6Yq+o/Baq1L6dXBVNg8gSUA49q00cAJeYh/pnNP
+# 36kx6S5YDkjcEdsUAdijmothaIrQzvuOkbPinbx5xJrY+BBEO5p+9dccWQ5gXBRU
+# UpVIlsThFY/TDw+EVo8qXpBcdEGLXjnDbXLAD2qB04qXp6jJWbPh8mUzQSbCQVgj
+# nlHqPqIM30k2++ot60sAaJ4+hZ1FacyiOSlWF4P8V1IpCdiBYeUgUe2y/Ox3UgVk
+# +tC+7CMTWSX7Xq8rrKuTwiRPwGl8E1Us6GBsNzvD3C9oGu0eRvsKdLpg/DtOplpL
+# mYEdizrkKX6XtmRlYCjMMXAKdjOx5iIAdwSvDFWsNxT8nN0K0bY2Bn7Zr/3z2EBw
+# JfzcgaVKw1m7eOj51aC27+30Ktp3VLYqHUfKTA==
 # SIG # End signature block

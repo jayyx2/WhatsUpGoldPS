@@ -1,4 +1,4 @@
-# =========================
+﻿# =========================
 # OS / Editor
 # =========================
 .DS_Store
@@ -74,5 +74,12 @@ venv/
 *.zip
 # EXCEPTION: SharpSnmpLib is bundled (MIT license, required for module)
 !helpers/snmp/WhatsUpGoldPS.Snmp/lib/SharpSnmpLib-prebuilt.zip
+# SSH.NET and its runtime dependencies are bundled for offline use
+!helpers/ssh/WhatsUpGoldPS.Ssh/lib/SSH.NET-prebuilt.zip
+# Package downloads and local build outputs are not distribution artifacts.
+*.nupkg
+*.snupkg
+helpers/snmp/WhatsUpGoldPS.Snmp/lib/Release/
+helpers/ssh/WhatsUpGoldPS.Ssh/lib/Release/
 *.7z
 *.tar

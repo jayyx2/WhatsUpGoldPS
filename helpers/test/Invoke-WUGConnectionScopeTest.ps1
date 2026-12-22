@@ -21,6 +21,46 @@ foreach ($name in @('WhatsUpServerBaseURI','WUGBearerHeaders','IgnoreSSLErrors',
 $listener=[Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback,0)
 $passed=0
 function Assert-True {param([bool]$Value,[string]$Message) if(-not $Value){throw $Message}}
+Add-Type -TypeDefinition @'
+using System;
+using System.IO;
+using System.Net;
+using System.Net.Security;
+using System.Net.Sockets;
+using System.Security.Authentication;
+using System.Security.Cryptography.X509Certificates;
+using System.Text;
+using System.Threading.Tasks;
+public sealed class WugPinnedJsonFixture : IDisposable {
+    private readonly TcpListener listener;
+    private readonly X509Certificate2 certificate;
+    private readonly Task worker;
+    public int Port { get { return ((IPEndPoint)listener.LocalEndpoint).Port; } }
+    public bool Completed { get { return worker.IsCompleted; } }
+    public WugPinnedJsonFixture(X509Certificate2 cert) {
+        certificate = cert;
+        listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        worker = Task.Factory.StartNew(Serve);
+    }
+    private void Serve() {
+        using (var client = listener.AcceptTcpClient())
+        using (var stream = new SslStream(client.GetStream(), false)) {
+            stream.AuthenticateAsServer(certificate, false, SslProtocols.Tls12, false);
+            var reader = new StreamReader(stream, Encoding.ASCII);
+            string line;
+            while (!String.IsNullOrEmpty(line = reader.ReadLine())) { }
+            byte[] body = Encoding.UTF8.GetBytes("{\"data\":{\"nested\":{\"value\":42}}}");
+            byte[] headers = Encoding.ASCII.GetBytes("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " + body.Length + "\r\nConnection: close\r\n\r\n");
+            stream.Write(headers, 0, headers.Length);
+            stream.Write(body, 0, body.Length);
+            stream.Flush();
+        }
+    }
+    public void Complete() { worker.GetAwaiter().GetResult(); }
+    public void Dispose() { listener.Stop(); }
+}
+'@
 if ($PSVersionTable.PSEdition -eq 'Desktop') {
     Add-Type -TypeDefinition @'
 using System.Net;
@@ -64,6 +104,45 @@ try {
     Assert-True ($null -eq (Get-WUGCertificatePin -HostName '127.0.0.1' -Port $port -Provider 'PinTest')) 'Removed certificate pin was still loaded.'
     $pinCallback=Get-WUGCertificatePinCallback -HostName '127.0.0.1' -Sha256 $pin
     Assert-True ($null -ne $pinCallback) 'Certificate pin callback was not created.'
+    $rsa=[Security.Cryptography.RSA]::Create(2048)
+    $request=[Security.Cryptography.X509Certificates.CertificateRequest]::new(
+        'CN=fixture.invalid', $rsa, [Security.Cryptography.HashAlgorithmName]::SHA256, [Security.Cryptography.RSASignaturePadding]::Pkcs1)
+    $generated=$request.CreateSelfSigned([DateTimeOffset]::UtcNow.AddDays(-1), [DateTimeOffset]::UtcNow.AddDays(1))
+    try { $certificate=[Security.Cryptography.X509Certificates.X509Certificate2]::new($generated.Export([Security.Cryptography.X509Certificates.X509ContentType]::Pfx)) }
+    finally { $generated.Dispose() }
+    $expired=$request.CreateSelfSigned([DateTimeOffset]::UtcNow.AddDays(-3), [DateTimeOffset]::UtcNow.AddDays(-1))
+    $sha=[Security.Cryptography.SHA256]::Create()
+    try {
+        $actualPin=[BitConverter]::ToString($sha.ComputeHash($certificate.RawData)).Replace('-','')
+        $expiredPin=[BitConverter]::ToString($sha.ComputeHash($expired.RawData)).Replace('-','')
+        $errors=[Net.Security.SslPolicyErrors]::RemoteCertificateNameMismatch -bor [Net.Security.SslPolicyErrors]::RemoteCertificateChainErrors
+        $fixtureRequest=[Net.HttpWebRequest]::Create('https://127.0.0.1/')
+        $otherRequest=[Net.HttpWebRequest]::Create('https://other.invalid/')
+        $callback=Get-WUGCertificatePinCallback -HostName '127.0.0.1' -Sha256 $actualPin -AllowCertificateNameMismatch
+        Assert-True ($callback.Invoke($fixtureRequest,$certificate,$null,$errors)) 'A verified WUG pin must accept a name mismatch.'
+        Assert-True (-not $callback.Invoke($otherRequest,$certificate,$null,$errors)) 'The WUG pin must not authenticate another request host.'
+        Assert-True (-not $callback.Invoke($fixtureRequest,$null,$null,[Net.Security.SslPolicyErrors]::RemoteCertificateNotAvailable)) 'A missing certificate must be rejected.'
+        $wrongCallback=Get-WUGCertificatePinCallback -HostName '127.0.0.1' -Sha256 ('0'*64) -AllowCertificateNameMismatch
+        Assert-True (-not $wrongCallback.Invoke($fixtureRequest,$certificate,$null,$errors)) 'An incorrect pin must be rejected.'
+        $expiredCallback=Get-WUGCertificatePinCallback -HostName '127.0.0.1' -Sha256 $expiredPin -AllowCertificateNameMismatch
+        Assert-True (-not $expiredCallback.Invoke($fixtureRequest,$expired,$null,$errors)) 'An expired pinned certificate must be rejected.'
+        $strictCallback=Get-WUGCertificatePinCallback -HostName '127.0.0.1' -Sha256 $actualPin
+        Assert-True (-not $strictCallback.Invoke($fixtureRequest,$certificate,$null,$errors)) 'Other providers must still reject a name mismatch.'
+        $fixture=[WugPinnedJsonFixture]::new($certificate)
+        try {
+            $json=Invoke-WUGPinnedHttpRequest -Uri "https://127.0.0.1:$($fixture.Port)/" -CertificatePin $actualPin -AllowCertificateNameMismatch
+            Assert-True ($json.data.nested.value -eq 42) 'Pinned JSON response was not parsed correctly.'
+            $fixture.Complete()
+        }
+        catch {
+            if ($fixture.Completed) { $fixture.Complete() }
+            throw
+        }
+        finally { $fixture.Dispose() }
+        $passed++
+        'PASS: Scoped certificate pin and nested JSON over HTTPS'
+    }
+    finally { $sha.Dispose(); $expired.Dispose(); $certificate.Dispose(); $rsa.Dispose() }
     $secret=[Security.SecureString]::new()
     try {
         foreach ($character in "127.0.0.1|$port|https|fixture-user|offline-fixture-password|True".ToCharArray()) { $secret.AppendChar($character) }
@@ -104,6 +183,17 @@ try {
         $passed++
         "PASS: Real vault auto-connect/API/disconnect with caller defaults=$withDefaults"
     }
+    function Invoke-WUGPinnedHttpRequest {
+        [CmdletBinding()]
+        param($Uri,$Method,$Headers,$Body,$CertificatePin,[switch]$AllowCertificateNameMismatch)
+        Assert-True ($CertificatePin -eq ('B'*64) -and $AllowCertificateNameMismatch) 'Explicit vault connection pin was not used.'
+        return [pscustomobject]@{token_type='Bearer';access_token='offline-fixture-token';expires_in=3600;refresh_token='offline-fixture-refresh'}
+    }
+    Connect-WUGServer -AutoConnect -CertificatePin ('B'*64) -DoNotSave -ErrorAction Stop
+    Assert-True ($global:WUGCertificatePin -eq ('B'*64)) 'Auto-connect overwrote the explicitly supplied certificate pin.'
+    Disconnect-WUGServer
+    $passed++
+    'PASS: Explicit certificate pin overrides the saved vault value'
     "$passed connection-scope cases passed ($($PSVersionTable.PSEdition))."
 }
 finally {
@@ -121,8 +211,8 @@ finally {
 # SIG # Begin signature block
 # MIImiAYJKoZIhvcNAQcCoIImeTCCJnUCAQExDzANBglghkgBZQMEAgEFADB5Bgor
 # BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCA1qGgUCBc7xM8r
-# Fw/ee7zFpAbj1RrFNPNRRm4h+o136KCCH5owggWNMIIEdaADAgECAhAOmxiO+dAt
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCCVZ/qq5oQ6Z0Og
+# CPxUnb/7UTC12nXVo789dMemzozVwKCCH5owggWNMIIEdaADAgECAhAOmxiO+dAt
 # 5+/bUOIIQBhaMA0GCSqGSIb3DQEBDAUAMGUxCzAJBgNVBAYTAlVTMRUwEwYDVQQK
 # EwxEaWdpQ2VydCBJbmMxGTAXBgNVBAsTEHd3dy5kaWdpY2VydC5jb20xJDAiBgNV
 # BAMTG0RpZ2lDZXJ0IEFzc3VyZWQgSUQgUm9vdCBDQTAeFw0yMjA4MDEwMDAwMDBa
@@ -295,34 +385,34 @@ finally {
 # Z28gTGltaXRlZDErMCkGA1UEAxMiU2VjdGlnbyBQdWJsaWMgQ29kZSBTaWduaW5n
 # IENBIFIzNgIQB5zg5NEUf4XNOXPPdi036zANBglghkgBZQMEAgEFAKCBhDAYBgor
 # BgEEAYI3AgEMMQowCKACgAChAoAAMBkGCSqGSIb3DQEJAzEMBgorBgEEAYI3AgEE
-# MBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCBc
-# 2qSb1LKSpRlJBVVk6LTvqxSMPszv6ca84o4n9RdZNDANBgkqhkiG9w0BAQEFAASC
-# AgAAVyk263Fhd3FMQ47swrHIFGrS3g43iiWKgrmCGallqJw+/L4C+BtUgKgQ6+FL
-# Q77biTQy2vVBXCqAbYiR+0kakSASbN4PBMpKsiHkniE5+wXzWCsG9eI0rsfzswGP
-# MIpT/NWY2PHLpn2NVfldxiV4sdOAgWNPofhrcZ8T5bPG5a58PwcSds1sd4CL2ftQ
-# VSI+VBjrCLpHLVk2cddMrXURPgxXYEGva8EHZyS8c3JUzrIZrjKm/hvU0PIiIHkS
-# ktDyEbwn+gNsU9tXI0bPcDNlnLucDyFqy3KV993xg+k1yuyDGgIcPSIfKvwjipP3
-# 3ASXhVtSLfPIUnNMeIoquNbF232zFLpmDDOqfdt2JePeUJA3WagUeocC3JbMlUd0
-# xQk1DjeFAbmSC472DMSqVsWZWRHMUeMRvHUeb4iWWbCF/1Rndsa4I5droZ7g9yLy
-# UnaoppLXHpP/VCrPMyqtinOV4vjU3S6Edhon8YFlH+0tQvCCcZ9dxCMbjA0hsZV/
-# x1CW0fpxKxYSs0WsF0adxd74OGyAfEYwocUBQ0teeyXnzJahffhVuKPYl1JTw6JI
-# +957cMntF3pMZqOQ538yMN3YrgGNudXXJkfOb++lhrMsmDLNyFjbTDYlcAaNQ4BV
-# eaX8rUkyGVIXcLVorZIZ0OyQKhYwMt/Bs/OjIHqYoQbb3qGCAyYwggMiBgkqhkiG
+# MBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCAZ
+# xk8N/5iZlfkcH67i/Ct4DRQM7QQkfgflZCLthBhZ4zANBgkqhkiG9w0BAQEFAASC
+# AgDs1GUv7T2ONS2uLNpfraWLNpLmRkFxlBrbPAO7R2HpscF9eacSfnJHgHpmHLd4
+# LQc3WWUjfBRLUokjJHPOQC5srSjt9uBzCTPQ0u0jXcMA9ymOxdRRto+gEIYGeQZA
+# KklG/lPXiOsjtkgBrt+Fluv6r80GyEnvs7GPG4XwTR3ZM+cOwilvk/QEm1iEmm8D
+# BFdv6mgqG7y2Q9VWxtYu+K530P+AVdEk2TcpNR32FaezKIMbvuAqQHsFb+0h7syx
+# mRUZX1lh7SNu3kBw65Ck0vi7n2dEw81sWPKHn0jR5Ker6I/4QuyM0IyxyEGHKHf4
+# EQ/xfzWVfPJEI2fNmN0Gnd4XMgelPxHcQRPkBrAT1p6A1kytofmRvyAgiw1hHQRM
+# PkZ8YEpSFDX1uLv87sE9Sypx8FbFLI4NepMTucZzgYkBBr0Q+3FyajE1T0cazUzX
+# emgRD08XTNtyf1ZL3i7fhwRUz847O/SlhPrB5paPhxr3xrFruwgMzbiE3j04Ek0o
+# kmvjrd3fp60Cg44u4fovcr24QHQ7qvNNxjz0DvqRdyN55KqREdqYvCvjBkEoH4nJ
+# Gc26lWvNUUqtVpDZjbU+xne0VlMLY6PdnZCrpLCNGUVScv7mFc2wDYTfcFD0L6G+
+# rb+A5Mj1szMg8V9zBl2DyZo4HGQYd5EPlm7fj550EZshLKGCAyYwggMiBgkqhkiG
 # 9w0BCQYxggMTMIIDDwIBATB9MGkxCzAJBgNVBAYTAlVTMRcwFQYDVQQKEw5EaWdp
 # Q2VydCwgSW5jLjFBMD8GA1UEAxM4RGlnaUNlcnQgVHJ1c3RlZCBHNCBUaW1lU3Rh
 # bXBpbmcgUlNBNDA5NiBTSEEyNTYgMjAyNSBDQTECEAhP3DNPfkVO28MPj/mSGDUw
 # DQYJYIZIAWUDBAIBBQCgaTAYBgkqhkiG9w0BCQMxCwYJKoZIhvcNAQcBMBwGCSqG
-# SIb3DQEJBTEPFw0yNjEyMjIxNTE2MzdaMC8GCSqGSIb3DQEJBDEiBCDXXw2doIJK
-# qgU0c8GyTN12UANoCdbu2HW0IQ6KuLiK8jANBgkqhkiG9w0BAQEFAASCAgBjtna8
-# jAiOpXCIjiPEE1rTmVVsGXfaDO+f7VrrVc6u2J4Op4QW8D1xfASU1zmZP3VdbvkK
-# C8vAZ2i0lCyrj6iafM/vslJmdxvqunjNhAbsnxeSdFM8/+5dXbMSYaxurX1THalA
-# Z4O6dn8BcNVcBQOZBUSz2wh0Qog6y25+bIqxdrEmge6XBFdHOspXzHfiVd6cPyBC
-# rcI/RObixX0s7A9r+G3W6FODVoDlas9RAbBOdGjfzNE/E4thhZetF/AnIrtOAkio
-# hp1qPByn76L/+XFmysKooOVwtghHwAMsOaXoU684JHE+p3xAMhwsqPC+edABJ0nU
-# RxE4tzK0YgFYvgpVAWlP4MAUAWAF+nK27KP18HXTv40g/s3/5ucXd8q+2XF2uSTZ
-# PFSR2mtYG7oT/YfBOeOsFxUi2/m9GBKppkulzIu94ZWzvu9IvJeqCUBz+uLOGrpo
-# plpXh2brrYLz9MJ6A+Me5YC9g+TuU++A2EliHhrzlEPZnc8s8atYzuYrAn0CLxJE
-# 5KjAq7wqcYzI+WfMoZkUem7FyVbKUOVt+gJ677kEHZ/GznozmRAOlwK+lv/n2bRZ
-# vNvnlaAPfDOk0eZzTaKhPnsILwYBdbuod+hmceKMd7GZfGOvcTkM4zovxTsw1uU2
-# g8OHbnNBWkCUdVw8GOFTzrhkRQEOxOG1aiOaxQ==
+# SIb3DQEJBTEPFw0yNjEyMjIxNzU0MDFaMC8GCSqGSIb3DQEJBDEiBCDEDHoZBJhL
+# oyMHtJaScD0+xT78BKhe9FvBICfDx6J1kTANBgkqhkiG9w0BAQEFAASCAgB4cNXb
+# dtcXI+dPlzAGSnDnf8gFYTplog9HI7b5zwIKo4JyEFrGEKhHDFmDm4wWk91E+xq1
+# aXZksi1cEcd+rNaOfs2LEleYWzCNqfdGEwX57q12rNNyC16/yjrJ9KqJ69zP6daC
+# Jz4D9v5AJYxLwIApuarBgiZ4xuvgA+PmHV4HvfRC3AroI4TakpBL2rhotNbhYMnd
+# UDgtm5eqMtbW7Ona9Gj+4czobRz8tdKP0uwVAfygqHBmUN9P6JCJ68lS9hC67+D4
+# /BGXYGwAQ4Sz9D6QXnmGK4gCREsPDhewpSaSmWjiUKpnFnlYGVefHZ3BnP2qys2X
+# j0WpRLcvey+iN/+haUmbkvsPPn8aqNrYxBEoA9cBaSzD0QToi/jqB0WPDHqZ5xBO
+# Ubf6UedNWl5Rz4qAtKrMHLcyrwPZOZIj0zkl9y5rqppVjadHFyjBgZo9NWz4B8ao
+# g17Z45gnZKLIIzmZD2zaccnehhCDDsAwax5IM72HZ1h2VLVovzFgNznNJCuxmGwz
+# Woj30agMpcDq4Rqc+LvpsyZshlUvrmWAkffkFW36RhbGU/aE8nq1Ledqt37cXYrB
+# sM6ud+MSCerRdOpm4kThDAzzdmJwkEUui78I4fcn4tSW3O8eE3NxyoNvnDS2vqX/
+# Y0Jg4iIdpyRdd5YT9/6YruzKX2oasdvNrHMdIg==
 # SIG # End signature block

@@ -40,7 +40,9 @@ For best security, use a valid certificate
 
 .PARAMETER CertificatePin
 A 64-character SHA-256 fingerprint of the trusted HTTPS leaf certificate.
-When supplied, certificate name, validity, revocation, and pin are validated.
+When supplied, the exact certificate and its validity dates are checked, and
+reported revocations are rejected. The certificate name need not match the
+WUG address. Verify the fingerprint independently before trusting it.
 
 .PARAMETER TrustCertificate
 On first use, displays the observed certificate fingerprint and prompts before
@@ -318,7 +320,7 @@ function Connect-WUGServer {
                     $Protocol = $saved.Protocol
                     $Credential = $saved.Credential
                     $IgnoreSSLErrors = [switch]($saved.IgnoreSSL)
-                    $CertificatePin = $saved.CertificatePin
+                    if (-not $PSBoundParameters.ContainsKey('CertificatePin')) { $CertificatePin = $saved.CertificatePin }
                     $Username = $Credential.GetNetworkCredential().UserName
                     $Password = $Credential.GetNetworkCredential().Password
                     $_fromVault = $true
@@ -358,7 +360,7 @@ function Connect-WUGServer {
                     $Protocol = $saved.Protocol
                     $Credential = $saved.Credential
                     $IgnoreSSLErrors = [switch]($saved.IgnoreSSL)
-                    $CertificatePin = $saved.CertificatePin
+                    if (-not $PSBoundParameters.ContainsKey('CertificatePin')) { $CertificatePin = $saved.CertificatePin }
                     $Username = $Credential.GetNetworkCredential().UserName
                     $Password = $Credential.GetNetworkCredential().Password
                     $_fromVault = $true
@@ -379,7 +381,7 @@ function Connect-WUGServer {
                             $Protocol = $saved.Protocol
                             $Credential = $saved.Credential
                             $IgnoreSSLErrors = [switch]($saved.IgnoreSSL)
-                            $CertificatePin = $saved.CertificatePin
+                            if (-not $PSBoundParameters.ContainsKey('CertificatePin')) { $CertificatePin = $saved.CertificatePin }
                             $Username = $Credential.GetNetworkCredential().UserName
                             $Password = $Credential.GetNetworkCredential().Password
                             $_fromVault = $true
@@ -526,7 +528,7 @@ function Connect-WUGServer {
             $certificateParams = Get-WUGCertificateInvocationParameters
             foreach ($key in $certificateParams.Keys) { $tokenParams[$key] = $certificateParams[$key] }
             if ($CertificatePin) {
-                $token = Invoke-WUGPinnedHttpRequest -Uri $global:tokenUri -Method POST -Headers $global:WUGBearerHeaders -Body $tokenBody -CertificatePin $CertificatePin
+                $token = Invoke-WUGPinnedHttpRequest -Uri $global:tokenUri -Method POST -Headers $global:WUGBearerHeaders -Body $tokenBody -CertificatePin $CertificatePin -AllowCertificateNameMismatch
             }
             else {
                 $token = Invoke-RestMethod @tokenParams
@@ -584,8 +586,8 @@ function Connect-WUGServer {
 # SIG # Begin signature block
 # MIImiAYJKoZIhvcNAQcCoIImeTCCJnUCAQExDzANBglghkgBZQMEAgEFADB5Bgor
 # BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCANlXhfNLqbADQu
-# sTggjtj68t6fdrmOMKwQkRyC67lJg6CCH5owggWNMIIEdaADAgECAhAOmxiO+dAt
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCCo5VfCtJELIRYw
+# 3NjFz/cxZBmMPn5/i47d3Vf2i47hj6CCH5owggWNMIIEdaADAgECAhAOmxiO+dAt
 # 5+/bUOIIQBhaMA0GCSqGSIb3DQEBDAUAMGUxCzAJBgNVBAYTAlVTMRUwEwYDVQQK
 # EwxEaWdpQ2VydCBJbmMxGTAXBgNVBAsTEHd3dy5kaWdpY2VydC5jb20xJDAiBgNV
 # BAMTG0RpZ2lDZXJ0IEFzc3VyZWQgSUQgUm9vdCBDQTAeFw0yMjA4MDEwMDAwMDBa
@@ -758,34 +760,34 @@ function Connect-WUGServer {
 # Z28gTGltaXRlZDErMCkGA1UEAxMiU2VjdGlnbyBQdWJsaWMgQ29kZSBTaWduaW5n
 # IENBIFIzNgIQB5zg5NEUf4XNOXPPdi036zANBglghkgBZQMEAgEFAKCBhDAYBgor
 # BgEEAYI3AgEMMQowCKACgAChAoAAMBkGCSqGSIb3DQEJAzEMBgorBgEEAYI3AgEE
-# MBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCDg
-# crMfrUkakBj8pGjYu+8VjhZid8X1nxp/a9PLRRNY2DANBgkqhkiG9w0BAQEFAASC
-# AgDLLFCVlpnbxgNB151DSud0WuQ4t++e/xNXjrGj2Ysa7Wm/8TZbo2qla/bsmR7y
-# I0J/jtCy7k2s0ZXfYA9JDbg06UH4+JzKwD0ESnpt6DMUMoIdunalOeBv3A+QxARB
-# g0gcg9ELZkshbgr3HDdLmDj7o2nau99cl8/tpfPmS6yMPPkSgf5Akt4QIXtOF7KM
-# s0eFMYUO3m3NZ4huxhmYCANDsy8hbyJYxs/NrtwJOTnwkJ66/OoZVNPIwFzu+MKv
-# qdh86q1UZ8b4unY+AURt+vuX+UsMhb5q67tcQsL+aCwp81mFzzDN8dpWpbyogF0M
-# sy6L+E4RPKceQSZA9A4/PTWWpXTM4xgOHORJwG+pyCTpTTaKc+9NlRAgMBTd8PbO
-# Zzb9a3ctrIx4WiAAuqQxx6Y+tD3BfDbcZMXLZhMPdbLQ3MHt/NL4709sNW7eZpKU
-# hwJbQBo3FN2VqoDYQ2u/LslstTF6o0wArMSd5+useWUdUi0+gsTNOMMtKVL+upst
-# itek58Xe0Tjh3fl52cPOxZQ9E99/kbSs2pXXzS9bm52C1jnG1xX95someRFfKxz+
-# wc3fFOScY2EFcEub70XstQRCOwe1FbzWZKkOIsgOu6dmZCyL54OENBZrC4Y8dAH+
-# 07nJHacc3Z0zmPt7D/ITZms6+0CWJVmGre5XYwaC2b7zxaGCAyYwggMiBgkqhkiG
+# MBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCAi
+# cqNtzvqJGqEQ714QbNrf2QapHmWkIIvVq2IbmOATpDANBgkqhkiG9w0BAQEFAASC
+# AgB6sXY80TobbJMCTqKthyOdx3tq0wtb5rGhGTRHqzhnixcU9QtGhduOKcqVqQKE
+# xhJ6GEeHnLo0tkiMxgXhw7XMkz5UVAH8ZsAPgQzs7UA2vIW2y/kkinhnC1W4V8Dt
+# rc4dLkUeGUfX+IGVMYhJIMwjSLHKxFh9Uc5ZJZKJD9TCINuH+6dq3Z2N3+j4I+FX
+# YyQaAnx6SwUmHMOuOD/rNy27UESD2wx8dxAQTs82PYKWhrXMcXMaEQ78wVsUfc94
+# unEK8En2V26ZyciGQKsrH4LWYvlpDXOuLwGWs/SkJwiIWLE4GC7lGVrzTnIuoMV2
+# X+gazrT1BPadGIoIyALarJoy8l75gXZ4Q08PPLBnaUx2HFMFdUGNamUA8bQ0uVEh
+# IiqiV/dMI1A45K86yQiPs3Up1czW2ALDeK4Ge8Akt9ju6mW0JyU0uapVXp5ECpgd
+# jRfg2AODCNnOmQZJJkw7cRG+WjXBGR05CMg3kIJV88jeCWvb5+xd1koqspN9+Xiu
+# QARrtz08gP8QMZ72p8ePm3fEcHooCBGg/jChQp45xulWpPswCCPENXWX5GPXJaW4
+# g0DsI2HJxTZHbo/9gLz51hdRythahYIgdoO74kMQZ3aCUY6382kh9D32ZrCR8XWS
+# CsL9gEdasXNdF5xIi4lL34gqmVmuSskAky8M89oAW7OII6GCAyYwggMiBgkqhkiG
 # 9w0BCQYxggMTMIIDDwIBATB9MGkxCzAJBgNVBAYTAlVTMRcwFQYDVQQKEw5EaWdp
 # Q2VydCwgSW5jLjFBMD8GA1UEAxM4RGlnaUNlcnQgVHJ1c3RlZCBHNCBUaW1lU3Rh
 # bXBpbmcgUlNBNDA5NiBTSEEyNTYgMjAyNSBDQTECEAhP3DNPfkVO28MPj/mSGDUw
 # DQYJYIZIAWUDBAIBBQCgaTAYBgkqhkiG9w0BCQMxCwYJKoZIhvcNAQcBMBwGCSqG
-# SIb3DQEJBTEPFw0yNjEyMjIxNDQxNDlaMC8GCSqGSIb3DQEJBDEiBCATpDhKevtY
-# OFt0GBa+vIOGbC5bnzDm/gph7f5Ob83hajANBgkqhkiG9w0BAQEFAASCAgA+G0ma
-# vWcrwWeNQ4NCwPR1C4RgmI6190T7WV6y5wEqJ+NuwFf2kYVbFdNmHRwA8mEmuEgO
-# DUQ93qLfogAnGSR/MnZRlLraDODKqD52aVyHCq7IAO288EohB2dfMi+xgjywfrtT
-# WHxuzX46AjqY3ApNNt0zXi9WfEUwUHXnbC1DZxGDor25Op9pFOsJeJsDHkurYBe6
-# x0NkaDUo22wIDcXv6bexDnn/sgP55y3cmwcwKpCYufdrozfzrcEKY5EvE33UTmhc
-# P3EIdHhCw22d4BfGp7fMlg8ckkXXqADhCw2xGYGUpyalLo+nmyry26xASCachbxH
-# +49OlAXpKtLfObg0rYs6961Mzyj9TkczmA3ZhN7mqJQ1L7iHRgPabwbJpxasWR+3
-# hbP3F9ELeZ39uca1LBBQxAE3p7FAJsHR2MiuNwBaUagxGmnDDMIuo3X8dwv7gVtb
-# +wkaN7Kjlnh+3+XdxScZ1HSbtjb2yCmulKuqKQMBNr1ayk7nYSil3MGnY4C86s79
-# N8n7gHe9cQXk4saNHqeiMvk6Ohjliwh0GbcdarMFgiuaweTwpjhBusgQJUQhAjB6
-# 9CxNbADIVKiL48UshB62Nsxg4XStWHGB3U203SxFROmS2hTBDwwZdLnB8OUvU6DO
-# 7XHn3OrE5faCI9b5cy4/gL+TqcSFqrx8ORcPEw==
+# SIb3DQEJBTEPFw0yNjEyMjIxNzUzNTZaMC8GCSqGSIb3DQEJBDEiBCASmmO9E2yU
+# SRje3LQ0j5/NITZCxfuRnlPm9/NxiTZU2DANBgkqhkiG9w0BAQEFAASCAgCVbdF4
+# 161qKk7O1Tj71cZyHGhs+FfOLQJlkrQVNZm7pnQuBt4sFLke34DY9qVvyp/OMm5S
+# PmYIfLBXozi4eEBtYc7jLJVjvgsnnuqaaPTk78uFlhGdG8HNpd84BNaf8YO6wGxm
+# toczW980j1UFSq8xdGTOcwoXi6i3G363L33OoihvUgP0ukK0X7TxRL8iJfXXMMS2
+# IXOtbwGURNw3XBQ98PYvD6jlsoZ2FFAFFP8zna7jmupYB12PkykBZVsGvFOlHgF/
+# I7PMezTMzeZKTJukPONXfXGKRx7sEdLFoQk9/NbpD3eYXqFqODO9/5RIrtkjKtrj
+# jBDd8/ErEal0pPmm8AY315HGdIm6JtUdOVUYbRm61qQKWAvdV7U/JLtWkA39EY5P
+# 9gkD9ikh2D8Uy2RHAZn0Fj/xz0ATlqbnvPsMM46gYsrrH/6Aq0svQrfUWASSemeW
+# uE6V6ioObbmXqBVsaiNjks7bTnYFqbte9AKKGvi/i8jMdQBanv0FqTdjb0PncBkk
+# fJ8N21L4HyrqP4/h2L7ISLb2XOHJ4iU72t3qtrs9Q8WZA+yc5hO99BLkClJMzIZs
+# ZC/40b+dPLqXsRED4WimOqQdBXXEsuCBy57nWiE/ljypSSv4JikCJJ/AFAI4eGyW
+# pUvDqJ08rrNoB2VE0O4pVH1r/2wbCQQT9aNTGw==
 # SIG # End signature block

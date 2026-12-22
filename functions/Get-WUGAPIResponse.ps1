@@ -98,7 +98,7 @@ function Get-WUGAPIResponse {
                 }
                 foreach ($key in $certificateParams.Keys) { $refreshParams[$key] = $certificateParams[$key] }
                 if ($global:WUGCertificatePin) {
-                    $newToken = Invoke-WUGPinnedHttpRequest -Uri $refreshTokenUri -Method POST -Headers $refreshTokenHeaders -Body $refreshTokenBody -CertificatePin $global:WUGCertificatePin
+                    $newToken = Invoke-WUGPinnedHttpRequest -Uri $refreshTokenUri -Method POST -Headers $refreshTokenHeaders -Body $refreshTokenBody -CertificatePin $global:WUGCertificatePin -AllowCertificateNameMismatch
                 }
                 else { $newToken = Invoke-RestMethod @refreshParams }
 
@@ -140,7 +140,7 @@ function Get-WUGAPIResponse {
                     }
                     foreach ($key in $certificateParams.Keys) { $responseParams[$key] = $certificateParams[$key] }
                     if ($global:WUGCertificatePin) {
-                        $response = Invoke-WUGPinnedHttpRequest -Uri $Uri -Method $Method -Headers $global:WUGBearerHeaders -CertificatePin $global:WUGCertificatePin
+                        $response = Invoke-WUGPinnedHttpRequest -Uri $Uri -Method $Method -Headers $global:WUGBearerHeaders -CertificatePin $global:WUGCertificatePin -AllowCertificateNameMismatch
                     }
                     else { $response = Invoke-RestMethod @responseParams }
                     Write-Debug "Invoked REST Method without body."
@@ -155,7 +155,7 @@ function Get-WUGAPIResponse {
                     }
                     foreach ($key in $certificateParams.Keys) { $responseParams[$key] = $certificateParams[$key] }
                     if ($global:WUGCertificatePin) {
-                        $response = Invoke-WUGPinnedHttpRequest -Uri $Uri -Method $Method -Headers $global:WUGBearerHeaders -Body $Body -CertificatePin $global:WUGCertificatePin
+                        $response = Invoke-WUGPinnedHttpRequest -Uri $Uri -Method $Method -Headers $global:WUGBearerHeaders -Body $Body -CertificatePin $global:WUGCertificatePin -AllowCertificateNameMismatch
                     }
                     else { $response = Invoke-RestMethod @responseParams }
                     Write-Debug "Invoked REST Method with body."
@@ -196,7 +196,7 @@ function Get-WUGAPIResponse {
                             }
                             foreach ($key in $certificateParams.Keys) { $refreshParams[$key] = $certificateParams[$key] }
                             if ($global:WUGCertificatePin) {
-                                $newToken = Invoke-WUGPinnedHttpRequest -Uri $refreshTokenUri -Method POST -Headers $refreshTokenHeaders -Body $refreshTokenBody -CertificatePin $global:WUGCertificatePin
+                                $newToken = Invoke-WUGPinnedHttpRequest -Uri $refreshTokenUri -Method POST -Headers $refreshTokenHeaders -Body $refreshTokenBody -CertificatePin $global:WUGCertificatePin -AllowCertificateNameMismatch
                             }
                             else { $newToken = Invoke-RestMethod @refreshParams }
 
@@ -267,8 +267,8 @@ function Get-WUGAPIResponse {
 # SIG # Begin signature block
 # MIImiAYJKoZIhvcNAQcCoIImeTCCJnUCAQExDzANBglghkgBZQMEAgEFADB5Bgor
 # BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCC3p0aAMHdi+EjV
-# UBr4Do+W/J1HD0UjxiDbAivjw3P43qCCH5owggWNMIIEdaADAgECAhAOmxiO+dAt
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCDq7TghRzdZJLc4
+# OgyxneiGHCUl6MTd1sMeIDc1cCy/sqCCH5owggWNMIIEdaADAgECAhAOmxiO+dAt
 # 5+/bUOIIQBhaMA0GCSqGSIb3DQEBDAUAMGUxCzAJBgNVBAYTAlVTMRUwEwYDVQQK
 # EwxEaWdpQ2VydCBJbmMxGTAXBgNVBAsTEHd3dy5kaWdpY2VydC5jb20xJDAiBgNV
 # BAMTG0RpZ2lDZXJ0IEFzc3VyZWQgSUQgUm9vdCBDQTAeFw0yMjA4MDEwMDAwMDBa
@@ -441,34 +441,34 @@ function Get-WUGAPIResponse {
 # Z28gTGltaXRlZDErMCkGA1UEAxMiU2VjdGlnbyBQdWJsaWMgQ29kZSBTaWduaW5n
 # IENBIFIzNgIQB5zg5NEUf4XNOXPPdi036zANBglghkgBZQMEAgEFAKCBhDAYBgor
 # BgEEAYI3AgEMMQowCKACgAChAoAAMBkGCSqGSIb3DQEJAzEMBgorBgEEAYI3AgEE
-# MBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCCj
-# QNaY2CMqUaL8nEg7wZ6TEKd+ugwu4zcgSLRsm5As6zANBgkqhkiG9w0BAQEFAASC
-# AgB3NzHSho8VT3e6ZrBkqxsZwGeJf/1LkdimJ3qU1jxgO5AyClXdbX/q2MRLBhgy
-# uIec2ZYaE5hlzU86fnm3UlToFbjnsjeGfAMUzQ/ERjcoNlY2hZerZuio0FezezIf
-# OlxDlTe9iW42CVQXaCwUA7xEBS9tNz5ZbMYyBWHrKfNk40uokSSBvUn0w9SdCLIg
-# u6X7ZxtV8dBg06mBxRtppCYIp/T//iJqnKWVPOuvzEASTVXSzIO+OILrpupRwY48
-# VKxXHCTCUQJ6vIhJikDdTjgOSjtSb3/j1TUgGTbGKKeFCawy5pZk/y9ZKG9rFTKt
-# E6Gv7YoO15iH4KMkW1/+K4hG9uoQdqT0Gprzs7VPJBUPSsx6W9nGdMKRAiPa4s2u
-# kKXukR92x2WghsgdqpZabpsM3qLqxz17eyfOLdrUpvKRhLfgxDfBj/7JG5RhpRe1
-# hr/Ji42rOAraMZSMLgbgIs/OByxbDpm0mzUK7A/0omchWUxvwS7NYWaxDUbQj+Pw
-# SeofkE1subDHkUX3F7Qz2fMN6B6w6ossAlKuxj+LM0UAIaw9Vphbe2H/EHLdRqD3
-# BPHI8hcRl4NNsWOKD1DuL5ob56KaUz11+hAKRjSHG6upWdrvJ/fs8FD1NPXLlWXh
-# Z1bkdF0E+FIcGedGfWp/EL2Ki5h3c1bmkJBDsQ3no7xoBqGCAyYwggMiBgkqhkiG
+# MBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCAC
+# w4RVF63sZlxZDCA39b657UkipMHOnbH3A75t7bVhGTANBgkqhkiG9w0BAQEFAASC
+# AgA3EGy/jpjtwxz8KBqSo3MsWhtHM2zF6XHvvP5VXomt6cOGahHHk4nKzWeKrQUJ
+# Y4DsH5ruRlqCXVOh8cdbps/lMMQNNBHLiSLxTcnaPnbu5kHWIeD8xMnXC5mt2/28
+# ICeDpR3J9Im+vspBUBOUz4jNoE0moyRrirE/PMvl2sSI+cgvzYbd8zPZvGqm70vy
+# 0UsrV6RUZatvinMtTmZOH1ZoGbzxai2b2bcv84QwREWu2SEMJPcIj0B1N5UYbeSh
+# 5yPZXLPfibdnf8A4W9x4+afJEGcGKIwYw1eSQSrYqbVygikCsZP47fxgiU9p810+
+# 033DqBSAyQuDkmTBGSyu1WoiLZx0hgcy/EmX6MP/2LTQYrUGjQzxg0TDIwZnHR/g
+# PyVc3nBg1RQdh8OzK8YNdsPC9XBNrD6YPYoR/oE/FfWhnEsROKnEyIYB2Km2AK7r
+# NfyUI21Nd4MJGt+m1YwYjvaQ387gm9/ICz/EAY4IxV9OyLyZX2HZJWclMAiQxF00
+# 0kUxvO2lX1Hq+NnOSfIZ22MMxSZJfHsc9P6rYVU0NU8Ae0+25qp512GCfZtfN/vr
+# uyprE/k0NJ4KpTPGAcW8vIZ4K7DtVzPJTAJXvzeQCQKuTbExewWuLfV2YDHsx6k/
+# 9FNJeV1nfZyJGvpNauE2HFUJ8XCMM2KLJqLBFJQdHHTnfqGCAyYwggMiBgkqhkiG
 # 9w0BCQYxggMTMIIDDwIBATB9MGkxCzAJBgNVBAYTAlVTMRcwFQYDVQQKEw5EaWdp
 # Q2VydCwgSW5jLjFBMD8GA1UEAxM4RGlnaUNlcnQgVHJ1c3RlZCBHNCBUaW1lU3Rh
 # bXBpbmcgUlNBNDA5NiBTSEEyNTYgMjAyNSBDQTECEAhP3DNPfkVO28MPj/mSGDUw
 # DQYJYIZIAWUDBAIBBQCgaTAYBgkqhkiG9w0BCQMxCwYJKoZIhvcNAQcBMBwGCSqG
-# SIb3DQEJBTEPFw0yNjEyMjIxNDQxNTZaMC8GCSqGSIb3DQEJBDEiBCDVTbsRxHAx
-# hX+fvBQ4XY4orYlT+cu/NtGpBFfS6L8Z3TANBgkqhkiG9w0BAQEFAASCAgB2JFPE
-# Ex3T6shbUTOD0mg6m1Xspf3nlzZTbymR6nwuaCBMG5vzFY4Qn+bRJfw2mkD6caRl
-# rZpKMp9OaZlNhcgBVwkMSdaVzm67jzgtxrzIaaNo0LEPaAjKJJRB3x7V8Yemh9PH
-# Rq7+40OSP4Emhlrqvq89du+AuPJydrUHMbZezcj/vAyaytJ5/uL+Mh49fg8msCki
-# gUNFh9k0aoIzkylPjq48l3InNWRdaq7czeYysF8rKuDxC6qPyMVQL5u+/J/7jOGf
-# 1nwaWZ/QGHXMwTCff1DZLWOESf5Z1L2zcxg/kFSUvfDgk7xmSiT5Rw4uCILBuoNS
-# d/y4xLnPQt4lOp5G+Va2Qf9l1yRLfAra5dK3h5rY138exfjgVyzOFjb1fsOesj3q
-# BzNJ6sUswkDTxYaZsPdsdupPV2MEIt5u9OBFJyN7fbWKvC+4ftvuZLkeasAOojd9
-# Trivh+sC+ofgstPV/fK2Mp4nbBp5ISrW72eQSVUCAXQdspyZIdaQnopgBHDKoeB4
-# UAZo1DXi9k39KHKvs0fiN16wei1n4FoCkPjXI2fSV8yE5XOFuol6mI+H1UAk4JeF
-# ph4mxTnpTUv6p2jGVAtB1tHiNMzsF+B1cLjq8X0DAJn41K7P52ATJG0IbVmt8euH
-# z3C7JyIl70Dvojh+Xqxnok7DNteUqMbdLeq4Ig==
+# SIb3DQEJBTEPFw0yNjEyMjIxNzUzNTlaMC8GCSqGSIb3DQEJBDEiBCB1pgh+yuCX
+# CLGtrxZJ1CpRONzxTFFw72XYCXjIFhUGuDANBgkqhkiG9w0BAQEFAASCAgBneE2J
+# OQh7g1N1/ZGpevG2/jTCaUzeQ64UspgC8oJkodaptqhxzO4lZoQB9Pq0kt3sVtMz
+# EDql07RyU2I9Jlwbtm0qjaa8DJ3bWzPpnh2OXMLeNVQ6tFgPfgq1Bx2RSPp9P88E
+# s72+Lwz2wmgyBmY/S/8jAm1YFFmfSHOTQ2zeteOaSAB4Dq/HDfGyaxCNmIIZ5zVb
+# cE/W+8kjoacKXFwbvSGRC2yd1muUgqe2dPnQPcv1GVMxDiFBLNvaqnticpabLVkz
+# 0w0l6cfHRvdxfuxwlX4QuIvRVWrxZg3bF638lXtsH5zHVfmMCZZNfqUNEvVWokHw
+# 2kBR11h8fwiwqs1m3Jgn2rblp+ig5HTaBnGq+posqWkNo9wpgzXStL5SQiQ1jM4l
+# r87hLZZgjHu/AKc4sOvvA1SqNw6Q9TK7d2KxD+rdLNNrMlcnitxFSMFRDDpE5afd
+# /BqrUSXKzLdJ9u1wf+JEWMX2tkMngUbNouu/l31+kwbu9cNG3B3CxGarM7jYWIvb
+# +dTohnOQykfZi0I7Z9u+0EZg+NSrr/FALw39tdv53jB6FTItIUOyzE7XRPGTfqJL
+# LOzTXGXUfVyMCC0UzuehXxZbakIi8Zb5gT8od910dtYqEUAtNT4B1fZkqwvBYPoX
+# 6eh6g5mmiL/3ll7n0qCCLn82jA+Ake6wyUzUZw==
 # SIG # End signature block

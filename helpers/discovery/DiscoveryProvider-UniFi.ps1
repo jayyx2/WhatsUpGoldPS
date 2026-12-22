@@ -6,7 +6,9 @@
     Uses the local UniFi Network Integration API with a read-only API key sent in
     the X-API-KEY header. WUG monitor templates use controller-specific endpoint
     URLs and a static custom header because WUG does not expand credential
-    variables in REST custom-header property bags.
+    variables in REST custom-header property bags. HTTP 429 responses are
+    retried up to three times, honoring Retry-After up to 60 seconds; longer
+    server-requested waits stop the request instead of retrying early.
 #>
 
 . (Join-Path $PSScriptRoot '..\DiscoveryCertificateValidation.ps1')
@@ -41,9 +43,40 @@ function Invoke-UniFiNetworkApi {
                 return Invoke-RestMethod @invokeParams
             }
             catch {
-                $response = $_.Exception.Response
+                $response = $null
+                $exception = $_.Exception
+                while ($exception) {
+                    if ($exception.PSObject.Properties['Response'] -and $exception.Response) {
+                        $response = $exception.Response
+                        break
+                    }
+                    $exception = $exception.InnerException
+                }
                 if (-not $response -or [int]$response.StatusCode -ne 429 -or $attempt -ge 3) { throw }
-                Start-Sleep -Seconds ($attempt + 1)
+
+                $retryAfter = $null
+                if ($response.Headers -is [System.Collections.IDictionary] -or $response.Headers -is [System.Net.WebHeaderCollection]) {
+                    $retryAfter = [string]$response.Headers['Retry-After']
+                }
+                elseif ($response.Headers -and $response.Headers.RetryAfter) {
+                    $retryAfter = [string]$response.Headers.RetryAfter
+                }
+
+                $delay = $attempt + 1
+                $seconds = [long]0
+                $date = [DateTimeOffset]::MinValue
+                if ($retryAfter -and [long]::TryParse($retryAfter, [ref]$seconds) -and $seconds -ge 0) {
+                    $delay = $seconds
+                }
+                elseif ($retryAfter -and [DateTimeOffset]::TryParse($retryAfter, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AllowWhiteSpaces, [ref]$date)) {
+                    $delay = [Math]::Max(0, [Math]::Ceiling(($date - [DateTimeOffset]::UtcNow).TotalSeconds))
+                }
+                if ($delay -gt 60) {
+                    if ($response -is [System.IDisposable]) { $response.Dispose() }
+                    throw "UniFi returned HTTP 429 with Retry-After greater than 60 seconds; retry later."
+                }
+                if ($response -is [System.IDisposable]) { $response.Dispose() }
+                Start-Sleep -Seconds $delay
             }
         }
     }
@@ -697,8 +730,8 @@ Register-DiscoveryProvider -Name 'UniFi' `
 # SIG # Begin signature block
 # MIImiAYJKoZIhvcNAQcCoIImeTCCJnUCAQExDzANBglghkgBZQMEAgEFADB5Bgor
 # BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCDzzUmm2YwNTEn/
-# LEyQXP8fLgodo3aD+4HjfFOuuXuKXKCCH5owggWNMIIEdaADAgECAhAOmxiO+dAt
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCC999DQGjuJvead
+# YgBhY2xV1xA27gMx/kLWfaRHYIQbW6CCH5owggWNMIIEdaADAgECAhAOmxiO+dAt
 # 5+/bUOIIQBhaMA0GCSqGSIb3DQEBDAUAMGUxCzAJBgNVBAYTAlVTMRUwEwYDVQQK
 # EwxEaWdpQ2VydCBJbmMxGTAXBgNVBAsTEHd3dy5kaWdpY2VydC5jb20xJDAiBgNV
 # BAMTG0RpZ2lDZXJ0IEFzc3VyZWQgSUQgUm9vdCBDQTAeFw0yMjA4MDEwMDAwMDBa
@@ -871,34 +904,34 @@ Register-DiscoveryProvider -Name 'UniFi' `
 # Z28gTGltaXRlZDErMCkGA1UEAxMiU2VjdGlnbyBQdWJsaWMgQ29kZSBTaWduaW5n
 # IENBIFIzNgIQB5zg5NEUf4XNOXPPdi036zANBglghkgBZQMEAgEFAKCBhDAYBgor
 # BgEEAYI3AgEMMQowCKACgAChAoAAMBkGCSqGSIb3DQEJAzEMBgorBgEEAYI3AgEE
-# MBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCBv
-# 0YHBmWEVC7+A2lTq1l3c04QfCXTxcVGEMMoSHEYHpzANBgkqhkiG9w0BAQEFAASC
-# AgDX+wqazCjh10DAZRa+7o/JYG+ywekRtyMPfrWEUVqr1ht1ZSFDM4n7QcdULmLW
-# Ycuc8vLsAg2DIAEtZC3VISUurEhSaRNb4WojoPOXaxOY2gsWxOCVzXFWTBIGc0Zj
-# timFVMcnvGVL7Ho5O1l2ccYbdZ24HxPCAwkKxV6pO2iZEM1PiXUfsi3fRXQosjYl
-# kfyp8770Ng86U7a7qCxwZh650LpAkfG9pymhQC6/+M0oCk58KhrNmXh3GZxpsJKh
-# sTreBrA+zgWzcOKpjd8IBmHjJvBd5aed4krTmAR2HzjXYRcizkkuFrALCB24irb9
-# tRIrK7cDZjNWQDDPxVLu7DZ4vIKUVbO/xCipGUJMDRMfFgJ5kio9f1N3TEYMbvhZ
-# 79Z5G3gfMMozon4QUIm7bw80mYursvGm/MqoVLqN0rVR+I/ie/xL3X/07MnDWd4I
-# FQqZUPagjaAvANR32vWnc97eWBNhlxKxPSArFo7uQ7tB0jOtOMvwmP+Pzzo7rHnq
-# ue6pFz/ssOO3fsDpdI8fd3MsdgArYUblO35OfgbrRCS87KC8A3VhmeoAdjUdKfHB
-# Ny4XcYVowFmv3HJptOoerJuDJxwBYMTEagHp65buhTeo6ujynkdymd7kXVanMiKm
-# GlyhCLJirMQmKgGVGoSstWowoO7hR/7NXy+7S+kSb2hY1aGCAyYwggMiBgkqhkiG
+# MBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCBt
+# EmMaApvfEOYc9E2HudrCFoWELX9zMKsjkx/4KubOPzANBgkqhkiG9w0BAQEFAASC
+# AgCBHoNr8fvtCU3RgztQw6cZRa7KjLM+PPvT3d+YFalLwCbntYvq8FiIfiOrsWEX
+# 2cwk0aN0QWwzMVn2/mC3Iej4OHS0XVn2F6uQ0HTFZXeBqoNRX72p6yaNdb49SwEJ
+# M0H1tl+WvwvwMEVWzq6PVD+cHDhYAQU6wIWIySjf+C/M+6vo8D14BU4ApUz5UUUd
+# wk10kO+ve4qzkG9SHDplKLWurW7sd1LLunhY9HtsULUVoTpgH97FiXH5LEY5Drzu
+# qQJRrQiUdXf9PiEZemF4345Ty384WvtMDqrEvbd+8J4Pb9SkLE2iuf0bp4S4qpkr
+# q7KC71RTbC5mjZD0YHrYNZmMVMD2nAB5seFP3zntL4cDknfH6c7aNxD7d2oOTeLY
+# pcvMhUrxsLsdW/mhuBCz8ITureHMwvIU50COUBO1WSivczTIOz2Lpuyh0y/tF7oB
+# AbYYvq2zSKHajY5IkI3+yVbJCs9JJgJApE66lyQxdjebpGaUuKHqH/hsFUpSGH5H
+# yUP+UU4i48CLpO8SXs6RlYR5mDSgoWiVQK7fraEoSh3OpbN2gWOEaowhpBRSu4pO
+# f9RwSdyqhbJqz3hOmNVf2ZX9xSMJ/41JZz/x00Ftf/sfza9QSBSOi4EL1LnQZo18
+# qLUoc0wArQ7Jz30jQiMGyQv4SQSy6sYl7Z5aQ7lvjnPTPqGCAyYwggMiBgkqhkiG
 # 9w0BCQYxggMTMIIDDwIBATB9MGkxCzAJBgNVBAYTAlVTMRcwFQYDVQQKEw5EaWdp
 # Q2VydCwgSW5jLjFBMD8GA1UEAxM4RGlnaUNlcnQgVHJ1c3RlZCBHNCBUaW1lU3Rh
 # bXBpbmcgUlNBNDA5NiBTSEEyNTYgMjAyNSBDQTECEAhP3DNPfkVO28MPj/mSGDUw
 # DQYJYIZIAWUDBAIBBQCgaTAYBgkqhkiG9w0BCQMxCwYJKoZIhvcNAQcBMBwGCSqG
-# SIb3DQEJBTEPFw0yNjEyMjIxNDQyMThaMC8GCSqGSIb3DQEJBDEiBCDP53eQ/ido
-# EWfsv9HqxD9Vm1gABNxcxpGv8zzrmzTJGzANBgkqhkiG9w0BAQEFAASCAgBNH9cu
-# ET4UDSGOJVSBwgFng6nuSe8mj7A3R1Ub1d75j8x+UQELsIpEsl4a+gqwzK9T5Xu3
-# OayYbYhZ2vnm4C9+o98Ys4W3dIrqgbe6iaaqG+fj3cgve998jFs/hBigaEGOlZL+
-# dxXhzPEd6+nN5K+cDJtCFFJlGJHwnJbnJgd+G4Sl9pivTtEMnpQisPCChkr03cad
-# jBkrDw1zcTCXC192CnF7DkVdbvwor8JgAuG9z4o4vN9bNjHjQQ6eC3yrEMiQ/BXJ
-# GqEZqKOOlwCTtrB5M5SGJiAo3LGFO4YyWRFRAKQHdJzHLj1rP5LUr4CkoNLpx+8S
-# wiqsolBEOEW4GY9x6X5RP5rWZouZzMwtUmt1qUghWg+QF9MFVAlnK4k3bOjBcIpu
-# yACNhzO/mfwMyRqEJDdDOAsJMxG+CQF/beYbXUZVM48vVOehZcpbWYc/rl1hhPAu
-# 0SYLnd6ppi4HL2XBSRkdCR+34AkGRqrjLfTLzICKI+A1LfUzqvEJMvq3Kv/QMU9U
-# cdSXH1ZCCiWSKy7ONi9a0xrkk7RJoRrbbzwOGYdn8Uac3MElQpcPhYXrNLMDeg1V
-# EDrv8bB1JSn84V/jAk1suXyByoh0k5wuGhlglULWT9vJacDtGNjyaN5HVML/GpNi
-# yU527HtnJopIUuUZLtFV/0oNPuJ3ZvIkHHKFYg==
+# SIb3DQEJBTEPFw0yNjEyMjIxODI5MzVaMC8GCSqGSIb3DQEJBDEiBCDot/wW4O5t
+# 82EaFIltmg2UXq78VnpxoTSTdTuPAXXaqTANBgkqhkiG9w0BAQEFAASCAgBhSFqf
+# c+GQW953Bb0wPskC7qFCajw7/YapSL9b2Q6kUmFBIfpOCxRPi65PbqXaET3E7KYl
+# tT2mK+2QYv9NyEvQRCAdtHPofTH/YzZy41uHKxihRVpbtfVlM8sgM8RuNgch+LcB
+# KIXuAZhfR2FroAr0aWZz7m7Pf3U25HpnDBmtW1tv7l5AsQ7gJkvzrfMfTx5qCysu
+# GT0XL7IMfSjhLMQKgH6BNeqeR+Jvo5rttFOmbhv8v3QN0iBNPSAPKu8jD7WYPXne
+# qZuKoC07nP2rZ4ekokggOgv1DAPvBJC33IN0IE5khKQuyEopKBGqg4zYkcnihQXR
+# rcLsU4sOxY62msoRawBw6IFq++io1SXhLvDxo7YanDy1BnjnbpFcvLM4ng1mjEdK
+# 5yPPX0tsdDZqwghgDuh3uvbj5l3r6UudyOizCZXZqGt5JsYvfqJcDx2LL1tFB3Gq
+# id8Gvn659Qz9zI5Pf8IoaapdYvNRDhF/ndSYdiNGlNizVhyF1wxdQCziHBmPuP1E
+# iTF/ek/n9DWkG234uIoky/HpsGqh6by+i8KsZb2FqW/G9WlcznGSDPaFQCz+eQHe
+# 34WdjZE9AMDkzk5Y8kcratq1vUDi54dxq1Q7nC9IeXPh3YSlKXOlPNvUQGCgxSoR
+# uLH126+5mJyiqNfUVrCsFY//Fa07vpNSgy+G7w==
 # SIG # End signature block

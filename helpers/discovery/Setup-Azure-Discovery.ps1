@@ -887,7 +887,7 @@ switch ($currentChoice) {
         # One library read: per-name search returns device assignments, which never match by name.
         $existingActiveNames = @{}  # name -> monitor library id
         try {
-            $activeLibrary = Get-WUGMonitorLibraryMap -Type active
+            $activeLibrary = Get-WUGMonitorLibraryMap -Type active -RejectDuplicateNames
             foreach ($actName in @($uniqueActiveMonitors.Keys)) {
                 if ($activeLibrary.ContainsKey($actName)) {
                     $existingActiveNames[$actName] = [int]$activeLibrary[$actName]
@@ -896,7 +896,7 @@ switch ($currentChoice) {
             }
         }
         catch {
-            Write-Warning "    Could not read the active monitor library: $($_.Exception.Message). Monitors may be created again."
+            throw "Could not read the active monitor library; active monitors were not created: $($_.Exception.Message)"
         }
 
         # Create missing active monitors via bulk Add-WUGMonitorTemplate
@@ -1047,12 +1047,12 @@ switch ($currentChoice) {
         # Check which already exist in library
         $existingPerfNames = @{}  # name -> monitor library id
         try {
-            $perfLibrary = Get-WUGMonitorLibraryMap -Type performance
+            $perfLibrary = Get-WUGMonitorLibraryMap -Type performance -RejectDuplicateNames
             foreach ($libName in @($perfLibrary.Keys | Where-Object { $_ -like 'Azure -*' })) {
                 $existingPerfNames[$libName] = $perfLibrary[$libName]
             }
         }
-        catch { Write-Warning "    Could not read the performance monitor library: $($_.Exception.Message)" }
+        catch { throw "Could not read the performance monitor library; performance monitors were not created: $($_.Exception.Message)" }
 
         $toCreatePerf = @($uniquePerfMonitors.Keys | Where-Object { -not $existingPerfNames.ContainsKey($_) })
         $perfAlreadyExist = $uniquePerfMonitors.Count - $toCreatePerf.Count
@@ -1683,8 +1683,8 @@ Write-Host "Re-run anytime to discover new Azure resources." -ForegroundColor Cy
 # SIG # Begin signature block
 # MIImiAYJKoZIhvcNAQcCoIImeTCCJnUCAQExDzANBglghkgBZQMEAgEFADB5Bgor
 # BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCCybQB6o8SE9qY+
-# ZaKFE5Cu9Iea/16jSJ6m9jcrNU9FqqCCH5owggWNMIIEdaADAgECAhAOmxiO+dAt
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCCC/8xoZ3xd5TYc
+# 8QC8rWu5RP/ykh/bEDLEqqb5wnaWBaCCH5owggWNMIIEdaADAgECAhAOmxiO+dAt
 # 5+/bUOIIQBhaMA0GCSqGSIb3DQEBDAUAMGUxCzAJBgNVBAYTAlVTMRUwEwYDVQQK
 # EwxEaWdpQ2VydCBJbmMxGTAXBgNVBAsTEHd3dy5kaWdpY2VydC5jb20xJDAiBgNV
 # BAMTG0RpZ2lDZXJ0IEFzc3VyZWQgSUQgUm9vdCBDQTAeFw0yMjA4MDEwMDAwMDBa
@@ -1857,34 +1857,34 @@ Write-Host "Re-run anytime to discover new Azure resources." -ForegroundColor Cy
 # Z28gTGltaXRlZDErMCkGA1UEAxMiU2VjdGlnbyBQdWJsaWMgQ29kZSBTaWduaW5n
 # IENBIFIzNgIQB5zg5NEUf4XNOXPPdi036zANBglghkgBZQMEAgEFAKCBhDAYBgor
 # BgEEAYI3AgEMMQowCKACgAChAoAAMBkGCSqGSIb3DQEJAzEMBgorBgEEAYI3AgEE
-# MBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCBp
-# XKTqqB+pd8zuoTbKYrZ26X766hk6Isi88qVTr3K2tTANBgkqhkiG9w0BAQEFAASC
-# AgBmMn7ge51mamJ8UkNNkP8xxWxYgki8D5lIfoXKinxuoafqw2rHuxCXvQ+gAp8s
-# VDwfxut4hw/oGWGGp5tiIaHZLy0saj99tfK5sGKOGJAO1VLELYCspU7RrBQQwF1I
-# ckUpEJjUl1HVplcKcSY7opBX8wVqbedZ7kkOH42Yjg4tFMmnJKbrpxKlsrVN1Cox
-# pdPKEpV/mvGzxIc1Z7HzdmcH/UZVPVUTD6ALWZnKVRHY94XWnJlDd8oiAx0ZwyFv
-# Bd31+w0DUmVQOMU9/ASUJoTtB+jRAyKufJv2pvl1yp6YIWSNdb99qFfNlJVZWc0C
-# xd0EWMjp2WEQYVH3PZlDzsfSqmLIcZ6uoybcy8Sbpmm5WdLA749rmaG9EtDn5JRe
-# mRg0t8PtnltU9YV7XKd+u0zj+N/jH16CUrj/8mJeIJiSRjs/r9Qfi/dv8mdHigdx
-# wSoA5Aa536wT30fG74pWQQArcGSCnq1kvvHe3bIVl/ldHiSSojpMZ6ozSzn0mXsY
-# taDhQWadSPws01sS3Pq94/kPM9nsVayCBnGIIK0VRbO6FAA1NGLfRTVAOuQZe2rD
-# ZQtFumsdc5UcAR7ELFZ2hWPuT4xKseRi8rpvr/Tz9d47zx6a2sB8XOos6V7xFoKj
-# Y40pd49u55UIjfoN8ScnX9KH+3bqz9XvGpbU4AuTtq2glaGCAyYwggMiBgkqhkiG
+# MBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCAm
+# BtTKnyXIm9t022DNmwzaaK8SVgZ/7xuhJw0qvLJFxzANBgkqhkiG9w0BAQEFAASC
+# AgAdAW+gBGDWeQYYdIQokRPrBflJzeowsqoOPuSPLLMk6R1xu8uDctoWQEDEb+kM
+# 3G+CyCAH7VT5JV4fb77EVlMpdBwE2/KvxKIyZreE6vknjPyxN+VCbdlMrtQrvNS7
+# lVzCvk/otf+AUXKjzgyAKcZVyjaZC5gj85YuDFZWtVwTbkMia5kMnAiuSEYb3S/s
+# Aw/OrqAPU6r4muh7hl+fEpB2yUlcEkj0hvEPGzYHJ6IR+rEU5LUXEiqKBx6yBiL9
+# 2wHrMutWqBxYDWg4Smcy8uxsZW9f99YJxBToj+IHmpNvhPr7b2D6tAmS0jKoM55Y
+# gZHugEnx10g2QXfUmEz9aziVumpfNJVuSVPWfYPg+ZU4rZ2PFB4TCurv1tOHeRr8
+# nB27XRdlfcHgJUmFGltDBtD/r+pC0Q7lecXLuCLHqgAY2ej/paeeGGP/MdRnTMJN
+# NwYGc237XnapABrtWsW3WZx3DYQ7m3VuPV1i42696yowekEOuwQiQc1r6YHJjfa7
+# FzeSor5Yoo9+cBf8GP0+HsZVH4up9+66brC5JCVp7jNQMq51tIWd96lixOh8nzTn
+# Tc+47W1BAvP0OwRxCE+b/EjaWBl9xzsBaVGpi6+RSLk2F5XmdssNpqnrrTNieuCp
+# IRRUfQJOyg/9W36P+PM3dHahZpmFsViDgOvZaujjjvvHcaGCAyYwggMiBgkqhkiG
 # 9w0BCQYxggMTMIIDDwIBATB9MGkxCzAJBgNVBAYTAlVTMRcwFQYDVQQKEw5EaWdp
 # Q2VydCwgSW5jLjFBMD8GA1UEAxM4RGlnaUNlcnQgVHJ1c3RlZCBHNCBUaW1lU3Rh
 # bXBpbmcgUlNBNDA5NiBTSEEyNTYgMjAyNSBDQTECEAhP3DNPfkVO28MPj/mSGDUw
 # DQYJYIZIAWUDBAIBBQCgaTAYBgkqhkiG9w0BCQMxCwYJKoZIhvcNAQcBMBwGCSqG
-# SIb3DQEJBTEPFw0yNjEyMjIxNDQyMjRaMC8GCSqGSIb3DQEJBDEiBCD5hWWTunkR
-# qZzmJQ4biNqvDz+gCJcAIVz+Fuh0TBYzzTANBgkqhkiG9w0BAQEFAASCAgBIAayh
-# vflYOA/WW6N1viwLhBqDl2hiKJc49IM6JCcEwkQVl3+Xz1wk4W6VdAn3ZRs2q2Mr
-# U5L8GDGuPh3JUonoGHIiYe5J65ndP7S+tbMFxYjztE5Oilj89asCYNoo7MfA2b4K
-# zFNx/eVmS0AdeLwybsgyRYAuHxPQ/Uj22eqEpxxRbYPJH53Y0g2fzdhE3qnAo11M
-# QPvaVf7F2ATfWN9Plpsk8Dsl5ESsKGie83J9P1mKmJ4a9ZsEiul9ckgk42Z1JOss
-# SMfzhHNxW3KFFObb3DhH0F6T7QgHOjMWymPUrqGXBmXXPxuhW5HSb5e88V4FizKg
-# BFKRK/fOXPHTTABaEfzh3/az7jzHbcozkNbzX1S/PuvnOhNe5CZXo3ylGVR7ZjW2
-# /946IUSfUp4UzuFaXBm7eIQHg1vfcdMH6BTgxxKeG7UO0VBVpH/cYMSMfoy8yogn
-# +H+RQNwfu60ef1IDq/zBGwwr559X4bbX3shtIZCr0CD3laMOy1NMu0wjvItmw5zB
-# t6IdxDmhH/dIK/dzdYdQfstqYCAcFpQvynE4B/DbHXC8koZ25su+IZvQbgEBuhEa
-# yOojGIIx8SiStrfo4IC4oaDMuinoFCekOp8+T2ohs/XchHZDV054v3VMLKoIrDai
-# mvZBIzqx51vqBb0nGUOQlZbR+8CgNGfMGc1yJA==
+# SIb3DQEJBTEPFw0yNjEyMjIxODI5MjdaMC8GCSqGSIb3DQEJBDEiBCD2yq+ZOAsf
+# xVrCaTIUTIGdi8eEI2CbZ8gjRtPJbCZJBzANBgkqhkiG9w0BAQEFAASCAgBaUZ7L
+# 2usXnCOo3qHFq/G03e2cmLNjT5D02ttBGJFTPfHePxo1DRVC9EFfs6USkUjvPHwk
+# Audx0xewCRzC1MTETIekSsRrM+Wd+aywfqurY1BIE+mdw7LnY+x/+/n4vkldi1e/
+# rE7ljrtSvTHQGFBIInZ4uYC9BFOgwU+6i70jpdk37y6BHHqTGJhUMl4pRbCE2xwc
+# mBM4AOYHFmOgAla6qCTxe44foiseg3NfjHxMl1IqCgRTrEjPUv4c+jABo3WJq0km
+# CHqrqCldWMcR4WI1LaDeveK1juQ6SiRrgyyV9pxeBbLjLWfJb9TiCxn7p0lrHkbz
+# c+G3mlPvaCwzh0Ic969ZYnsADzTewjT8X7dkakGOFDj5+qhnPKPEmoyw22b7dvtK
+# fthYUQexDjJKxdNV4V5zcNmMLIPRDIhUSTMr32A63eK5QbIpU9frw1/jysZaSImd
+# ACdn4lg/We3CqmHhsz98YUtEmAR0yrv9HkCjky2ih7XDNwWdIAVaku+a9QDKB9xW
+# hhmSDq4EOeWgG+ivOKryPmhF5My7sSRk5x8+5itNX6741aFnknTJfPLO0uvgpl0v
+# cMCFwRbsBi9pXmAM6B/cIUG0fisLTTYuSp5pkquRFwVSmtgLdZJsSBNvTkd3LpFi
+# 4h8p2rCopC6vw4FJ4W/ioqrJq41D6AT2eH+K0A==
 # SIG # End signature block

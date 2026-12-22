@@ -1,14 +1,12 @@
 ﻿<#
 .SYNOPSIS
-    End-to-end integration test harness for every WhatsUpGoldPS cmdlet.
+    Read-only and opt-in write integration tests for WhatsUpGoldPS.
 
 .DESCRIPTION
-    Invoke-WUGModuleTest connects to a WhatsUp Gold server, creates temporary test
-    devices and resources, exercises every module cmdlet against the live API, records
-    pass/fail for each endpoint, cleans up all test artefacts, and prints a summary.
-
-    The script is interactive only for the initial server and credential prompt.
-    Everything else runs automatically with -Confirm:$false on all write operations.
+    By default, runs read-only checks against a WhatsUp Gold server. With
+    -AllowWrites, it also creates temporary test resources and exercises write
+    operations. Cleanup is restricted to IDs returned for this run; resources
+    without confirmed IDs may require manual cleanup.
 
 .PARAMETER ServerUri
     The WhatsUp Gold server hostname or IP. If omitted you will be prompted.
@@ -25,9 +23,13 @@
 .PARAMETER IgnoreSSLErrors
     Pass -IgnoreSSLErrors to Connect-WUGServer when set.
 
+.PARAMETER AllowWrites
+    Explicitly permit the suite to create, modify, and delete test resources.
+    Use only against a disposable test server.
+
 .EXAMPLE
     .\Invoke-WUGModuleTest.ps1
-    # Prompts for server and credentials, then runs all tests.
+    # Prompts for server and credentials, then runs read-only checks.
 
 .EXAMPLE
     .\Invoke-WUGModuleTest.ps1 -ServerUri "wug.lab.local" -Credential (Get-Credential)
@@ -44,7 +46,8 @@ param(
     [int]$Port = 9644,
     [ValidateSet('http', 'https')]
     [string]$Protocol = 'https',
-    [switch]$IgnoreSSLErrors
+    [switch]$IgnoreSSLErrors,
+    [switch]$AllowWrites
 )
 
 #region -- Helpers ------------------------------------------------------------
@@ -112,23 +115,58 @@ $connectParams = @{
     Credential      = $Credential
     Port            = $Port
     Protocol        = $Protocol
+    DoNotSave       = $true
 }
 if ($IgnoreSSLErrors) { $connectParams.IgnoreSSLErrors = $true }
 
 Write-Host "[1/12] Connecting to $ServerUri ..." -ForegroundColor Cyan
+$script:ConnectionSucceeded = $false
 Invoke-Test -Cmdlet 'Connect-WUGServer' -Endpoint 'POST /token' -Test {
     Connect-WUGServer @connectParams -ErrorAction Stop
     if (-not $global:WUGBearerHeaders) { throw "No bearer headers after connect" }
+    $script:ConnectionSucceeded = $true
 }
 
 # Abort early if authentication failed - no point running 130+ tests against a dead connection
-if (-not $global:WUGBearerHeaders) {
+if (-not $script:ConnectionSucceeded) {
     Write-Host "`n  FATAL: Authentication failed. Cannot continue." -ForegroundColor Red
     Write-Host "  Check server URI, credentials, and SSL/port settings.`n" -ForegroundColor Red
     $script:TestResults | Format-Table -AutoSize -Property Cmdlet, Endpoint, Status, Detail
-    return
+    throw 'WUG authentication failed; no tests were run.'
 }
 #endregion
+
+if (-not $AllowWrites) {
+    try {
+        Invoke-Test -Cmdlet 'Get-WUGProduct' -Endpoint 'GET /product/*' -Test {
+            $product = Get-WUGProduct -ErrorAction Stop
+            if (-not $product.version) { throw 'No version returned.' }
+        }
+        Invoke-Test -Cmdlet 'Get-WUGDeviceGroup' -Endpoint 'GET /device-groups/-' -Test {
+            Get-WUGDeviceGroup -Limit 5 -ErrorAction Stop | Out-Null
+        }
+        Invoke-Test -Cmdlet 'Get-WUGCredential' -Endpoint 'GET /credentials/-' -Test {
+            Get-WUGCredential -Limit 5 -ErrorAction Stop | Out-Null
+        }
+        Invoke-Test -Cmdlet 'Get-WUGRole' -Endpoint 'GET /device-role/-' -Test {
+            Get-WUGRole -Limit 5 -ErrorAction Stop | Out-Null
+        }
+        Invoke-Test -Cmdlet 'Get-WUGMonitorTemplate' -Endpoint 'GET /monitors/-/config/supported-types' -Test {
+            Get-WUGMonitorTemplate -SupportedTypes -ErrorAction Stop | Out-Null
+        }
+    }
+    finally {
+        Invoke-Test -Cmdlet 'Disconnect-WUGServer' -Endpoint '(session cleanup)' -Test {
+            Disconnect-WUGServer -ErrorAction Stop
+        }
+    }
+    Write-Host "`nRead-only test results (use -AllowWrites only on a disposable test server):"
+    $script:TestResults | Format-Table -AutoSize -Property Cmdlet, Endpoint, Status, Detail
+    if (@($script:TestResults | Where-Object Status -eq 'Fail').Count) { throw 'One or more read-only WUG tests failed.' }
+    return
+}
+
+Write-Warning 'Write tests are enabled. Only IDs returned for this run will be used for cleanup.'
 
 #region -- System / Product tests ---------------------------------------------
 Write-Host "`n[2/12] Testing system/product endpoints ..." -ForegroundColor Cyan
@@ -324,21 +362,10 @@ Invoke-Test -Cmdlet 'Import-CommunityDeviceRoleTemplates (listOnly)' -Endpoint '
     & $helperPath -ListOnly -ErrorAction Stop
 }
 
-Invoke-Test -Cmdlet 'Import-CommunityDeviceRoleTemplates (single)' -Endpoint 'POST /device-role/-/config/import' -Test {
-    $helperPath = Join-Path $PSScriptRoot '..\templates\Import-CommunityDeviceRoleTemplates.ps1'
-    & $helperPath -TemplateNames "WhatsUp Gold" -ErrorAction Stop
-}
+Record-Test -Cmdlet 'Import-CommunityDeviceRoleTemplates (single)' -Endpoint 'POST /device-role/-/config/import' -Status 'Skipped' -Detail 'Imported role ownership cannot be confirmed.'
 
 # -- Set-WUGRole (enable/disable/restore) ------------------------------------
-if ($script:TestRoleId) {
-    Invoke-Test -Cmdlet 'Set-WUGRole (disable)' -Endpoint 'PUT /device-role/{roleId}/disable' -Test {
-        Set-WUGRole -RoleId $script:TestRoleId -DisableRole -Confirm:$false -ErrorAction Stop | Out-Null
-    }
-
-    Invoke-Test -Cmdlet 'Set-WUGRole (enable)' -Endpoint 'PUT /device-role/{roleId}/enable' -Test {
-        Set-WUGRole -RoleId $script:TestRoleId -EnableRole -Confirm:$false -ErrorAction Stop | Out-Null
-    }
-}
+Record-Test -Cmdlet 'Set-WUGRole (disable/enable)' -Endpoint 'PUT /device-role/{roleId}' -Status 'Skipped' -Detail 'Existing roles are not owned by this test run.'
 #endregion
 
 #region -- Monitor template library tests -------------------------------------
@@ -357,52 +384,7 @@ Invoke-Test -Cmdlet 'Get-WUGMonitorTemplate (allTemplates)' -Endpoint 'GET /moni
     Get-WUGMonitorTemplate -AllMonitorTemplates -ErrorAction Stop | Out-Null
 }
 
-Invoke-Test -Cmdlet 'Import-WUGMonitorTemplate (clone)' -Endpoint 'PATCH /monitors/-/config/template' -Test {
-    $allTemplates = Get-WUGMonitorTemplate -AllMonitorTemplates -ErrorAction Stop
-    $suffix = "_test$(Get-Date -Format 'yyyyMMddHHmmss')"
-
-    # Build a minimal clone body with one monitor from each available type, renamed to avoid duplicates
-    $cloneBody = @{}
-
-    if ($allTemplates.activeMonitors) {
-        # Pick the first active monitor that has no sensitive-data error
-        $errorNames = @()
-        if ($allTemplates.errors) {
-            $errorNames = $allTemplates.errors | ForEach-Object {
-                if ($_ -match '^Monitor,\s*(.+?)\s+of type') { $Matches[1] }
-            }
-        }
-        $safeActive = $allTemplates.activeMonitors | Where-Object { $_.name -notin $errorNames } | Select-Object -First 1
-        if ($safeActive) {
-            $safeActive = $safeActive.PSObject.Copy()
-            $safeActive.name = "$($safeActive.name)$suffix"
-            $cloneBody['activeMonitors'] = @($safeActive)
-        }
-    }
-
-    if ($allTemplates.passiveMonitors) {
-        $safePassive = $allTemplates.passiveMonitors | Select-Object -First 1
-        if ($safePassive) {
-            $safePassive = $safePassive.PSObject.Copy()
-            $safePassive.name = "$($safePassive.name)$suffix"
-            $cloneBody['passiveMonitors'] = @($safePassive)
-        }
-    }
-
-    if ($allTemplates.performanceMonitors) {
-        $safePerf = $allTemplates.performanceMonitors | Select-Object -First 1
-        if ($safePerf) {
-            $safePerf = $safePerf.PSObject.Copy()
-            $safePerf.name = "$($safePerf.name)$suffix"
-            $cloneBody['performanceMonitors'] = @($safePerf)
-        }
-    }
-
-    if ($cloneBody.Keys.Count -eq 0) { throw "No monitor templates available for clone test" }
-
-    $json = $cloneBody | ConvertTo-Json -Depth 20
-    Import-WUGMonitorTemplate -Body $json -Options clone -Confirm:$false -ErrorAction Stop | Out-Null
-}
+Record-Test -Cmdlet 'Import-WUGMonitorTemplate (clone)' -Endpoint 'PATCH /monitors/-/config/template' -Status 'Skipped' -Detail 'Clone ownership cannot be confirmed for cleanup.'
 
 # Create a test Ping monitor in the library and capture its name for cleanup
 $script:TestMonitorId   = $null
@@ -426,7 +408,7 @@ if ($script:TestMonitorId) {
 }
 
 # -- Add-WUGMonitorTemplate (bulk create) ------------------------------------
-$script:BulkMonitorNames = [System.Collections.Generic.List[string]]::new()
+$script:BulkMonitorIds = [System.Collections.Generic.List[string]]::new()
 Invoke-Test -Cmdlet 'Add-WUGMonitorTemplate (bulk active)' -Endpoint 'PATCH /monitors/-/config/template' -Test {
     $bulkName = "WUGPS-BulkTest-$(Get-Date -Format 'yyyyMMddHHmmss')"
     $activeTempl = @(@{
@@ -442,13 +424,12 @@ Invoke-Test -Cmdlet 'Add-WUGMonitorTemplate (bulk active)' -Endpoint 'PATCH /mon
     })
     $result = Add-WUGMonitorTemplate -ActiveMonitors $activeTempl -Confirm:$false -ErrorAction Stop
     if (-not $result) { throw "No result" }
-    $script:BulkMonitorNames.Add($bulkName)
+    if (-not $result.idMap -or -not $result.idMap.resultId) { throw "No created monitor ID returned; manual cleanup may be required for $bulkName." }
+    foreach ($id in @($result.idMap.resultId)) { $script:BulkMonitorIds.Add("$id") }
 }
 
 # -- Set-WUGMonitorTemplate (unassign all) -----------------------------------
-Invoke-Test -Cmdlet 'Set-WUGMonitorTemplate (unassignAll)' -Endpoint 'DELETE /monitors/-/assignments/-' -Test {
-    Set-WUGMonitorTemplate -UnassignAll -Search 'WUGPS-BulkTest-' -Confirm:$false -ErrorAction Stop | Out-Null
-}
+Record-Test -Cmdlet 'Set-WUGMonitorTemplate (unassignAll)' -Endpoint 'DELETE /monitors/-/assignments/-' -Status 'Skipped' -Detail 'Search-based unassignment is not confined to this run.'
 #endregion
 
 #region -- Device creation & CRUD tests ---------------------------------------
@@ -733,25 +714,7 @@ if ($script:TestDeviceId) {
     }
 
     # -- Add-WUGDevice (scan-based) ------------------------------------------
-    $script:ScanDeviceId = $null
-    Invoke-Test -Cmdlet 'Add-WUGDevice (scan)' -Endpoint 'PATCH /device-groups/{id}/newDevice' -Test {
-        $scanResult = Add-WUGDevice -IpOrName '127.0.0.2' -GroupId 0 -Confirm:$false -ErrorAction Stop
-        if (-not $scanResult) { throw "No result from Add-WUGDevice" }
-        # The API returns a scan/discovery result - capture the scan ID if available
-        $script:AddDeviceScanResult = $scanResult
-    }
-
-    if ($script:AddDeviceScanResult) {
-        # Wait for scan to process
-        Write-Host "  Waiting 8 seconds for discovery scan ..." -ForegroundColor DarkGray
-        Start-Sleep -Seconds 8
-
-        # Try to retrieve the scan status using the most recent scan
-        Invoke-Test -Cmdlet 'Get-WUGDeviceScan (recent scan)' -Endpoint 'GET /device-scans/- (recent)' -Test {
-            $scans = Get-WUGDeviceScan -Model newDevice -Limit 1 -ErrorAction Stop
-            if (-not $scans) { throw "No scans found" }
-        }
-    }
+    Record-Test -Cmdlet 'Add-WUGDevice (scan)' -Endpoint 'PATCH /device-groups/{id}/newDevice' -Status 'Skipped' -Detail 'Scan-created device ownership cannot be confirmed.'
 }
 #endregion
 
@@ -846,12 +809,7 @@ if ($script:TestDeviceId) {
     }
 
     # -- Invalid DeviceId -----------------------------------------------------
-    Invoke-Test -Cmdlet 'Add-WUGPerformanceMonitor (invalid device)' -Endpoint 'POST /monitors/- + POST /devices/{id}/monitors/-' -Test {
-        $threw = $false
-        try { Add-WUGPerformanceMonitor -DeviceId ([int]::MaxValue) -Type Snmp -SnmpOID '1.3.6.1.4.1.9.9.13.1.4.1.3' -Confirm:$false -ErrorAction Stop 2>$null }
-        catch { $threw = $true }
-        if (-not $threw) { Write-Verbose "Function did not throw - acceptable if it returned warning or failed assignment" }
-    }
+    Record-Test -Cmdlet 'Add-WUGPerformanceMonitor (invalid device)' -Endpoint 'POST /monitors/-' -Status 'Skipped' -Detail 'A monitor could be created without a trackable ID.'
 
     # -- Pipeline input -------------------------------------------------------
     Invoke-Test -Cmdlet 'Add-WUGPerformanceMonitor (pipeline)' -Endpoint 'POST /monitors/- + POST /devices/{id}/monitors/-' -Test {
@@ -896,8 +854,6 @@ if ($script:TestDeviceId) {
     # so we create fresh library-only entries via direct API call and assign them here.
     $script:PerfMonAssignIds = [System.Collections.Generic.List[string]]::new()
     $snmpClassId = '2f300544-cba3-4341-9b05-2d1786f68e07'
-    $irmParams = @{ Headers = $global:WUGBearerHeaders; ContentType = 'application/json'; Method = 'POST' }
-    if ($PSVersionTable.PSVersion.Major -ge 6) { $irmParams['SkipCertificateCheck'] = $true }
     for ($i = 1; $i -le 5; $i++) {
         $monName = "PerfMon-Assign-Test$i-$(Get-Date -Format 'yyyyMMddHHmmss')"
         $payload = @{
@@ -916,7 +872,7 @@ if ($script:TestDeviceId) {
         } | ConvertTo-Json -Depth 5
         $uri = "$($global:WhatsUpServerBaseURI)/api/v1/monitors/-"
         try {
-            $r = Invoke-RestMethod -Uri $uri @irmParams -Body $payload -ErrorAction Stop
+            $r = Get-WUGAPIResponse -Uri $uri -Method POST -Body $payload -ErrorAction Stop
             if ($r.data.successful -eq 1) { $script:PerfMonAssignIds.Add("$($r.data.idMap.resultId)") }
         } catch { Write-Warning "Failed to create PerfMonAssign monitor $i : $_" }
     }
@@ -960,7 +916,7 @@ else {
 #region -- Active monitor (extended types) tests ------------------------------
 Write-Host "`n[9/12] Testing Add-WUGActiveMonitor (extended types) ..." -ForegroundColor Cyan
 
-$script:ActiveMonitorTestNames = [System.Collections.Generic.List[string]]::new()
+$script:ActiveMonitorTestIds = [System.Collections.Generic.List[string]]::new()
 $script:FirstExtActiveMonId = $null
 
 # -- Per-type basic creation (11 extended types) ------------------------------
@@ -968,7 +924,7 @@ Invoke-Test -Cmdlet 'Add-WUGActiveMonitor (Dns)' -Endpoint 'POST /monitors/-' -T
     $monName = "_test_activemon_dns_$(Get-Date -Format 'yyyyMMddHHmmss')"
     $r = Add-WUGActiveMonitor -Type Dns -Name $monName -DnsDomain 'example.com' -DnsRecordType a -Confirm:$false -ErrorAction Stop
     if (-not $r) { throw "No monitor ID returned" }
-    $script:ActiveMonitorTestNames.Add($monName)
+    $script:ActiveMonitorTestIds.Add([string]$r)
     $script:FirstExtActiveMonId = if ($r.monitorId) { "$($r.monitorId)" } elseif ($r.id) { "$($r.id)" } else { "$r" }
 }
 
@@ -976,63 +932,63 @@ Invoke-Test -Cmdlet 'Add-WUGActiveMonitor (FileContent)' -Endpoint 'POST /monito
     $monName = "_test_activemon_filecontent_$(Get-Date -Format 'yyyyMMddHHmmss')"
     $r = Add-WUGActiveMonitor -Type FileContent -Name $monName -FileContentFolderPath 'C:\Logs' -FileContentPattern 'ERROR' -Confirm:$false -ErrorAction Stop
     if (-not $r) { throw "No monitor ID returned" }
-    $script:ActiveMonitorTestNames.Add($monName)
+    $script:ActiveMonitorTestIds.Add([string]$r)
 }
 
 Invoke-Test -Cmdlet 'Add-WUGActiveMonitor (FileProperties)' -Endpoint 'POST /monitors/-' -Test {
     $monName = "_test_activemon_fileprops_$(Get-Date -Format 'yyyyMMddHHmmss')"
     $r = Add-WUGActiveMonitor -Type FileProperties -Name $monName -FilePropertiesPath 'C:\Windows\System32\drivers\etc\hosts' -Confirm:$false -ErrorAction Stop
     if (-not $r) { throw "No monitor ID returned" }
-    $script:ActiveMonitorTestNames.Add($monName)
+    $script:ActiveMonitorTestIds.Add([string]$r)
 }
 
 Invoke-Test -Cmdlet 'Add-WUGActiveMonitor (Folder)' -Endpoint 'POST /monitors/-' -Test {
     $monName = "_test_activemon_folder_$(Get-Date -Format 'yyyyMMddHHmmss')"
     $r = Add-WUGActiveMonitor -Type Folder -Name $monName -FolderPath 'C:\Temp' -Confirm:$false -ErrorAction Stop
     if (-not $r) { throw "No monitor ID returned" }
-    $script:ActiveMonitorTestNames.Add($monName)
+    $script:ActiveMonitorTestIds.Add([string]$r)
 }
 
 Invoke-Test -Cmdlet 'Add-WUGActiveMonitor (HttpContent)' -Endpoint 'POST /monitors/-' -Test {
     $monName = "_test_activemon_http_$(Get-Date -Format 'yyyyMMddHHmmss')"
     $r = Add-WUGActiveMonitor -Type HttpContent -Name $monName -HttpContentUrl 'https://localhost/' -HttpContentContent 'OK' -Confirm:$false -ErrorAction Stop
     if (-not $r) { throw "No monitor ID returned" }
-    $script:ActiveMonitorTestNames.Add($monName)
+    $script:ActiveMonitorTestIds.Add([string]$r)
 }
 
 Invoke-Test -Cmdlet 'Add-WUGActiveMonitor (NetworkStatistics)' -Endpoint 'POST /monitors/-' -Test {
     $monName = "_test_activemon_netstat_$(Get-Date -Format 'yyyyMMddHHmmss')"
     $r = Add-WUGActiveMonitor -Type NetworkStatistics -Name $monName -Confirm:$false -ErrorAction Stop
     if (-not $r) { throw "No monitor ID returned" }
-    $script:ActiveMonitorTestNames.Add($monName)
+    $script:ActiveMonitorTestIds.Add([string]$r)
 }
 
 Invoke-Test -Cmdlet 'Add-WUGActiveMonitor (PingJitter)' -Endpoint 'POST /monitors/-' -Test {
     $monName = "_test_activemon_jitter_$(Get-Date -Format 'yyyyMMddHHmmss')"
     $r = Add-WUGActiveMonitor -Type PingJitter -Name $monName -Confirm:$false -ErrorAction Stop
     if (-not $r) { throw "No monitor ID returned" }
-    $script:ActiveMonitorTestNames.Add($monName)
+    $script:ActiveMonitorTestIds.Add([string]$r)
 }
 
 Invoke-Test -Cmdlet 'Add-WUGActiveMonitor (PowerShell)' -Endpoint 'POST /monitors/-' -Test {
     $monName = "_test_activemon_ps_$(Get-Date -Format 'yyyyMMddHHmmss')"
     $r = Add-WUGActiveMonitor -Type PowerShell -Name $monName -PowerShellScriptText '$context.SetResult(0, "OK")' -Confirm:$false -ErrorAction Stop
     if (-not $r) { throw "No monitor ID returned" }
-    $script:ActiveMonitorTestNames.Add($monName)
+    $script:ActiveMonitorTestIds.Add([string]$r)
 }
 
 Invoke-Test -Cmdlet 'Add-WUGActiveMonitor (RestApi)' -Endpoint 'POST /monitors/-' -Test {
     $monName = "_test_activemon_restapi_$(Get-Date -Format 'yyyyMMddHHmmss')"
     $r = Add-WUGActiveMonitor -Type RestApi -Name $monName -RestApiUrl 'https://localhost/api/health' -Confirm:$false -ErrorAction Stop
     if (-not $r) { throw "No monitor ID returned" }
-    $script:ActiveMonitorTestNames.Add($monName)
+    $script:ActiveMonitorTestIds.Add([string]$r)
 }
 
 Invoke-Test -Cmdlet 'Add-WUGActiveMonitor (Ssh)' -Endpoint 'POST /monitors/-' -Test {
     $monName = "_test_activemon_ssh_$(Get-Date -Format 'yyyyMMddHHmmss')"
     $r = Add-WUGActiveMonitor -Type Ssh -Name $monName -SshCommand 'uptime' -SshExpectedOutput 'load average' -Confirm:$false -ErrorAction Stop
     if (-not $r) { throw "No monitor ID returned" }
-    $script:ActiveMonitorTestNames.Add($monName)
+    $script:ActiveMonitorTestIds.Add([string]$r)
 }
 
 # -- Missing core types (TcpIp, SNMP constant, SNMP range, SNMPTable, Process, Certificate, Service, WMIFormatted, Ftp) --
@@ -1041,21 +997,21 @@ Invoke-Test -Cmdlet 'Add-WUGActiveMonitor (TcpIp)' -Endpoint 'POST /monitors/-' 
     $monName = "_test_activemon_tcpip_$(Get-Date -Format 'yyyyMMddHHmmss')"
     $r = Add-WUGActiveMonitor -Type TcpIp -Name $monName -TcpIpPort 443 -TcpIpProtocol SSL -Confirm:$false -ErrorAction Stop
     if (-not $r) { throw "No monitor ID returned" }
-    $script:ActiveMonitorTestNames.Add($monName)
+    $script:ActiveMonitorTestIds.Add([string]$r)
 }
 
 Invoke-Test -Cmdlet 'Add-WUGActiveMonitor (SNMP constant)' -Endpoint 'POST /monitors/-' -Test {
     $monName = "_test_activemon_snmp_const_$(Get-Date -Format 'yyyyMMddHHmmss')"
     $r = Add-WUGActiveMonitor -Type SNMP -Name $monName -SnmpOID '1.3.6.1.2.1.1.7.0' -SnmpCheckType constant -SnmpValue 72 -Confirm:$false -ErrorAction Stop
     if (-not $r) { throw "No monitor ID returned" }
-    $script:ActiveMonitorTestNames.Add($monName)
+    $script:ActiveMonitorTestIds.Add([string]$r)
 }
 
 Invoke-Test -Cmdlet 'Add-WUGActiveMonitor (SNMP range)' -Endpoint 'POST /monitors/-' -Test {
     $monName = "_test_activemon_snmp_range_$(Get-Date -Format 'yyyyMMddHHmmss')"
     $r = Add-WUGActiveMonitor -Type SNMP -Name $monName -SnmpOID '1.3.6.1.2.1.1.7.0' -SnmpCheckType range -SnmpLowValue 0 -SnmpHighValue 100 -Confirm:$false -ErrorAction Stop
     if (-not $r) { throw "No monitor ID returned" }
-    $script:ActiveMonitorTestNames.Add($monName)
+    $script:ActiveMonitorTestIds.Add([string]$r)
 }
 
 Invoke-Test -Cmdlet 'Add-WUGActiveMonitor (SNMPTable)' -Endpoint 'POST /monitors/-' -Test {
@@ -1065,28 +1021,28 @@ Invoke-Test -Cmdlet 'Add-WUGActiveMonitor (SNMPTable)' -Endpoint 'POST /monitors
         -SnmpTableMonitoredOID '1.3.6.1.2.1.25.4.2.1.7' -SnmpTableMonitorOperator constant -SnmpTableMonitoredValue '1' `
         -Confirm:$false -ErrorAction Stop
     if (-not $r) { throw "No monitor ID returned" }
-    $script:ActiveMonitorTestNames.Add($monName)
+    $script:ActiveMonitorTestIds.Add([string]$r)
 }
 
 Invoke-Test -Cmdlet 'Add-WUGActiveMonitor (Process)' -Endpoint 'POST /monitors/-' -Test {
     $monName = "_test_activemon_process_$(Get-Date -Format 'yyyyMMddHHmmss')"
     $r = Add-WUGActiveMonitor -Type Process -Name $monName -ProcessName 'svchost.exe' -ProcessDownIfRunning 'false' -Confirm:$false -ErrorAction Stop
     if (-not $r) { throw "No monitor ID returned" }
-    $script:ActiveMonitorTestNames.Add($monName)
+    $script:ActiveMonitorTestIds.Add([string]$r)
 }
 
 Invoke-Test -Cmdlet 'Add-WUGActiveMonitor (Certificate)' -Endpoint 'POST /monitors/-' -Test {
     $monName = "_test_activemon_cert_$(Get-Date -Format 'yyyyMMddHHmmss')"
     $r = Add-WUGActiveMonitor -Type Certificate -Name $monName -CertOption url -CertPath 'https://localhost' -CertExpiresDays 30 -CertCheckExpires 'true' -Confirm:$false -ErrorAction Stop
     if (-not $r) { throw "No monitor ID returned" }
-    $script:ActiveMonitorTestNames.Add($monName)
+    $script:ActiveMonitorTestIds.Add([string]$r)
 }
 
 Invoke-Test -Cmdlet 'Add-WUGActiveMonitor (Service)' -Endpoint 'POST /monitors/-' -Test {
     $monName = "_test_activemon_service_$(Get-Date -Format 'yyyyMMddHHmmss')"
     $r = Add-WUGActiveMonitor -Type Service -Name $monName -ServiceDisplayName 'Windows Update' -ServiceInternalName 'wuauserv' -Confirm:$false -ErrorAction Stop
     if (-not $r) { throw "No monitor ID returned" }
-    $script:ActiveMonitorTestNames.Add($monName)
+    $script:ActiveMonitorTestIds.Add([string]$r)
 }
 
 Invoke-Test -Cmdlet 'Add-WUGActiveMonitor (WMIFormatted)' -Endpoint 'POST /monitors/-' -Test {
@@ -1098,14 +1054,14 @@ Invoke-Test -Cmdlet 'Add-WUGActiveMonitor (WMIFormatted)' -Endpoint 'POST /monit
         -WMIFormattedPropertyName 'AvailableMBytes' -WMIFormattedComputerName 'localhost' `
         -Confirm:$false -ErrorAction Stop
     if (-not $r) { throw "No monitor ID returned" }
-    $script:ActiveMonitorTestNames.Add($monName)
+    $script:ActiveMonitorTestIds.Add([string]$r)
 }
 
 Invoke-Test -Cmdlet 'Add-WUGActiveMonitor (Ftp)' -Endpoint 'POST /monitors/-' -Test {
     $monName = "_test_activemon_ftp_$(Get-Date -Format 'yyyyMMddHHmmss')"
     $r = Add-WUGActiveMonitor -Type Ftp -Name $monName -FtpUsername 'anonymous' -FtpPassword 'test@test.com' -Confirm:$false -ErrorAction Stop
     if (-not $r) { throw "No monitor ID returned" }
-    $script:ActiveMonitorTestNames.Add($monName)
+    $script:ActiveMonitorTestIds.Add([string]$r)
 }
 
 # -- Assign extended active monitors to device --------------------------------
@@ -1443,11 +1399,10 @@ if ($script:TestDeviceId) {
     if ($script:PassiveMonitorIds.Count -ge 2) {
         $removeByIdTarget = $script:PassiveMonitorIds[$script:PassiveMonitorIds.Count - 1]
         Invoke-Test -Cmdlet 'Remove-WUGPassiveMonitor (by ID)' -Endpoint 'DELETE /monitors/{id}?type=passive' -Test {
-            Remove-WUGPassiveMonitor -MonitorId $removeByIdTarget -FailIfInUse $false -Confirm:$false -ErrorAction Stop | Out-Null
+            Remove-WUGPassiveMonitor -MonitorId $removeByIdTarget -Confirm:$false -ErrorAction Stop | Out-Null
+            $script:PassiveMonitorIds.RemoveAt($script:PassiveMonitorIds.Count - 1)
+            $script:PassiveMonitorNames.RemoveAt($script:PassiveMonitorNames.Count - 1)
         }
-        # Remove from tracking so cleanup doesn't try again
-        $script:PassiveMonitorIds.RemoveAt($script:PassiveMonitorIds.Count - 1)
-        $script:PassiveMonitorNames.RemoveAt($script:PassiveMonitorNames.Count - 1)
     }
 }
 else {
@@ -1568,13 +1523,8 @@ if ($script:TestDeviceId) {
             $script:BulkTestDeviceId = $result[0].idMap.resultId
         }
 
-        # If we could not capture from response, search for it
         if (-not $script:BulkTestDeviceId) {
-            Start-Sleep -Seconds 3
-            $found = Get-WUGDevice -SearchValue $bulkDisplayName -ErrorAction SilentlyContinue
-            if ($found) {
-                $script:BulkTestDeviceId = if ($found[0].id) { $found[0].id } elseif ($found[0]) { $found[0] } else { $null }
-            }
+            throw "WUG did not return a created device ID; manual cleanup may be required for $bulkDisplayName."
         }
     }
 
@@ -1597,6 +1547,7 @@ if ($script:TestDeviceId) {
         Invoke-Test -Cmdlet 'Remove-WUGDevices' -Endpoint 'PATCH /devices/- (delete)' -Test {
             $result = Remove-WUGDevices -DeviceId @([int]$script:RemoveTestDeviceId) -Confirm:$false -ErrorAction Stop
             if (-not $result.success) { throw "Remove-WUGDevices reported failure: $($result | ConvertTo-Json -Compress)" }
+            $script:RemoveTestDeviceId = $null
         }
     }
 }
@@ -1608,51 +1559,7 @@ else {
 #region -- Cleanup ------------------------------------------------------------
 Write-Host "`n[12/12] Cleaning up test artefacts ..." -ForegroundColor Cyan
 
-# Remove passive monitors created during phase 10.5 (by name, then catch-all search)
-if ($script:PassiveMonitorNames.Count -gt 0) {
-    foreach ($pmName in $script:PassiveMonitorNames) {
-        Invoke-Test -Cmdlet "Remove-WUGPassiveMonitor ($pmName)" -Endpoint 'DELETE /monitors/-?type=passive' -Test {
-            Remove-WUGPassiveMonitor -Search $pmName -FailIfInUse $false -Confirm:$false -ErrorAction Stop | Out-Null
-        }
-    }
-}
-# Catch-all: remove any leftover WhatsUpGoldPS-Test passive monitors from previous runs
-Invoke-Test -Cmdlet 'Remove-WUGPassiveMonitor (catch-all cleanup)' -Endpoint 'DELETE /monitors/-?type=passive' -Test {
-    Remove-WUGPassiveMonitor -Search "WhatsUpGoldPS-Test-" -FailIfInUse $false -Confirm:$false -ErrorAction SilentlyContinue | Out-Null
-}
-
-# Remove bulk-created monitors from Add-WUGMonitorTemplate test
-if ($script:BulkMonitorNames.Count -gt 0) {
-    foreach ($bmName in $script:BulkMonitorNames) {
-        Invoke-Test -Cmdlet "Remove-WUGActiveMonitor (bulkMon $bmName)" -Endpoint 'DELETE /monitors/-' -Test {
-            Remove-WUGActiveMonitor -Search $bmName -Type active -Confirm:$false -ErrorAction Stop | Out-Null
-        }
-    }
-}
-
-# Remove performance monitors created during phase 8 (use BySearch - ById endpoint only works for active monitors)
-# Performance monitors auto-named: PerfMon-{Type}-Device{DeviceId}-{timestamp}
-Invoke-Test -Cmdlet 'Remove-WUGActiveMonitor (perfMons by search)' -Endpoint 'DELETE /monitors/-?type=performance' -Test {
-    Remove-WUGActiveMonitor -Search "PerfMon-" -Type performance -FailIfInUse $false -Confirm:$false -ErrorAction Stop | Out-Null
-}
-
-# Remove active monitors created during phase 9 (by search name)
-if ($script:ActiveMonitorTestNames.Count -gt 0) {
-    foreach ($amName in $script:ActiveMonitorTestNames) {
-        Invoke-Test -Cmdlet "Remove-WUGActiveMonitor (activeMon $amName)" -Endpoint 'DELETE /monitors/-' -Test {
-            Remove-WUGActiveMonitor -Search $amName -Type active -Confirm:$false -ErrorAction Stop | Out-Null
-        }
-    }
-}
-
-# Remove the test monitor from library via BySearch (ById DELETE may 405 on some WUG versions)
-if ($script:TestMonitorName) {
-    Invoke-Test -Cmdlet 'Remove-WUGActiveMonitor (bySearch)' -Endpoint 'DELETE /monitors/-' -Test {
-        Remove-WUGActiveMonitor -Search $script:TestMonitorName -Type active -Confirm:$false -ErrorAction Stop | Out-Null
-    }
-}
-
-# Remove the test device
+# Remove created devices before deleting their monitors and credentials.
 if ($script:TestDeviceId) {
     Invoke-Test -Cmdlet 'Remove-WUGDevice' -Endpoint 'DELETE /devices/{id}' -Test {
         Remove-WUGDevice -DeviceId $script:TestDeviceId -Confirm:$false -ErrorAction Stop | Out-Null
@@ -1666,16 +1573,25 @@ if ($script:BulkTestDeviceId) {
     }
 }
 
-# Remove the scan-created device (127.0.0.2) if it was added
-if ($script:AddDeviceScanResult) {
-    Invoke-Test -Cmdlet 'Remove-WUGDevice (scan device)' -Endpoint 'DELETE /devices/{id}' -Test {
-        $scanDev = Get-WUGDevice -SearchValue '127.0.0.2' -ErrorAction SilentlyContinue
-        if ($scanDev) {
-            $scanDevId = if ($scanDev[0].id) { $scanDev[0].id } elseif ($scanDev[0]) { $scanDev[0] } else { $null }
-            if ($scanDevId) {
-                Remove-WUGDevice -DeviceId $scanDevId -Confirm:$false -ErrorAction Stop | Out-Null
-            }
-        }
+if ($script:RemoveTestDeviceId) {
+    Invoke-Test -Cmdlet 'Remove-WUGDevice (bulk removal fixture)' -Endpoint 'DELETE /devices/{id}' -Test {
+        Remove-WUGDevice -DeviceId $script:RemoveTestDeviceId -Confirm:$false -ErrorAction Stop | Out-Null
+    }
+}
+
+foreach ($monitorId in @($script:PassiveMonitorIds | Where-Object { $_ })) {
+    Invoke-Test -Cmdlet "Remove-WUGPassiveMonitor ($monitorId)" -Endpoint 'DELETE /monitors/{id}?type=passive' -Test {
+        Remove-WUGPassiveMonitor -MonitorId $monitorId -Confirm:$false -ErrorAction Stop | Out-Null
+    }
+}
+foreach ($monitorId in @(@($script:BulkMonitorIds) + @($script:ActiveMonitorTestIds) + @($script:TestMonitorId) | Where-Object { $_ })) {
+    Invoke-Test -Cmdlet "Remove-WUGActiveMonitor ($monitorId)" -Endpoint 'DELETE /monitors/{id}?type=active' -Test {
+        Remove-WUGActiveMonitor -MonitorId $monitorId -Type active -Confirm:$false -ErrorAction Stop | Out-Null
+    }
+}
+foreach ($monitorId in @(@($script:PerfMonitorIds) + @($script:PerfMonAssignIds) | Where-Object { $_ })) {
+    Invoke-Test -Cmdlet "Remove-WUGPerformanceMonitor ($monitorId)" -Endpoint 'DELETE /monitors/{id}?type=performance' -Test {
+        Remove-WUGActiveMonitor -MonitorId $monitorId -Type performance -Confirm:$false -ErrorAction Stop | Out-Null
     }
 }
 
@@ -1686,11 +1602,9 @@ if ($script:TestGroupId) {
     }
 }
 
-# Remove test credentials from library (unassign first, then delete)
+# Remove only credentials returned by this run.
 if ($script:TestCredentialIds.Count -gt 0) {
     foreach ($credId in $script:TestCredentialIds) {
-        # Unassign all device assignments before deleting
-        Set-WUGCredential -CredentialId $credId -UnassignAll -Confirm:$false -ErrorAction SilentlyContinue | Out-Null
         Invoke-Test -Cmdlet "Set-WUGCredential (delete $credId)" -Endpoint 'DELETE /credentials/{id}' -Test {
             Set-WUGCredential -CredentialId $credId -Remove -Confirm:$false -ErrorAction Stop | Out-Null
         }
@@ -1703,26 +1617,6 @@ Invoke-Test -Cmdlet 'Disconnect-WUGServer' -Endpoint '(session cleanup)' -Test {
     if ($global:WUGBearerHeaders) { throw "Headers still set after disconnect" }
 }
 
-# -- Connect-WUGServer -AutoConnect (vault-based reconnect) -------------------
-# The initial connection with -Credential saved to vault, so -AutoConnect should work
-Invoke-Test -Cmdlet 'Connect-WUGServer (-AutoConnect)' -Endpoint 'POST /token (vault)' -Test {
-    Connect-WUGServer -AutoConnect -IgnoreSSLErrors -ErrorAction Stop
-    if (-not $global:WUGBearerHeaders) { throw "No bearer headers after AutoConnect" }
-}
-
-# Verify the reconnected session actually works
-if ($global:WUGBearerHeaders) {
-    Invoke-Test -Cmdlet 'Get-WUGProduct (post-AutoConnect)' -Endpoint 'GET /product/* (vault session)' -Test {
-        $p = Get-WUGProduct -ErrorAction Stop
-        if (-not $p.version) { throw "No version returned after AutoConnect" }
-    }
-
-    # Disconnect again for clean exit
-    Invoke-Test -Cmdlet 'Disconnect-WUGServer (post-AutoConnect)' -Endpoint '(session cleanup)' -Test {
-        Disconnect-WUGServer -ErrorAction Stop
-        if ($global:WUGBearerHeaders) { throw "Headers still set after disconnect" }
-    }
-}
 #endregion
 
 #region -- Summary ------------------------------------------------------------
@@ -1805,13 +1699,14 @@ catch {
 
 # Return results object
 $script:TestResults
+if ($failed -gt 0) { throw 'One or more WUG tests or cleanup operations failed.' }
 #endregion
 
 # SIG # Begin signature block
 # MIImiAYJKoZIhvcNAQcCoIImeTCCJnUCAQExDzANBglghkgBZQMEAgEFADB5Bgor
 # BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCDA0RGJdoEyOEja
-# AIDuFddob8v8azJmGeBfGfHtKoXjXaCCH5owggWNMIIEdaADAgECAhAOmxiO+dAt
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCAI/pTCmctyHd4f
+# D9J9B0wBF4DqrHPtvmSNpdbXwCJngKCCH5owggWNMIIEdaADAgECAhAOmxiO+dAt
 # 5+/bUOIIQBhaMA0GCSqGSIb3DQEBDAUAMGUxCzAJBgNVBAYTAlVTMRUwEwYDVQQK
 # EwxEaWdpQ2VydCBJbmMxGTAXBgNVBAsTEHd3dy5kaWdpY2VydC5jb20xJDAiBgNV
 # BAMTG0RpZ2lDZXJ0IEFzc3VyZWQgSUQgUm9vdCBDQTAeFw0yMjA4MDEwMDAwMDBa
@@ -1984,34 +1879,34 @@ $script:TestResults
 # Z28gTGltaXRlZDErMCkGA1UEAxMiU2VjdGlnbyBQdWJsaWMgQ29kZSBTaWduaW5n
 # IENBIFIzNgIQB5zg5NEUf4XNOXPPdi036zANBglghkgBZQMEAgEFAKCBhDAYBgor
 # BgEEAYI3AgEMMQowCKACgAChAoAAMBkGCSqGSIb3DQEJAzEMBgorBgEEAYI3AgEE
-# MBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCDf
-# yWVTb+D3ipXh3evF+LbEjhMbQSn7m2W5qvt1JcTIvDANBgkqhkiG9w0BAQEFAASC
-# AgBIPkCm9CwbXfrGI6nKWGgfebDrGSVbuKzi3oUSaT1RNQnWXpJzbex4CLHPN32k
-# NVsvH6DS6ZZ3X9CnDjYTQ+bYw+x4Z2FqPcO6qzNscKBGIoD9qHYqew2cAB9SZUKP
-# bGC8emvW1T6x19+tRbbLGMezUTDHFsdJAL56J1NlPb5LVUpXBqz1dW4I1qJCJnAE
-# J8nHsBz22l1v47eALI+sWEvSX8h65PzwFnFYguFTsjEKroEFka16Xe6r2NzCTWfQ
-# zOLO0CgJ/eNg0K184ICdeKZM4v8DE8AeptyjX74ky43KawE+NLfjHOJkD8weRTp2
-# tOoe/XNObj5seFPY5msXiV6j/fHhejkBDyYClJaox1MlQLPA+HaKgwXJh0+nSBsc
-# 4/VZUBaNW0lgaUWSbrFgajwqI155mou9rv5jlB4HKlE+vRyPO5WEcPnKMVicNRrx
-# +46MGz/+nY3aK1CdlBVsv8hrNELA6sHQEjx+wZf9YpuesngmmIETC0bLvxZeHgIt
-# 2ATnhu45Yf5car7zjt3f505kLJm+hBfkF6WWu+NPLKLnzZwu38FyJQqgIg+JoNfe
-# 2aVEWSIADSsAob49IH5KkIMw9rERTXLM4NtOlEmmpl+1WiFX4qNJT/hZuBqSBaSg
-# pPBW6CWZZfsuwvPGrDEVa7Z1lQZPNd9AEcaSK7N4rpsczaGCAyYwggMiBgkqhkiG
+# MBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCCg
+# ZZsmif1ieJJV6epKYzZECjFxew2jJJakzIkSWzoSeDANBgkqhkiG9w0BAQEFAASC
+# AgAaJAheC3BUcNCLlO+Y4C6MMAnbrr20+sXeTZpCZ1sHCmbh5wBJz65wDWiPlq+I
+# bTuCbf95O6q677XA16vcr9g/tzPhuZn2GqFYSZun0003lTFPDOKyCbrxvB3ZCUyy
+# s/2G3pyhjjUdZynX6FeXWnV8o3KflodLxHp2oOGu5ibA9AqFQAmjTtzsExWoJSRy
+# 6jr2DOGHnul0kxiNBc/oKfbLcW4L4ZRKLifRfST9n+0Ph0ed5tvsoKHeNDRx4dNa
+# ckV4stvNEeSN3fBxyhP1hQ3l/TFOFCQT2pWO1Xf8D081BrKOLArVrwl+vjLPyDWi
+# 1UXI7OQjvJAWiOJodH/9adP42OahMXn4XBzve9Qq19duJcEsiBarzRw0vBrAlCxt
+# oH+fL62hkN97C5/pnHy6EH9nCH7fpXfz5nzAEcdgdNpE5649bs1MblmDjD2O8TDn
+# NATqh+KzEJ2wrPT/mx0TbUr/9JEp+5K5WMxfhu1ZYOOTzoveGL4rHIRcJOAMPf1Q
+# BCL7ySDEsn/3uttSgYcHoZjd8AAslZBk/DppLC9/GYt+Pv3+dHEovL+ihMsVAOKP
+# 1qf98j+VeXp5yezlcxDxBp52j2PRxbUA5t1ZESW1GBeh4WUul+ym1aIhjOKzUic1
+# j+vTeSQ4Np3Z7lw6bF7patj5h0k5w6QBDukoFt8JSkbSEaGCAyYwggMiBgkqhkiG
 # 9w0BCQYxggMTMIIDDwIBATB9MGkxCzAJBgNVBAYTAlVTMRcwFQYDVQQKEw5EaWdp
 # Q2VydCwgSW5jLjFBMD8GA1UEAxM4RGlnaUNlcnQgVHJ1c3RlZCBHNCBUaW1lU3Rh
 # bXBpbmcgUlNBNDA5NiBTSEEyNTYgMjAyNSBDQTECEAhP3DNPfkVO28MPj/mSGDUw
 # DQYJYIZIAWUDBAIBBQCgaTAYBgkqhkiG9w0BCQMxCwYJKoZIhvcNAQcBMBwGCSqG
-# SIb3DQEJBTEPFw0yNjEyMjIxNDQzMjVaMC8GCSqGSIb3DQEJBDEiBCAouxpZDdrW
-# NLabA4XWt0EWlpAHGT5Aug9acLzyQcyP8jANBgkqhkiG9w0BAQEFAASCAgBEcSOR
-# Um0z2T8id33pyIcydQHh3BTtZbAQh6EIlcUUZOY+bmZRJp2x8kQPzhCTPEGMxx7s
-# in3vjUDcc1PTYFMm2e504Uak7+cSXXdJlZqIN7z5/aLhYxxxGdQkH3bcCzSTB3Qc
-# NJI2cJYKO69+qSkUYl9qgbpmMtENLl0+09LCQx1PyNddpzEKiS9Mf7ipG4UTyIHC
-# l8xDGVKWq1nuMWETsWEv+v+gLapIdyrq9WgfSVjtBQvOZZ5TJY3I8TDfEO6wEbhc
-# KI90WJnayIE9vX8vp185kKO+Q2h9ghKBLtbZBA51MEe0WO21bA+n3u1u8I5Kiqyc
-# H8rSTZLsjjmhiTr3LEOhwE55H3WJEiDsquGgD3E213p/NBFxCF/5UrZ1ALileXjI
-# Ug3x+YA5knORERjqtrH5pKlvqP9y+4vsjkGSUma8ChP34Kso4DDHMu2hcluHo2sE
-# k37MdiR5GrmOmZZLGwURbhaNJB4OoyMuWAWtmFQNt8a5vLBUWpAy70g2ceRW45ym
-# ZXoxmzF7rThi5fHQ1NOJdI1/3CdWRJg78vPwRUt2NqziSabN88ha+nlMNVGQksEN
-# wrUm6xpW2lZIhd1cTGHT0/nWPJ7fHuYXtTK018Obe+DaT5YCYXS5dJGE6iCHgSVa
-# irFTKUjrC0kF0mfFKzTOPrXz3vTL8NRvTogLRQ==
+# SIb3DQEJBTEPFw0yNjEyMjIxODI5NDNaMC8GCSqGSIb3DQEJBDEiBCCnCxtW+swH
+# P7KbvJr2Im1vdOKeStKlXYFMsrJet9RJYjANBgkqhkiG9w0BAQEFAASCAgBGf440
+# INhBAUpClap9KDyfi6p1XlbICw8F2wcfi14huQ1EFr4tZH46y2845yCX5h/RADkt
+# QgTLJHluNXKmgTFil4so3gBODWDPw7zd6LKqW6/plW9U9brggJJwAePLTwjvJ28w
+# U7gtykUt1p4kKFiYvszQ1S9RvUgn2KP2YKlqOsnmrd+IwUllTZ9SZB7aSPkc6Oaa
+# DIHU6nhbyQy0VWZZ0x8fB+W/006WzD/fcVTscUbdpMQfkLQavuiLsk21C/x/7BuA
+# 7AZ65fDK+EFUNTDzF9rkCEQnImkUuG548NIUxqIph0Tod2/+MCvtxyopTFr4L2tJ
+# MfpeXz8ajOQUJDJ7Evno1Ce/5rbW3nBmBUIWQBYErejkFl9OnGrqA6uupPLLi6X3
+# xxM6xMhhONeYZczd2IDxDZ5GPXWqfXudvMcfZkI8emB/Vuw89k+toofHwYtbSb5L
+# co7ed8oZMinX/Aa0IZe9CzTcRTHpavgHx4DzdP1E8TRoAsRo7mNfmOiUqCEbCio/
+# rkm0IMInpOSDFl9LK4k+zShOxahzQFSsdohu9X3qfrKhAgNHe3JoliytFlsrREob
+# 0MeUDZ05w0RTyj28hwVG9vhjtlCJiszWtXZ0PvYe49SXB4qDoVT5+f17bjARYgTd
+# uNToLkT3NCxDqUvKfMcIhffWuGbmSdQIRbm5Xg==
 # SIG # End signature block

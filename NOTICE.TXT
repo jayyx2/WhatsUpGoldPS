@@ -294,13 +294,13 @@ POSSIBILITY OF SUCH DAMAGE.
 
 -------------------------------------------------------------------------------
 11. SSH.NET (MIT)
-    Bundled: helpers/ssh/WhatsUpGoldPS.Ssh/lib/Release/*/Renci.SshNet.dll
+    Bundled: helpers/ssh/WhatsUpGoldPS.Ssh/lib/SSH.NET-prebuilt.zip
     https://github.com/sshnet/SSH.NET
 -------------------------------------------------------------------------------
 
 The MIT License (MIT)
 
-Copyright (c) 2012-2024 Renci (Dragan Stepanovic and other contributors)
+Copyright (c) Renci, Oleg Kapeljushnik, Gert Driesen and contributors
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
@@ -322,7 +322,7 @@ THE SOFTWARE.
 
 -------------------------------------------------------------------------------
 12. SshNet.Security.Cryptography (MIT)
-    Bundled: helpers/ssh/WhatsUpGoldPS.Ssh/lib/Release/*/SshNet.Security.Cryptography.dll
+    Previously bundled with older SSH.NET versions.
     https://github.com/sshnet/Cryptography
 -------------------------------------------------------------------------------
 
@@ -347,3 +347,12 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
+
+-------------------------------------------------------------------------------
+13. SSH.NET runtime dependencies (MIT)
+    Bundled: helpers/ssh/WhatsUpGoldPS.Ssh/lib/SSH.NET-prebuilt.zip
+-------------------------------------------------------------------------------
+
+The archive includes BouncyCastle.Cryptography and Microsoft .NET libraries.
+Package metadata, license files and third-party notices are in its metadata/
+directory, alongside an assemblies.json list of package versions.

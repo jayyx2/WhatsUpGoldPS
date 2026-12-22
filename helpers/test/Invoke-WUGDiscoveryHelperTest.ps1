@@ -1017,6 +1017,22 @@ try {
         $export = $protect | Export-DiscoveryPlan -Format JSON -IncludeParams
         Assert-True (-not ($export -match 'protect-key')) 'Protect key must be redacted from exports.'
     }
+    Invoke-Test -Name 'UniFi Network and Protect keys are redacted in all plan exports' -Group 'UniFi' -Test {
+        $plan = @(Invoke-Discovery -ProviderName UniFi -Target '192.0.2.10' `
+            -Credential @{ ApiToken = 'network-key'; ProtectApiToken = 'protect-key' } -Options @{ IncludeProtect = $true })
+        foreach ($format in @('JSON', 'CSV', 'Object')) {
+            $output = @($plan | Export-DiscoveryPlan -Format $format -IncludeParams)
+            $export = if ($format -eq 'Object') { ConvertTo-Json -InputObject $output -Depth 10 } else { $output -join "`n" }
+            Assert-True ($export -notmatch 'network-key|protect-key') "$format export must redact both API keys."
+        }
+        $path = [IO.Path]::GetTempFileName()
+        try {
+            Export-DiscoveryRunnerPlan -Plan $plan -Path $path
+            $export = [IO.File]::ReadAllText($path)
+            Assert-True ($export -notmatch 'network-key|protect-key') 'Runner plan must redact both API keys.'
+        }
+        finally { Remove-Item -LiteralPath $path -Force }
+    }
     Invoke-Test -Name 'Protect uses Network key and rejects incomplete device details' -Group 'UniFi' -Test {
         $script:unifiFixture.Requests.Clear()
         $script:unifiFixture.InvalidDetail = $true
@@ -1549,8 +1565,8 @@ else {
 # SIG # Begin signature block
 # MIImiAYJKoZIhvcNAQcCoIImeTCCJnUCAQExDzANBglghkgBZQMEAgEFADB5Bgor
 # BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCDtRnMf1shaFL/O
-# EYRxbKMC8748xnw239GTIX2DwtblWKCCH5owggWNMIIEdaADAgECAhAOmxiO+dAt
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCDe6nUWE67VB+Za
+# blCrz/zZGs26i1WKFsoVtcmF0q3zfqCCH5owggWNMIIEdaADAgECAhAOmxiO+dAt
 # 5+/bUOIIQBhaMA0GCSqGSIb3DQEBDAUAMGUxCzAJBgNVBAYTAlVTMRUwEwYDVQQK
 # EwxEaWdpQ2VydCBJbmMxGTAXBgNVBAsTEHd3dy5kaWdpY2VydC5jb20xJDAiBgNV
 # BAMTG0RpZ2lDZXJ0IEFzc3VyZWQgSUQgUm9vdCBDQTAeFw0yMjA4MDEwMDAwMDBa
@@ -1723,34 +1739,34 @@ else {
 # Z28gTGltaXRlZDErMCkGA1UEAxMiU2VjdGlnbyBQdWJsaWMgQ29kZSBTaWduaW5n
 # IENBIFIzNgIQB5zg5NEUf4XNOXPPdi036zANBglghkgBZQMEAgEFAKCBhDAYBgor
 # BgEEAYI3AgEMMQowCKACgAChAoAAMBkGCSqGSIb3DQEJAzEMBgorBgEEAYI3AgEE
-# MBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCAw
-# kH1EwjRaQOwVLHZF/fIYUiVkYvlVs93/kr0t4bnZcTANBgkqhkiG9w0BAQEFAASC
-# AgDNMfaYOVmKH+oZ7L8A7ByCNj+LMvG78gWuOlAn135GQO7YB1ILVQoKqNI8AMH7
-# EWiRShvH57moaRfBG4L3VrqA38ZDli/nNzlXPIAgbO9N/B8k8Nt8afTVWU8DIluV
-# pJwtsUWyfLYV2ovjW9dbhfQZnAq+GtHHogOTreIQ1yjb4MVFL7SURp9CpQTcivPA
-# 8iaXdp9ezPArnoccteq5LkbduQAfPOdBeJfT0MbQU1DX0iDF01pnVKbX0v5oSPfH
-# t6T2L5ntXMDTOs0Qv3tdgRXK6Lc+xcj0TDnJJ9spQ9N/piTSnBtB2W5sq/4/bqb4
-# 4VuLSLsP8LhGet5ZtbvBWb5tNj6gqEDfxNLnDmTTqaJ2CZ6x9Q3hss2X7mqNMiAp
-# 0cZuo8u2PH06hCDXEoM8SN9Ru88iUvZesT+QSjSw5CyAe2Z8hCvRCT9CssZxupR6
-# zCTUS4RoM97WHo1ZboeFfNK/wE1Jd87gO2uxtRdDru+iODmsdeWtj8mf4FyoTsdt
-# o6hhLLRhmKs1FfdP/be1oLwfSDfL0c4L9zmzX+zo4uVd0VQ29uqemPDFS0a6KULp
-# 98G/0cepIwNOFKIvWtXSqVefLSmE5qD2zpriZqyqXuHRs3nd3mNdAMQRCBzboyrH
-# D6/MtE5Yd4/dZVuiXGHhHki8PWK+2770+Nd3cClTXN1TnaGCAyYwggMiBgkqhkiG
+# MBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCBQ
+# kRDRiegzQ+Nm/2ANgk/wQzpFTyQ/CXu3E3Z0mmfLJzANBgkqhkiG9w0BAQEFAASC
+# AgCIVv28J+3IPWMnfm0RfegfO33KMAR2jfMeCx8A/nHlHJFKawyX+MyhzbFdeDTY
+# snlrrAprN83YFwZaos7GG16jNuy4qmev8q/Z0fIe3gQPkx02wGBNjmIZK70hoPKU
+# diwhgkli4gZFtgpamBQmx+gZ+bZvJF1WtfDMsvRwOXT8+V1gq7BzFPUKaYzr/63X
+# PDrlsmDsBNau+awB/GX6WoL8iYXxA0hX2j+ur/GuqjyMQqJfdS7LB7IJBOteCqg3
+# T9HQoQQcj79X283tjzo0e4lSsfpqqwKmEY3IY1YEU/x69XfGtYqth2bxgAgwTu0d
+# fPv/TxXRCs1WFsmbZTOtEMZWrsnWJZaL+SbxGJ7SILXv7V9K1W+1MIvBHl8963k5
+# 99ntXbpOFajI4JQH88cDRCm9Lp09c8Rli6gH1AS41l9JKdwELK3ZB/t0ZhrOqVcA
+# nrOHyAaXa2Jec0j0sUl0U9zKsCH6hOCVh2ceBnFl2QHAHXEN0yPvPC85SYI/8Cpp
+# bCpQg/eH7eN1sWcswZJUTSmzaIQpfjmWVFOqcp6Wh1PtTEotlyAjvfduC7FtZFDF
+# 6SsU3wKFDcuHeyCDOmJXjIucfCLdnF3Qd59aJbsKAoQohJwTYJMxta55pP5QL1bY
+# m0ikQXQdZADjC8y/RFmO/N6cszFFRgtmgR6w3jv7BfibkqGCAyYwggMiBgkqhkiG
 # 9w0BCQYxggMTMIIDDwIBATB9MGkxCzAJBgNVBAYTAlVTMRcwFQYDVQQKEw5EaWdp
 # Q2VydCwgSW5jLjFBMD8GA1UEAxM4RGlnaUNlcnQgVHJ1c3RlZCBHNCBUaW1lU3Rh
 # bXBpbmcgUlNBNDA5NiBTSEEyNTYgMjAyNSBDQTECEAhP3DNPfkVO28MPj/mSGDUw
 # DQYJYIZIAWUDBAIBBQCgaTAYBgkqhkiG9w0BCQMxCwYJKoZIhvcNAQcBMBwGCSqG
-# SIb3DQEJBTEPFw0yNjEyMTYwMDA4MTRaMC8GCSqGSIb3DQEJBDEiBCBxkieosvwC
-# 3vb2yi260slwETgbI6Dr0Cl8KltV8gSb1TANBgkqhkiG9w0BAQEFAASCAgBp1ypS
-# PEfvjK35dJ1kGFkr6e3CZ+uR3QwaUCXJvUa0vvNoUfSnB/j4CUkvtbMzFS/x8CaK
-# 4xFtm03ypIHkA+9Mv+DYaFU1N4GaFsxGB0RVl9p6pBV3LHcl/TJaF+x1ukTDFPDJ
-# GtHEOL09ScKhfM3XmINmrHRCUhrNtUo8nX9JldYBGd22LirOX+e7KZkpr9kxrwT5
-# iSM+K2s0Rvdgf6gAa1oYWMk+swXMKWwQHvqi8+0xHoJ+IplqUj3ka9ezL+ZAZlTC
-# Srib2P9UAxfwJsnM2Ljexv2KIl2xlqUANsVvY8z/4xDex4SCuryBPMsnAgOPaWnF
-# TNoMjHUpqntq+zK/Ylm59k/EhuTMKDY1mq7SIUKOytPkfO62uxr4JzqtWW4IqpBO
-# I3z3hUB86YxkffFasTRf+2q+hX64ZlaoxxvojiIt//TPHQbZNPSbmMBaMw4YLIJR
-# rt0PfOSfkTcX7gJrEsYQp/Sy/YCX5beDT41DNEbyOHSjPiecDMRtFaIlzg7FDIOs
-# FWkH5LUrTttdS23kVOgmSGBSnXU1fwcvt4gauZfMV9vEPU/U8EF48xbX8tqv3BZG
-# lrz6Stg1ZnFhTds7cAQKerFPkYL7BlxEr0M3S4crz9eWuB9AfYCiCNUIE3bQ0pvp
-# yGM/nE9e6d4kLQofuhTPRct0QhOzfKK6itTbhQ==
+# SIb3DQEJBTEPFw0yNjEyMjIxODI5NDBaMC8GCSqGSIb3DQEJBDEiBCCERQUUUuQt
+# RyKi13hXLv1ohBllnxWEtLrSpjwvasuz1TANBgkqhkiG9w0BAQEFAASCAgAFJAOl
+# PYg1cjXSN7svoCQP6MR5YiZ8B0hWHCSn2gH6HTmn9Otu+wBm8J42fkRIM9Vl9oQT
+# 2hwgwqmroUsAIhjdfYn4/8oSP4JbmmCUjbhEv3yPW367sOyO5kztYjaTiZ25MJSV
+# k2HGILLV3CIXdDfAQLgKp0uLPytD8/U79Feta1hY8JTWn7zmncDV2/qJHhVWS/7e
+# Eh6et1rsw1lEaOh9trPPlBs/EfpgPPQyDYBfjKjuag6aHxQCYA+QYhQHhFtuavae
+# 9GkrKaoUwUJEUauGA95ZY0wkPPmiSbe91wkAq+XO4ZQf3PldivAixRZHo0bLxn7c
+# 3U1g0W7Jx47nUgaETSLJvPwW4BSzdFmCSzvinaoZEqsMIAHQxltUodveobzQn1dT
+# bL7zon3+UrS7e6ED1tv+K/NonmtEu6m7MOJ/NmwSKb60DUePAfqbvGlCbrCNBO2y
+# FYqQDm/aOnkIBEj8WIHXc34bF0fBJmRl2N1tdvvDLCmKKqKA1kHdXVzjq7p8ZJw9
+# Hctb0Yf2xt1Nu51hMPnuDxEYc73exXQWHEW0f4Q8Y+pK6UrUXqaArJzNcHqmc5k5
+# XJEjHDKCyEad0u1FUqTta0EuUehggEWLA07CDB9GM8aBKSsFO72watBQdGo4PgPE
+# 0IVhpZTNiLpZJ9gi+1fWi4LH52NeWloLy7kW2Q==
 # SIG # End signature block

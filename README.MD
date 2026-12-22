@@ -511,10 +511,29 @@ discovery vault under `NvidiaSmi.Ssh`.
 # Automated Testing
 
 GitHub Actions runs PowerShell 5.1 parsing, UTF-8 BOM, export and Authenticode
-signature checks, plus offline connection/vault and discovery push-guard tests
+signature checks, plus offline dependency, connection/vault and discovery push-guard tests
 on a standard Windows runner. These checks do not require a live WUG server or
 the code-signing private key. Other end-to-end tests still require their own
 environment and are not run by this workflow.
+
+The bundled SNMP and SSH helpers use SharpSnmpLib 12.5.11 and SSH.NET 2026.0.1,
+respectively, without downloading dependencies at runtime. SSH on Windows
+PowerShell requires .NET Framework 4.6.2 or newer; bundled SNMP requires
+.NET Framework 4.7.1 or newer. Restart PowerShell if an older version of either
+library was already loaded. The SSH archive contains its dependency versions
+and license notices under `metadata/`.
+The bundled SSH.NET does not support DSA user or host keys and removes some
+legacy algorithms; older SSH endpoints may need updated keys or configuration.
+
+The weekly dependency-update workflow checks for new listed stable SNMP and
+SSH.NET releases, prepares prebuilt archives and opens a draft pull request.
+Repository Actions settings must allow GitHub Actions to create pull requests.
+Review upstream compatibility and licenses, sign the changed PowerShell files
+locally, and approve any pending pull request workflows before merging. No
+code-signing key is stored in GitHub. Hosted runners are free for public
+repositories; private repositories are subject to their Actions allowance.
+While an update pull request is open, the workflow leaves its branch untouched
+and waits for it to be merged or closed before proposing another update.
 
 The module includes **multiple end-to-end integration test harnesses** with **473+ tests**.
 

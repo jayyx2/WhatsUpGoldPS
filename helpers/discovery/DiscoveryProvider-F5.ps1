@@ -51,7 +51,7 @@ if (-not (Get-Command -Name 'Register-DiscoveryProvider' -ErrorAction SilentlyCo
 
 function Get-F5DiscoveryCollection {
     [CmdletBinding()]
-    param([string]$Uri, [PSCredential]$Credential, [bool]$IgnoreCertificateErrors)
+    param([string]$Uri, [PSCredential]$Credential, [bool]$IgnoreCertificateErrors, [string]$PinnedCertificateSha256)
 
     $base = [uri]$Uri
     $next = $Uri
@@ -60,7 +60,7 @@ function Get-F5DiscoveryCollection {
     while ($next) {
         if ($seen.ContainsKey($next)) { throw "F5 collection pagination repeated '$next'." }
         $seen[$next] = $true
-        $page = Invoke-DiscoveryRestApi -Uri $next -Credential $Credential -IgnoreCertificateErrors $IgnoreCertificateErrors
+        $page = Invoke-DiscoveryRestApi -Uri $next -Credential $Credential -IgnoreCertificateErrors $IgnoreCertificateErrors -PinnedCertificateSha256 $PinnedCertificateSha256
         if (-not $page -or (-not $page.PSObject.Properties['items'] -and $page.kind -notmatch 'collectionstate$')) {
             throw "F5 collection '$next' did not return a collection."
         }
@@ -228,8 +228,8 @@ Register-DiscoveryProvider -Name 'F5' `
         $deviceAttrs = @{}
         $credential = if ($ctx.Credential) { $ctx.Credential.PSCredential } else { $null }
         if (-not ($credential -is [PSCredential])) { throw 'F5 discovery requires a PSCredential.' }
-        $virtualServers = @(Get-F5DiscoveryCollection -Uri "$baseUri/mgmt/tm/ltm/virtual" -Credential $credential -IgnoreCertificateErrors ([bool]$ctx.IgnoreCertErrors))
-        $pools = @(Get-F5DiscoveryCollection -Uri "$baseUri/mgmt/tm/ltm/pool" -Credential $credential -IgnoreCertificateErrors ([bool]$ctx.IgnoreCertErrors))
+        $virtualServers = @(Get-F5DiscoveryCollection -Uri "$baseUri/mgmt/tm/ltm/virtual" -Credential $credential -IgnoreCertificateErrors ([bool]$ctx.IgnoreCertErrors) -PinnedCertificateSha256 ([string]$ctx.PinnedCertificateSha256))
+        $pools = @(Get-F5DiscoveryCollection -Uri "$baseUri/mgmt/tm/ltm/pool" -Credential $credential -IgnoreCertificateErrors ([bool]$ctx.IgnoreCertErrors) -PinnedCertificateSha256 ([string]$ctx.PinnedCertificateSha256))
         $deviceAttrs['F5.VirtualServerCount'] = $virtualServers.Count
         $deviceAttrs['F5.PoolCount'] = $pools.Count
         $deviceAttrs['F5.VirtualServers'] = (@($virtualServers | ForEach-Object { $_.fullPath }) -join ', ')
@@ -447,7 +447,7 @@ Register-DiscoveryProvider -Name 'F5' `
             $url = [string]$item.MonitorParams.RestApiUrl
             if (-not $responses.ContainsKey($url)) {
                 try {
-                    $responses[$url] = Invoke-DiscoveryRestApi -Uri $url -Credential $credential -IgnoreCertificateErrors ([bool]$ctx.IgnoreCertErrors)
+                    $responses[$url] = Invoke-DiscoveryRestApi -Uri $url -Credential $credential -IgnoreCertificateErrors ([bool]$ctx.IgnoreCertErrors) -PinnedCertificateSha256 ([string]$ctx.PinnedCertificateSha256)
                 }
                 catch {
                     Write-Warning "F5 endpoint '$url' could not be validated: $($_.Exception.Message)"
@@ -522,7 +522,7 @@ Register-DiscoveryProvider -Name 'F5' `
             $resourcePath = '~' + ($segments -join '~')
             $statsUrl = "$baseUri/mgmt/tm/ltm/virtual/$resourcePath/stats"
             try {
-                $statsResponse = Invoke-DiscoveryRestApi -Uri $statsUrl -Credential $credential -IgnoreCertificateErrors ([bool]$ctx.IgnoreCertErrors)
+                $statsResponse = Invoke-DiscoveryRestApi -Uri $statsUrl -Credential $credential -IgnoreCertificateErrors ([bool]$ctx.IgnoreCertErrors) -PinnedCertificateSha256 ([string]$ctx.PinnedCertificateSha256)
                 $entries = @($statsResponse.entries.PSObject.Properties)
                 if ($entries.Count -ne 1) { throw 'Expected one virtual-server statistics entry.' }
                 $stats = $entries[0].Value.nestedStats.entries
@@ -607,8 +607,8 @@ function Export-F5DiscoveryDashboardHtml {
 # SIG # Begin signature block
 # MIImiAYJKoZIhvcNAQcCoIImeTCCJnUCAQExDzANBglghkgBZQMEAgEFADB5Bgor
 # BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCBJYKBhLJySxw8b
-# 3WHT9AKkftYHvp1NYp7j5n2uoFr+cqCCH5owggWNMIIEdaADAgECAhAOmxiO+dAt
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCBypJgqPxPD4GXs
+# jy6s2HRyGde2yivqJ00zYO/uhvTMgKCCH5owggWNMIIEdaADAgECAhAOmxiO+dAt
 # 5+/bUOIIQBhaMA0GCSqGSIb3DQEBDAUAMGUxCzAJBgNVBAYTAlVTMRUwEwYDVQQK
 # EwxEaWdpQ2VydCBJbmMxGTAXBgNVBAsTEHd3dy5kaWdpY2VydC5jb20xJDAiBgNV
 # BAMTG0RpZ2lDZXJ0IEFzc3VyZWQgSUQgUm9vdCBDQTAeFw0yMjA4MDEwMDAwMDBa
@@ -781,34 +781,34 @@ function Export-F5DiscoveryDashboardHtml {
 # Z28gTGltaXRlZDErMCkGA1UEAxMiU2VjdGlnbyBQdWJsaWMgQ29kZSBTaWduaW5n
 # IENBIFIzNgIQB5zg5NEUf4XNOXPPdi036zANBglghkgBZQMEAgEFAKCBhDAYBgor
 # BgEEAYI3AgEMMQowCKACgAChAoAAMBkGCSqGSIb3DQEJAzEMBgorBgEEAYI3AgEE
-# MBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCCQ
-# Umu+1VmSzznhn3m3rqWCNAOynqcgVLFCx6qzDoe1PDANBgkqhkiG9w0BAQEFAASC
-# AgDS8VF9w1gQA78OxUFKzJThG/9f454eZ7OcwKBQ+IWQHGLAPIw6KE1To/UA/EVN
-# GaMT5DshhejoDLgPr1Saqb+qZ89ko9eyZd2L9MheVF+SbR9ThXAyAxgUNqgHqRxI
-# yLLYKxopJRRiwuzJPOUHQ+TF5CCGHQQy5aADPn4DAuwzpssNrgOCaSsarF72Ebd3
-# rdtQ9yP/G1nuxWcrNjE8VAKRGpVyU8UIb4SpBGv2W+Ht+2uQa6q/cgl0TvZYfthG
-# epNRmHFroe7GM42qIq60jmh0SBJsupi0BgXjGfu1LsHzwCe8UM5uQCgPn8N7ouTZ
-# T1NWaM9Ax9AFPJGZCu5r5UVE94JVeG0eCfiBeeLHrgg17rOIZXadv9UgSYJbE7ZD
-# 7ugYr0vNI19dUii2C3YxW6jPq3HUELzYis58qFX/8ywvssXM4SfAQkWICW7cwirQ
-# 0736K9omFi0GSCRdtEeQUs9dzCfWCHGugC4VcZDO9Thwsq3Za+EVCTO3YsAuNvRk
-# CMi9h9KRrUH6NjaeWzqR75mAxSt11f+2dks5pnNxH0eLbhWG8Rb2E34LNTKuY3tD
-# uEGpyhwgttzCSmXt86n53G/plc4+T0dxJOwIE7Iwevg2GZ9TPEtAT3gmq6Km9X9h
-# JamNmWCicDIb1FB0+20isfS5VRxnlcOOfymr14AaeEM5saGCAyYwggMiBgkqhkiG
+# MBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCBj
+# 8MCTscoHM3FMgX8ePEieTEGKgx0lTMt48neFPljDcjANBgkqhkiG9w0BAQEFAASC
+# AgAekWoz4LuqUaGOkggAduuxM/w6gvTJLdoE1pK6Jwvz7kykVMJZOazFIfmWnrk+
+# STQd6a+FkSuayKEeQrWRkWiP+pubPbTMTZWgpbYAvHGk9Uk1+1NRtX3McXRNyoEN
+# KewtYrsVE4uL3vf7uqBKykz2c264TXVNDk/CJQEIXmpwLxEBz4nCcadfuyA5nyFu
+# DgBfTHXFNxnatesy5ecrNPGQTri5ZRn5/Kl9F7T39N5fa00w+fjiyRqp/xKaojCx
+# KyyIUCsBLUZ46Z8ydNTn6nE7mAy5NwTe0tFFMcO0XFFZ5yoGAOsq+HHIM5LL1f1N
+# bCXhpQSNg7BBbtGhXZ3GkMthcDPwU4IV2LezcqXfD0hfBzDP7W6HbmIYeu/VRaMD
+# Vs8ceBFBoznOfZ/pbiylmbMcw5BPFmbgHRrTlLRrjIR7Pj+cnSsb7jr8N7N9VaM5
+# 6CU16i/Y5PxpbQgF9e5mcdyuUIwq2YeKOTkGkmguXl8EBCn1PsnOy///hn9Stzh6
+# m6VBNs5K107jKa1UOle1UjJOR0VQiNU/4CuYlLUeH4U4qmLiE6lgwFMK6UJlIQsG
+# Jf5fh7MZdAnEBo2a6nYdhOpmbCBKDHDAfyQv0sIMUwFsK2jmL8+Mu18z1b2hApxn
+# jcGLQc3Bo3ZoDqUd9++Ji0ZINmAvNn6SrU57Irx+pe1pvaGCAyYwggMiBgkqhkiG
 # 9w0BCQYxggMTMIIDDwIBATB9MGkxCzAJBgNVBAYTAlVTMRcwFQYDVQQKEw5EaWdp
 # Q2VydCwgSW5jLjFBMD8GA1UEAxM4RGlnaUNlcnQgVHJ1c3RlZCBHNCBUaW1lU3Rh
 # bXBpbmcgUlNBNDA5NiBTSEEyNTYgMjAyNSBDQTECEAhP3DNPfkVO28MPj/mSGDUw
 # DQYJYIZIAWUDBAIBBQCgaTAYBgkqhkiG9w0BCQMxCwYJKoZIhvcNAQcBMBwGCSqG
-# SIb3DQEJBTEPFw0yNjExMjIxNzQ5MjhaMC8GCSqGSIb3DQEJBDEiBCCCtK5uiZL6
-# Q3yj0N5zqZ6ja72WCYMiGS92SqAKA0goHzANBgkqhkiG9w0BAQEFAASCAgAuU13I
-# k72OZb5rxRIMUACV1/neoi49X9zyMMLnplECDennf2WNFcqwg0D2k/y6dOD4g9hO
-# ngaOSwkKbKSYyurbjKmF1RSUJa/84l3u246hNux/fXM8C1+vv4IxANDYmQnOUa0m
-# W76OvfdXcdXexyqKUkmSpyjYtcg1rIYwKPqw3U4dZeINOFK8iWlmgBEXSrg2O+Q6
-# u5DAcxaPDeWFRtePFV6AjdDdYVgXf0K2Ojk0bPzEb/KCbx6aiEg5Ku1HLZ/CqTiL
-# UmgfmI4FEYowDt6lgpuSuQeTZ73r1svDjgQm0g02/P9kP+wKZOgF4i7jHz1IIygE
-# IqDweJCYiAzfTRAYEKXxQDWsZ1WuGptPi4K79OkU6vaml2TFyeSYjlqSmiN2dUsA
-# yV218AnTTnaXY/VNHS/Kn+JZj12YmL+GI+bV2p1ILIyLg2CEd6fQxKdF8Kl54CBJ
-# JyiwAQRh/pcHdNDdyDCU1zQp04yG35Q3Xst1u5ELtuaU/3nZ5yAG+CXe2a8wxazh
-# vdzbvZtF45/dIBrYQBnzXL/N9FOPtABf46IRTbB+gL21ybjohjn99T9sA+oA9EGB
-# q8eVxjEwrm2ytc+wCmyJO6cT1uzV6KW+zA7M48Kaw9alsriGjBeLtz9gZpy4hF0A
-# 3w8vdwm1Y3OPdGjzvbe+8RuGZ07dQvqDwmpzEA==
+# SIb3DQEJBTEPFw0yNjEyMjIxNDQyMDVaMC8GCSqGSIb3DQEJBDEiBCAai1nSxTgG
+# EaPuS2yv26fzjE6xoCBtq/x2/xTRFD3KxDANBgkqhkiG9w0BAQEFAASCAgCet2LV
+# lvV+GSvS1J9rWEpSCyWeY4zX7bei05iby7fOhbG6mFjbunDcsDU+XFQxD8k65AbC
+# MJRHURZRrAcRAe/YYyW120zD105n6HrwvNTet4qHBqqAStoh7fQNoOJEx6ciMsrp
+# 90B/P/xBIipbFKPMsHwCHyullutxTBtvTGGrKJ/4J4KpmDogPk9lm/PX48eU+3KH
+# gnyGl4o8ir26ULFb1lNqOALoeLDz0w2KpIa9LirpKhVEPJvt2WwqnpReFtiOhDu0
+# sSoQB5uniuzeXauKQEQH03g3zro8ZJYmQMzYX8/V89qEsWAk1jmMU4iIU2ba0YwG
+# ZiOVeDi2DrAe8IGVjKkVStsmt3LODBrOYFAqn3gyGkOs+Wn3wCQqQZFGjjZCGhMQ
+# iwuBwlUWJSbmBIvqDqzFAfSXalnQ07pFCRioK3ue9iM+lNFLA1wpDvNDoKzH+Y9N
+# 0OQH0l/ZEXOg2YFCsOL2n0sZWw8QViXrCvEBA63ukhKOwqhP+UaNVbVDTBOJ4FQM
+# 2c+I0tIoUvp07bbeTbPLRC9GrCk++EfVzkFhGVRBwzIt88R1exkobUYsImFGYcLQ
+# /i6KhhHYqvUi3kIx0F5blZ/Ld4JS+9s8mja7ms3nIaazYywd0LayjbTIVO1nLT7Q
+# OuWy/7RCbpNDkQr6prN6YtC8qmONxGvzzrvfRg==
 # SIG # End signature block

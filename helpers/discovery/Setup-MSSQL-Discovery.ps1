@@ -384,7 +384,7 @@ if ($needsWUG) {
         if ($WUGCredential) {
             $wugUri = if ($WUGServer) { $WUGServer } else { 'https://localhost:9644' }
             try {
-                Connect-WUGServer -serverUri $wugUri -Credential $WUGCredential -IgnoreSSLErrors
+                Connect-WUGServer -serverUri $wugUri -Credential $WUGCredential
                 Write-Host "Connected to WhatsUp Gold." -ForegroundColor Green
             }
             catch {
@@ -407,7 +407,7 @@ if ($needsWUG) {
                 if ($wugResolved.Port)       { $wugConnSplat.Port = $wugResolved.Port }
                 if ($wugResolved.Protocol)   { $wugConnSplat.Protocol = $wugResolved.Protocol }
                 if ($wugResolved.Credential) { $wugConnSplat.Credential = $wugResolved.Credential }
-                if ($wugResolved.IgnoreSSL)  { $wugConnSplat.IgnoreSSL = $true }
+                if ($wugResolved.IgnoreSSL)  { $wugConnSplat.IgnoreSSLErrors = $true }
             }
             elseif ($WUGServer) {
                 $wugConnSplat.Server = $WUGServer
@@ -1685,8 +1685,8 @@ Write-Host ""
 # SIG # Begin signature block
 # MIImiAYJKoZIhvcNAQcCoIImeTCCJnUCAQExDzANBglghkgBZQMEAgEFADB5Bgor
 # BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCB6wyLT0sYOJAqm
-# fKVxSgYatJ6v4JLriz3ktzaeOUHpfqCCH5owggWNMIIEdaADAgECAhAOmxiO+dAt
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCDcmY8JV/5iPepT
+# FNG0k+JQCQnZ8kqEavVwr0ujIuNJoqCCH5owggWNMIIEdaADAgECAhAOmxiO+dAt
 # 5+/bUOIIQBhaMA0GCSqGSIb3DQEBDAUAMGUxCzAJBgNVBAYTAlVTMRUwEwYDVQQK
 # EwxEaWdpQ2VydCBJbmMxGTAXBgNVBAsTEHd3dy5kaWdpY2VydC5jb20xJDAiBgNV
 # BAMTG0RpZ2lDZXJ0IEFzc3VyZWQgSUQgUm9vdCBDQTAeFw0yMjA4MDEwMDAwMDBa
@@ -1859,34 +1859,34 @@ Write-Host ""
 # Z28gTGltaXRlZDErMCkGA1UEAxMiU2VjdGlnbyBQdWJsaWMgQ29kZSBTaWduaW5n
 # IENBIFIzNgIQB5zg5NEUf4XNOXPPdi036zANBglghkgBZQMEAgEFAKCBhDAYBgor
 # BgEEAYI3AgEMMQowCKACgAChAoAAMBkGCSqGSIb3DQEJAzEMBgorBgEEAYI3AgEE
-# MBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCCs
-# oCWRhqjmSYFoIMbd7a/Zdiwb7BQqskhHsmS3eoDn0TANBgkqhkiG9w0BAQEFAASC
-# AgBkrQPTo3HNI3DSa4Dm7WH/8YmYwGPdSI8VlEeFdOg0FK3kwQaZGWioBc+GKbuo
-# 5eULg/hOVYQMAebVCexuPiaNLWng+g3KccRjyMnBUY9dAx/PZ63N9b3lv7AzBayT
-# hQtg5K2Z13ipaynRMdO21coI5oXehXkg7MWyzMN7xS8kogGyYea/+Qoz6lVEpuZq
-# 7UmagNJ7Lp0MhlFiPl6FFeE94nEpC3n1Curdu4TSOBu/aEKLzybhyzmhF+FTr6RU
-# EPsn6L9YnfOrOdDuCd/86GXRAR3/CtpbpuwVQQ8//3OGNY6nev2t2Lnggzd26XPY
-# 7USwle7szA8n/fTSO3mGoMR+ky/QdmFhzKU8vRviriIMCg6MbvUJrd0u4mfd7hhs
-# 3DxNljkt/v/aakDRN54TXqCpWQegyd1rgZQ96ugeihwNVxmHqSJzscnBdJNJLcxe
-# OdhsZdXUMRl/yKJg4Z/YpPqv9w3+sKiu4gR58Gr5rEZiyRzBzhWry/caPtWlCA9Z
-# DDaHBDEa/icdVMxNc2D7DvfSnqIZFiqsRm2eyHu5DHqxDt++IJiv3bI+jxwpzDPr
-# k1Oedsy2lpjN71KVtAjBXIpnxXZDtqx/eUUWdfAaHX+GKWKBw4Xm02/rPUJc5p7N
-# Cuw3QL39dujiekqgt/qWu43z31DU0nctiZ+E6/ek9jXLlqGCAyYwggMiBgkqhkiG
+# MBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCCX
+# Dgn6HvQJY6eKGT19pTLrzfVmp6WQ2rXf9b7wzttvFTANBgkqhkiG9w0BAQEFAASC
+# AgBhURREcl4UiZzZWm49B33RF1/BVMvk8eIk+CoOza/x7WUgHU7AoYGPLACe0oCB
+# ma0Qu7Oc+URDVrD1xhePbe+LphZSCyKDqNXL7pwCEU+rluATRx86Wj3wX+rtGcmv
+# nfp21BWQjeedzzjZNkRCllJm1J1UqbG9sG8hTxC9myZKz2kLsLFm2/a1jJFdZqzM
+# Eu5fuXehPyCw9oP+3egdv28Z3fulBIM8QDTl9VdswX8Kjlj/jtxe8cP0w6eUTPlx
+# KpGmx8BQ+0eD8CSgm5HxYJVH7+ygn+Qg+J7TlHiTftsNQJ2dopQrjp88FnP/DLUR
+# O9qmtoN5agCkuPrx7Xt27Rd8hF2cg/EMXYsCfwwEv8iReOCUFpOCdwfr9/kQviRb
+# eZ0wbv83KxWicIKru/T6dzZTogIugSWlJSRHAvyrYibmJB73ptptByAKGTvokFKl
+# OKAO/S4dwE72DaJqnSkPtc65g45tPFTRjo3RavQJeKqeL9+23/GlgiXJ/uwy0wWO
+# Xb7S2+HXBPy1GVHffF9x6wBmnAJqiEs8n8ps9qzdUH2ZRAJ/XmaGQOaGny7xrQep
+# Bb+L6H+p+lkzYATABhRtQ+2cjxYMsB6blNHfpg4PJmXj4SPTcDYVDZ064tBQw50H
+# QxTjYAGnRRhHC9NXzuor+mbweShi1DJGKS73gdlZpKVHgaGCAyYwggMiBgkqhkiG
 # 9w0BCQYxggMTMIIDDwIBATB9MGkxCzAJBgNVBAYTAlVTMRcwFQYDVQQKEw5EaWdp
 # Q2VydCwgSW5jLjFBMD8GA1UEAxM4RGlnaUNlcnQgVHJ1c3RlZCBHNCBUaW1lU3Rh
 # bXBpbmcgUlNBNDA5NiBTSEEyNTYgMjAyNSBDQTECEAhP3DNPfkVO28MPj/mSGDUw
 # DQYJYIZIAWUDBAIBBQCgaTAYBgkqhkiG9w0BCQMxCwYJKoZIhvcNAQcBMBwGCSqG
-# SIb3DQEJBTEPFw0yNjEyMDEwMDQwMjJaMC8GCSqGSIb3DQEJBDEiBCDE3CJCLKs/
-# Fe540b0E2t+EgEE8m7sMnTY0g9d/a9i5lDANBgkqhkiG9w0BAQEFAASCAgChqcQl
-# ZK8ZNsGdZkkV5j3TfCBSyOpWQrCKOQzuwkQdQ4g3JdCGTqgUhCB35vzMXyqZXdYJ
-# D922eD7iaZvMGjU9M7HhiGzPGWGX2piXd7/Vp/DRDqpJHh3990Dy3eAIjW6Z94dg
-# 1yi3I2TMm2tb1pGHnuLfsk0DCiWUme314c37s2djs9N2fkJeQoR3kREU/82+rBBD
-# NbnOhmTNXtCztLX26baeKvSq55LcwEor2qPGZoTj9JxDGUq80QbUT+FbaONb1NBN
-# rmPfbqOqlVgP2Di8n1TC8quAG97N35MwQqTC+XmsW+G189H6/xIYGpndoYnrV+w6
-# oaSfJTptWxX+EBlRwcYR6od9VWW/5016jOyikDQhjpA0uzvXcr13JBV24TQVT+lc
-# dlQRD93OofdgvcLC58BuCh5BaoqvBdn7kQXabLiKOXgtMXQgg1vZaJy9GsxEenl4
-# UI79O1tbmEI4Bm4vgRvQHJmEUyTtkt6Js2IUDMHavrxIvteW5XJaZInc+SyeyKnT
-# 2rkYRwy5SOJ8DdoNCYVqyy5hEdcjJ2t3MoNY4PpWp2qtr7FHF1Tn2pzfIM+XpKkR
-# CRLEiwc6oDGkPED5JWw8cZqiv6XxYGgb5BptUrjaTo4T11ryXpfMcLGTgWPUfCSV
-# r9GMBjEUN13jGUPJ6ytF2Yy0i8iAhHeSstpCww==
+# SIb3DQEJBTEPFw0yNjEyMjIxNDQyNDVaMC8GCSqGSIb3DQEJBDEiBCB/hD8wbjTM
+# txllT+qc27qt46Axv+DzPTDOPfM8gUgopTANBgkqhkiG9w0BAQEFAASCAgBTvJM4
+# KT6gdj9dnERB1ikkMjSEVExPr+/MKLMetiOSDaQXTf4R7m1RekjnVqZf6VU41h2V
+# TjIupu9ZM61n0PJ35K7yOm1yb7a/h8+m52cWl5Omfkz4rHMKlRiyG9K8fGblHywo
+# i7hmvt5AUbZ5QZ1Gpu+E3pf3GOLVpstg82MrYo385/xwEJn9Dx8NNYq58CCU6yHn
+# PlyS3QwY+L8kIyb9Rz6GDaOzDttR/nBb2ZNwLVExcX0K2OgoVgGAhK/eEbmEncWk
+# im3a0rKejYFy3A/b/GzWqaV5IZ2VBTEmpnU32AT9Kdw5xZSk7HNpqpwWrTp5tCMp
+# Zpxp8dXNZuG0ui1+dLF04POARS4SbJdGkB0OG9FdK147aERammJd3MHSmS9xBAUI
+# sEi9Gl1K2mqsuh6VfqAn9ehTarJP0jvK/n7DnygVNDuHPKH+USYZd3I8WeanzvXp
+# E7YhjDAAMWvsgJ1PbOmE7UqaHLgrgqYOWM4z72yAbmJ18ObCGcrJBwRoWrRgaX+B
+# lpuoMoHsrmyC8r1rio/FTx4htecX2Syn5sKOiG5Cb1p79RRLRZ26jxsDzVc711I9
+# 2y6y4cEByPkFTbEWlygl6OiDmV+gsocneneunHQqGnFkvH7BWhhQ9VjO+aAPIvIf
+# nOAdcFiS6lr4Z2OfXww0Rp2CmfXwKGSHtMFrtA==
 # SIG # End signature block

@@ -38,7 +38,7 @@ PowerShellHostName = ''
 PowerShellHostVersion = ''
 
 # Functions to export from this module, for best performance, do not use wildcards and do not delete the entry, use an empty array if there are no functions to export.
-FunctionsToExport = @('Add-WUGActiveMonitor', 'Add-WUGActiveMonitorToDevice', 'Add-WUGCredential', 'Add-WUGDevice', 'Add-WUGDeviceGroup', 'Add-WUGDeviceGroupMember', 'Add-WUGDeviceInterface', 'Add-WUGDeviceTemplate', 'Add-WUGDeviceTemplates', 'Add-WUGMonitorTemplate', 'Add-WUGPassiveMonitor', 'Add-WUGPassiveMonitorToDevice', 'Add-WUGPerformanceMonitor', 'Add-WUGPerformanceMonitorToDevice', 'Connect-WUGServer', 'Disconnect-WUGServer', 'Export-WUGRoleTemplate', 'Get-WUGActiveMonitor', 'Get-WUGCredential', 'Get-WUGDevice', 'Get-WUGDeviceAttribute', 'Get-WUGDeviceCredential', 'Get-WUGDeviceGroup', 'Get-WUGDeviceGroupMembership', 'Get-WUGDeviceGroupReport', 'Get-WUGDeviceGroupReportCpu', 'Get-WUGDeviceGroupReportDisk', 'Get-WUGDeviceGroupReportDiskSpaceFree', 'Get-WUGDeviceGroupReportInterface', 'Get-WUGDeviceGroupReportInterfaceDiscards', 'Get-WUGDeviceGroupReportInterfaceErrors', 'Get-WUGDeviceGroupReportInterfaceTraffic', 'Get-WUGDeviceGroupReportMaintenance', 'Get-WUGDeviceGroupReportMemory', 'Get-WUGDeviceGroupReportPingAvailability', 'Get-WUGDeviceGroupReportPingResponseTime', 'Get-WUGDeviceGroupReportStateChange', 'Get-WUGDeviceInterface', 'Get-WUGDeviceMaintenanceSchedule', 'Get-WUGDevicePollingConfig', 'Get-WUGDeviceProperties', 'Get-WUGDeviceReport', 'Get-WUGDeviceReportCPU', 'Get-WUGDeviceReportDisk', 'Get-WUGDeviceReportDiskSpaceFree', 'Get-WUGDeviceReportInterface', 'Get-WUGDeviceReportInterfaceDiscards', 'Get-WUGDeviceReportInterfaceErrors', 'Get-WUGDeviceReportInterfaceTraffic', 'Get-WUGDeviceReportMemory', 'Get-WUGDeviceReportPingAvailability', 'Get-WUGDeviceReportPingResponseTime', 'Get-WUGDeviceReportStateChange', 'Get-WUGDeviceRole', 'Get-WUGDeviceScan', 'Get-WUGDeviceStatus', 'Get-WUGDeviceTemplate', 'ConvertFrom-WUGSnmpInventory', 'Get-WUGSnmpInventory', 'Get-WUGInventory', 'New-WUGInventoryRecord', 'Get-WUGInventoryReportData', 'Export-WUGInventoryReports', 'Sync-WUGInventoryAttributes', 'Export-WUGInventoryHistoryReport', 'Export-WUGInventorySnapshot', 'Import-WUGInventorySnapshot', 'Compare-WUGInventorySnapshots', 'Invoke-WUGInventoryScheduledRun', 'Get-WUGDiscoveryProvider', 'Get-WUGMonitorTemplate', 'Get-WUGPassiveMonitor', 'Get-WUGPerformanceMonitor', 'Get-WUGProduct', 'Get-WUGRole', 'Import-WUGMonitorTemplate', 'Import-WUGRoleTemplate', 'Invoke-WUGDevicePollNow', 'Invoke-WUGDeviceRefresh', 'Remove-WUGActiveMonitor', 'Remove-WUGDevice', 'Remove-WUGDeviceAttribute', 'Remove-WUGDeviceGroup', 'Remove-WUGDeviceGroupMember', 'Remove-WUGDeviceInterface', 'Remove-WUGDeviceMonitor', 'Remove-WUGDevices', 'Remove-WUGPassiveMonitor', 'Set-WUGActiveMonitor', 'Set-WUGCredential', 'Set-WUGDeviceAttribute', 'Set-WUGDeviceCredential', 'Set-WUGDeviceGroup', 'Set-WUGDeviceGroupMembership', 'Set-WUGDeviceInterface', 'Set-WUGDeviceMaintenance', 'Set-WUGDeviceMaintenanceSchedule', 'Set-WUGDevicePollingConfig', 'Set-WUGDeviceProperties', 'Set-WUGDeviceRole', 'Set-WUGDeviceTemplate', 'Set-WUGMonitorTemplate', 'Set-WUGPassiveMonitor', 'Set-WUGPerformanceMonitor', 'Set-WUGRole', 'Start-WUGDiscoveryWizard')
+FunctionsToExport = @('Get-WUGConnectionStatus', 'Test-WUGCertificatePin', 'Get-WUGTrustedCertificate', 'Remove-WUGTrustedCertificate', 'Add-WUGActiveMonitor', 'Add-WUGActiveMonitorToDevice', 'Add-WUGCredential', 'Add-WUGDevice', 'Add-WUGDeviceGroup', 'Add-WUGDeviceGroupMember', 'Add-WUGDeviceInterface', 'Add-WUGDeviceTemplate', 'Add-WUGDeviceTemplates', 'Add-WUGMonitorTemplate', 'Add-WUGPassiveMonitor', 'Add-WUGPassiveMonitorToDevice', 'Add-WUGPerformanceMonitor', 'Add-WUGPerformanceMonitorToDevice', 'Connect-WUGServer', 'Disconnect-WUGServer', 'Export-WUGRoleTemplate', 'Get-WUGActiveMonitor', 'Get-WUGCredential', 'Get-WUGDevice', 'Get-WUGDeviceAttribute', 'Get-WUGDeviceCredential', 'Get-WUGDeviceGroup', 'Get-WUGDeviceGroupMembership', 'Get-WUGDeviceGroupReport', 'Get-WUGDeviceGroupReportCpu', 'Get-WUGDeviceGroupReportDisk', 'Get-WUGDeviceGroupReportDiskSpaceFree', 'Get-WUGDeviceGroupReportInterface', 'Get-WUGDeviceGroupReportInterfaceDiscards', 'Get-WUGDeviceGroupReportInterfaceErrors', 'Get-WUGDeviceGroupReportInterfaceTraffic', 'Get-WUGDeviceGroupReportMaintenance', 'Get-WUGDeviceGroupReportMemory', 'Get-WUGDeviceGroupReportPingAvailability', 'Get-WUGDeviceGroupReportPingResponseTime', 'Get-WUGDeviceGroupReportStateChange', 'Get-WUGDeviceInterface', 'Get-WUGDeviceMaintenanceSchedule', 'Get-WUGDevicePollingConfig', 'Get-WUGDeviceProperties', 'Get-WUGDeviceReport', 'Get-WUGDeviceReportCPU', 'Get-WUGDeviceReportDisk', 'Get-WUGDeviceReportDiskSpaceFree', 'Get-WUGDeviceReportInterface', 'Get-WUGDeviceReportInterfaceDiscards', 'Get-WUGDeviceReportInterfaceErrors', 'Get-WUGDeviceReportInterfaceTraffic', 'Get-WUGDeviceReportMemory', 'Get-WUGDeviceReportPingAvailability', 'Get-WUGDeviceReportPingResponseTime', 'Get-WUGDeviceReportStateChange', 'Get-WUGDeviceRole', 'Get-WUGDeviceScan', 'Get-WUGDeviceStatus', 'Get-WUGDeviceTemplate', 'ConvertFrom-WUGSnmpInventory', 'Get-WUGSnmpInventory', 'Get-WUGInventory', 'New-WUGInventoryRecord', 'Get-WUGInventoryReportData', 'Export-WUGInventoryReports', 'Sync-WUGInventoryAttributes', 'Export-WUGInventoryHistoryReport', 'Export-WUGInventorySnapshot', 'Import-WUGInventorySnapshot', 'Compare-WUGInventorySnapshots', 'Invoke-WUGInventoryScheduledRun', 'Get-WUGDiscoveryProvider', 'Get-WUGMonitorTemplate', 'Get-WUGPassiveMonitor', 'Get-WUGPerformanceMonitor', 'Get-WUGProduct', 'Get-WUGRole', 'Import-WUGMonitorTemplate', 'Import-WUGRoleTemplate', 'Invoke-WUGDevicePollNow', 'Invoke-WUGDeviceRefresh', 'Remove-WUGActiveMonitor', 'Remove-WUGDevice', 'Remove-WUGDeviceAttribute', 'Remove-WUGDeviceGroup', 'Remove-WUGDeviceGroupMember', 'Remove-WUGDeviceInterface', 'Remove-WUGDeviceMonitor', 'Remove-WUGDevices', 'Remove-WUGPassiveMonitor', 'Set-WUGActiveMonitor', 'Set-WUGCredential', 'Set-WUGDeviceAttribute', 'Set-WUGDeviceCredential', 'Set-WUGDeviceGroup', 'Set-WUGDeviceGroupMembership', 'Set-WUGDeviceInterface', 'Set-WUGDeviceMaintenance', 'Set-WUGDeviceMaintenanceSchedule', 'Set-WUGDevicePollingConfig', 'Set-WUGDeviceProperties', 'Set-WUGDeviceRole', 'Set-WUGDeviceTemplate', 'Set-WUGMonitorTemplate', 'Set-WUGPassiveMonitor', 'Set-WUGPerformanceMonitor', 'Set-WUGRole', 'Start-WUGDiscoveryWizard')
 
 # Cmdlets to export from this module, for best performance, do not use wildcards and do not delete the entry, use an empty array if there are no cmdlets to export.
 CmdletsToExport = @()
@@ -96,8 +96,8 @@ PrivateData = @{
 # SIG # Begin signature block
 # MIImiAYJKoZIhvcNAQcCoIImeTCCJnUCAQExDzANBglghkgBZQMEAgEFADB5Bgor
 # BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCDnkkc3IGUWFJJC
-# aaIAHEfG1hpGWWbEZjsDYO08TSA9vKCCH5owggWNMIIEdaADAgECAhAOmxiO+dAt
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCBC8RP6Z6veKFTs
+# C5NZve//W0skFzwY1KcD0u+frhils6CCH5owggWNMIIEdaADAgECAhAOmxiO+dAt
 # 5+/bUOIIQBhaMA0GCSqGSIb3DQEBDAUAMGUxCzAJBgNVBAYTAlVTMRUwEwYDVQQK
 # EwxEaWdpQ2VydCBJbmMxGTAXBgNVBAsTEHd3dy5kaWdpY2VydC5jb20xJDAiBgNV
 # BAMTG0RpZ2lDZXJ0IEFzc3VyZWQgSUQgUm9vdCBDQTAeFw0yMjA4MDEwMDAwMDBa
@@ -270,34 +270,34 @@ PrivateData = @{
 # Z28gTGltaXRlZDErMCkGA1UEAxMiU2VjdGlnbyBQdWJsaWMgQ29kZSBTaWduaW5n
 # IENBIFIzNgIQB5zg5NEUf4XNOXPPdi036zANBglghkgBZQMEAgEFAKCBhDAYBgor
 # BgEEAYI3AgEMMQowCKACgAChAoAAMBkGCSqGSIb3DQEJAzEMBgorBgEEAYI3AgEE
-# MBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCBX
-# t25U/kFq/7F4cGbc1ddbucrZE0SXKTnZar1vSLVm8TANBgkqhkiG9w0BAQEFAASC
-# AgAJ4SkEilkwsIGdwnFxjqico2glfpnWdtXlmqt1hdiCmkqCVkIUV6FjPmd1zAXm
-# /K32e/MbZv1kM01kZneidAFmK/lbXAbacm1LTfSvjP8kWIzIKFkIFu5sgHOaXQeN
-# oMCrIUGtTjxrCw2MVdwgkSb3G95lnNBGxGT8SvozwxG/PPU1EpJ3zURQM1MRgP+a
-# 0IJzpBw6iV8Yq6AiiwVP3S3VgzHX+hi4tFYGVKDS4g9USsEgQ17dJCXjmQj/RvzE
-# pTECfGRyom3/fb4WJfywInfiDwF1EI94BJTJl7dHUoK3OURZ5k1J7cQ4pdsOTVWR
-# nlV43NDQQSnF7iup+2NICsdZV1gNydUvoyfj7J/pcoaKf4YHnbBUbQIHqUcc9E1G
-# 2BQYy1t7sWJs4tZUrBrQckrjImZDtbDpoT7LplFkc6rOimk+6rvichQ6y/SELYp2
-# pWrYHH0trvZC00gN/I6232r4IV8yJwH5P1TFd3K+FnKJHR3fi5d7aEjbxyuODoD+
-# 8AGLfQaualApTWgZ0kyV+lKvTnTwWpqMVyEf5wB+yCI7EkexX+pFsxpsoARTI4aZ
-# H8OXaDMyx8fEexKhA2epi9zPAPWttNFN34t+QvPPO/ewFs95NQwTjD/pWmSrp2oj
-# aeA3zDSYjTXR/6BEU25FY/9ANWrOIBlQHwQEEcft+M3AnaGCAyYwggMiBgkqhkiG
+# MBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCCT
+# UuR7dDXf8EqjNprV5OfT8oi6F8yAW8lJQcExXGvR2DANBgkqhkiG9w0BAQEFAASC
+# AgAJBuOSK9Kx9otjJNdSz50zacK8iHjCtTa13jPFqiqPWRsenVniBkgkBHpQ5ELk
+# 8nE1qBt4IlIvMZkloYRJ5POP+wVWWgPFDzFjnjBL23KkYXBVMb2vj2s45Dpeoo+R
+# XN1vRrVN89BpypwI+7LxQ8n2eq76NehlyQxO+Gh1m0ysgAVHZLp/qoRbL/VOU2QS
+# m7yRLZADms7aQNa2XqbyVv/aGd+xESdBMVPlavqEfHwqKnWbEDg4Lee8kU6DNXbu
+# C5FxRPPkWbE380m7Y1am+WR4DX5Omu7+Dmgsjv7P6jjnt6XYPJmkNuXbm4zxDTGA
+# lWlIUpPTh9MriPjXW9V5De6SKWwr1ytKSKSt8rQBDZwmE/AU6YR3JxFdxbdDvOKx
+# RJbQ8AU6PoGha99dI1Js1W4LAVz8EsOfCEzdxtiafbV+0eDtuWuntdztDMs6H51i
+# rUPU0nRSylV2whFApN4YmJTA/5+iIuhTNANtiyFZ3jUtJ0du75uVWp9SycRoBp27
+# DcIe2vfD785IdoWMoWiDXyUDWOTvN/HRvuiCFPvrSKUtsuI8QPdpq3rrhr7ZRXws
+# m5o4F+UJByDnQe4Tg+N2Ow+Goa70Ns0/3fxzqJRyQzJoVDBi0C2RrSKE95IHtJgl
+# t9v4qmpoZ6FcRa2lF9WyLpGrWqN0Dlioue4M4/wcTqEqwaGCAyYwggMiBgkqhkiG
 # 9w0BCQYxggMTMIIDDwIBATB9MGkxCzAJBgNVBAYTAlVTMRcwFQYDVQQKEw5EaWdp
 # Q2VydCwgSW5jLjFBMD8GA1UEAxM4RGlnaUNlcnQgVHJ1c3RlZCBHNCBUaW1lU3Rh
 # bXBpbmcgUlNBNDA5NiBTSEEyNTYgMjAyNSBDQTECEAhP3DNPfkVO28MPj/mSGDUw
 # DQYJYIZIAWUDBAIBBQCgaTAYBgkqhkiG9w0BCQMxCwYJKoZIhvcNAQcBMBwGCSqG
-# SIb3DQEJBTEPFw0yNjEyMTYxMjAyMTlaMC8GCSqGSIb3DQEJBDEiBCDo3hu6vMY/
-# 19mEZSfcJ+qBFFjvBSuUEgWT1/94Yr4HSTANBgkqhkiG9w0BAQEFAASCAgC14tu/
-# gs1Bu5sx+bz4nakP4N69is6nu2yqQAe7XTg2bnvL3lJFOXxOmXLkkLZXrmQAKj+I
-# 58ULy9uKlqzatTZ6jSbcZLJf8ElvOM6QzpMv0vuO0aC57A75e73E63MYIbn0JU1D
-# MxK92YB1B09JDavz3txruLye0+wesDKhYht9M/eXtlGyG/DKj6HwX0gMLdxPhx+b
-# 6A56r6wFXl5uZVp63US/eycrznGgc24RZ4Oc3ExK0WFFcBlgfYwV09fJcL823Mst
-# ItCB6hmPuh7FoqYh9twvHnWn6JXZAxObx//4ishxH6YBGYpiDEYkHbWyMtxWNGKP
-# qrTrWKVL7ZKxvlbDLx4ppThrzrDGSLiUJgylwjsV0SA8kWq5GF8Ls0yOeEfcG6ho
-# sW4HchCpuysByJez0AbeQiuZwYj7K6I35Ep31JPK/Sa5pqc7CMcpIG0dlJA3Eorv
-# SorP0AAdqtwKX91+bvUPYGUzBHJ7CejakMmGKLVcmoP38wQIlKjXYI1OxcI5GwFp
-# 4oS2WSgOjqhDpDS9P3gMQLs9GORIDvEUWLh9smJpSx1EnmZoovPvgm8ci2cojgrS
-# fsPxPT2KkL+y1Cf5/AHbr1PZk0M5Y6t7y20Vi6uj68SNND1M4hSQonXLXOJHCMLv
-# Mi85qVP/NMx8M/dTpB6P4kp5yjdKscPHMQgsNQ==
+# SIb3DQEJBTEPFw0yNjEyMjIxNTE2NDZaMC8GCSqGSIb3DQEJBDEiBCCEn5AR94w1
+# Tyac56eF+wSEx5FkzflXK1XG6qS4FbGILTANBgkqhkiG9w0BAQEFAASCAgCwudMr
+# 8Bqli6IT9vopF73Gd/455+vG06oDJK6C9/gwiiH7xwuDu7e2Cw9lbL3GSQjq3O9L
+# 1+68DklsyEMY8TvD4DRJjsEYbRQfOEaO8+C7z5SUZFCmgJ6ymKQcxAtihTIRROD3
+# Cze1jiQ2yLhSSPDPePMAOviuGAmtoPv7ZYAmUl/MsVF/l0ribwei+F0/e4fwXRSM
+# Vqq0DD8rvlyp7idBM4rZzSQWahdatZgW1VGTS+7n3yIMIU4BZZ4Rhht96ZfRK2sG
+# /Dk+98ObLtXoTiUrjI6AOMH+23oc4LLesu/CeqRGFNhyKmjcoAQOFWQ7ylDk34Ry
+# vwA4M0+UfusDROY078EJbI6G3KKm00Pha2kZl3tS+OiWXwS4uSUCrNeht3RQH5TO
+# Cr9QKTs9kJOSAkYC+zdxYRnoxltkMaY64WNLfYBVysLeoGRr/xWN6UAUcsMrZ++R
+# tfNCoNzKT/d10bsX9GeG5dxj1AKeGwHqmK6r4Y99PRWonzgX1/V8Tnv+WiCkrcV1
+# W7fNC9N7yqho0eKNMiNGalSqAWk7MFZgt0Kqe57mGchIVe14cSG+Lm7uZ/1MiP0f
+# AnzHIvB9ZJecj2dQzOyehla04qcKg05Zz2PrFuQ/j9KJHHOJcWSni+IsfrgCQa0H
+# 4cz6ANkCFwT1jSOF9de9OcRD+s3yV60LdLw4Kw==
 # SIG # End signature block

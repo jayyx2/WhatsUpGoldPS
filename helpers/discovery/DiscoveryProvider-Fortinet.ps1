@@ -241,7 +241,7 @@ Register-DiscoveryProvider -Name 'Fortinet' `
         }
         if (-not $tokenValue) { throw 'Fortinet discovery requires an API token.' }
         $statusUrl = "${baseUri}/api/v2/monitor/system/status"
-        $statusResponse = Invoke-DiscoveryRestApi -Uri $statusUrl -BearerToken $tokenValue -IgnoreCertificateErrors ([bool]$ctx.IgnoreCertErrors)
+        $statusResponse = Invoke-DiscoveryRestApi -Uri $statusUrl -BearerToken $tokenValue -IgnoreCertificateErrors ([bool]$ctx.IgnoreCertErrors) -PinnedCertificateSha256 ([string]$ctx.PinnedCertificateSha256)
         if (-not $statusResponse -or -not $statusResponse.results -or
             ($statusResponse.status -and $statusResponse.status -ne 'success')) {
             throw 'Fortinet system status did not return a successful results object.'
@@ -253,7 +253,7 @@ Register-DiscoveryProvider -Name 'Fortinet' `
             @{ Name = 'VPN'; Url = "${baseUri}/api/v2/monitor/vpn/ipsec" }
         )) {
             try {
-                $response = Invoke-DiscoveryRestApi -Uri $source.Url -BearerToken $tokenValue -IgnoreCertificateErrors ([bool]$ctx.IgnoreCertErrors)
+                $response = Invoke-DiscoveryRestApi -Uri $source.Url -BearerToken $tokenValue -IgnoreCertificateErrors ([bool]$ctx.IgnoreCertErrors) -PinnedCertificateSha256 ([string]$ctx.PinnedCertificateSha256)
                 if (-not $response -or -not $response.PSObject.Properties['results'] -or
                     ($response.status -and $response.status -ne 'success')) { throw 'The API did not return successful results.' }
                 $responses[$source.Url] = $response
@@ -483,7 +483,7 @@ Register-DiscoveryProvider -Name 'Fortinet' `
             $url = [string]$item.MonitorParams.RestApiUrl
             if (-not $responses.ContainsKey($url)) {
                 try {
-                    $response = Invoke-DiscoveryRestApi -Uri $url -BearerToken $tokenValue -IgnoreCertificateErrors ([bool]$ctx.IgnoreCertErrors)
+                    $response = Invoke-DiscoveryRestApi -Uri $url -BearerToken $tokenValue -IgnoreCertificateErrors ([bool]$ctx.IgnoreCertErrors) -PinnedCertificateSha256 ([string]$ctx.PinnedCertificateSha256)
                     if (-not $response -or ($response.status -and $response.status -ne 'success')) { throw 'The API did not return a successful response.' }
                     $responses[$url] = $response
                 }
@@ -609,8 +609,8 @@ function Export-FortinetDiscoveryDashboardHtml {
 # SIG # Begin signature block
 # MIImiAYJKoZIhvcNAQcCoIImeTCCJnUCAQExDzANBglghkgBZQMEAgEFADB5Bgor
 # BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCAFqSpgwi2YIb03
-# kugvoRq6RnPGQ/DpJPL4KiG3+VkiKqCCH5owggWNMIIEdaADAgECAhAOmxiO+dAt
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCCRSfvKbMcL0H78
+# qrNuTsyM3pUal6n6w1HE3NPvML4E1aCCH5owggWNMIIEdaADAgECAhAOmxiO+dAt
 # 5+/bUOIIQBhaMA0GCSqGSIb3DQEBDAUAMGUxCzAJBgNVBAYTAlVTMRUwEwYDVQQK
 # EwxEaWdpQ2VydCBJbmMxGTAXBgNVBAsTEHd3dy5kaWdpY2VydC5jb20xJDAiBgNV
 # BAMTG0RpZ2lDZXJ0IEFzc3VyZWQgSUQgUm9vdCBDQTAeFw0yMjA4MDEwMDAwMDBa
@@ -783,34 +783,34 @@ function Export-FortinetDiscoveryDashboardHtml {
 # Z28gTGltaXRlZDErMCkGA1UEAxMiU2VjdGlnbyBQdWJsaWMgQ29kZSBTaWduaW5n
 # IENBIFIzNgIQB5zg5NEUf4XNOXPPdi036zANBglghkgBZQMEAgEFAKCBhDAYBgor
 # BgEEAYI3AgEMMQowCKACgAChAoAAMBkGCSqGSIb3DQEJAzEMBgorBgEEAYI3AgEE
-# MBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCAr
-# 18jypwRxqV38b9D0kQlgM5TFxUahrIMT6YUZ7r+cJzANBgkqhkiG9w0BAQEFAASC
-# AgCEM0OETfiHr3WM59Gsy2lRusWc12XVMF0gWaxa7ZLph+3PnxGhvT1EzO2wwxBr
-# qAR4obc/KDE3AuCku84+Ut92h7HGbHu5TJqwEKyju+DdmZ8+u2BQxxTJKu8RApz1
-# FUNoBqfEt2xRalk3Blml6sQZMUrCnQoD8o//dsijRQPwn4+NS1cTpOIM0do+YLkT
-# VveZsjIjrs+yZftYWWQ7dnsdtMM8Lojpd7tcchDAoMxE3kMLmifPm2iTORA07OWs
-# psRiCOhGOR9zpqvENjF0n+6E00Y00Z65mEPVjgSEPujHtCVprfO/Rv1z0GcY18H6
-# JlVXrhk5HLyvb2TheIqgbhORZ8uNDblXfUJ9piMAqX9XRCqtX/EBkqrojnkD2GlH
-# cjACON1CeQ66DUTX7xwT476g6SnG6ZgI9G5ZKJjAOnjseJw0OxQQlPkjkhFXNSLF
-# JBvOa4dp410igMF5SagRAwaurQdJKUXXfrzqA88kXQw8JtfjFFhtAj6vNvQ1aV9a
-# szbm8j0vbzKe/XW2vueTDsJHh814VvBS7Tt71qsh/P8huwtRsU/H32r0UWeuph+l
-# dbVFwpyNAZg930rC3dirnmXDhR/kGDk/u7Xc5f5LK27D8cUB7ATa2RfHeblmBhW6
-# 3Sv49KwznLdSqNlBogi6CHjXtffhatAe9ngNb6s2kF/jo6GCAyYwggMiBgkqhkiG
+# MBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCDb
+# cUaMBbTTAqEtnzh/BCWqdzQNSXC88HOgcmvpcfz1RDANBgkqhkiG9w0BAQEFAASC
+# AgCChXGMlWHSo+zsN7JHYkzFJmggMaz9nnovYhJk2RENeg/iiMp43yRM/w2sGi0z
+# VFGZsQ20RfOHq0FCRqCnR2Y7sTBBLSzvn8fn2LpvNI6hCKuOGIUhuJGxnHigKFsN
+# SOBagJVoWC2pcIIiBrQupN/t4/Lsm21im1PhuvMWeC8M9uQXf7Hk++DUE3lSr2Hu
+# x2YlmH+cRcCJr60NzSt34AOipdifH21T69029/vjm2lB6tSA2yca96mNeOoziDFs
+# t0ucBmE4xmkkH6Iu7vnsQuH74NkX1UXNJae7kCv7MAx1S3qfKHD+/+h/MqjqVVjK
+# HS6Qfj5rUG9VS/yfbKIKP6/ymcTiT5DOgT1YkQHjmFvTsu6oN/VL9yijAnMAXvL2
+# 4UrgJn0MPAnDAngYpuq8EZ6IDHl030sthDaE4/zPCk7C4rvTNKOph36Jzao4u34i
+# Yp7JAGZbQLFmojIsvvdGdGgakhbFZgQZ6TciKtPzPi5HyiHEnVu9jBgnT4llNpiR
+# LouKU+5WdJGHq+28kB8davolh1q7Hm0IIfV+HfpdD4CGUUEXij79MHCkIUuqPSuC
+# XNbJcY1VxjhS6Zr8hbtsmXqJQ66+1LTVMKaArb7u2C4LwknbxdBRViDBivOzA3/C
+# 7QgfwgVkPH8QZjx+YLniRcaIlM2hqgQsYtYMnyYcVL0i6qGCAyYwggMiBgkqhkiG
 # 9w0BCQYxggMTMIIDDwIBATB9MGkxCzAJBgNVBAYTAlVTMRcwFQYDVQQKEw5EaWdp
 # Q2VydCwgSW5jLjFBMD8GA1UEAxM4RGlnaUNlcnQgVHJ1c3RlZCBHNCBUaW1lU3Rh
 # bXBpbmcgUlNBNDA5NiBTSEEyNTYgMjAyNSBDQTECEAhP3DNPfkVO28MPj/mSGDUw
 # DQYJYIZIAWUDBAIBBQCgaTAYBgkqhkiG9w0BCQMxCwYJKoZIhvcNAQcBMBwGCSqG
-# SIb3DQEJBTEPFw0yNjExMjIxODA4NTRaMC8GCSqGSIb3DQEJBDEiBCBNd5ZUPqN+
-# Tekn57VLcFmtDptYoKiU+beQvJb3Vr03TTANBgkqhkiG9w0BAQEFAASCAgA9wIdN
-# SsV8/Ut5T+Uvj6oopXnytCaygEx20NcGCYu0lG3g1wy0G8+NSIQByZY9z0C3KCsu
-# ScxTJHjPZvAyzFxNR5yxAD5IeKjUU8Hr1gPdxugl9lI3TETKlZqmZhs5vUkZmTKV
-# ttBWhm1dyWZyQC2VwjZttFDwxJVjzyOSy6m6AuyJcqreGBjShyq6Zzt6qKKSGq+3
-# /x+uFeXz9S+ZhQKxIyPFRMOVDZCgbwIoRvDPJBiklb7Au1HvJenuW8baR6xn0r9D
-# 7y6A9zfa23waDQHxYWxtnZm7/fSShT2Um4ZDzXISCC5vGgzsBfW06wvFChthihAG
-# dXdnIT81MT/kpOF6Z4pobhAWI7oUMwtkrsobnWr/N61aZb0WqpsC7SsKnCf7BZKf
-# BrFbvM/TvVWM7Fe5BsnK1cSGZ3eAB1WJgub3VHVoxuEErGw56yPPsr4k0Ozkh2JP
-# B93Z2G3Jg80YnOvimQqY0lH1Udviof2AOqNklGVZRq5AQvDr2uYaVrTACwIuaXln
-# 28YyLKcR97+vur6OZ5u9XGe3mjbe3CfFHUcNYQlDRw3HFXmT6miU+Wws0OoYBDeq
-# 3KMqwGsY1L371+ANGxZXOXGifSlTDVwBeeNSCY7yiB9sxD7iS3ZdRMbWzVbG895O
-# X3mbJcBjNjRAV3ftkJ+YzGwPpAEN9/jFS9HHnw==
+# SIb3DQEJBTEPFw0yNjEyMjIxNDQyMDhaMC8GCSqGSIb3DQEJBDEiBCDfdc2hD2h8
+# 0MFYvCitQiHWcprMaqLE4sQta+91AgEs+TANBgkqhkiG9w0BAQEFAASCAgC1GBsL
+# UxHIQdKb91+NGrw+WzFEMu8cYmkNP5IdRrTGRRg5rPqqyo8r9pOHW8oDc0hEihlA
+# hB2dJ0EVvCm2+q8RO5NqA9Sp61ciIw/U7Rv+5oOAZxB2a3J8mClpTECyJye2G90Z
+# ZUHTzohRnVgoHsT3VshCLXyaiIBp6usk0gRqXY/V3I5pQY5lOG5z4Oo5FpUgf2AE
+# Am/j2lq65ubDciFlRS2WgvtgEKAZH9Z6ddqVZSgD+WbF6P1uYDFzZUi0OdwxYJey
+# 8+jif5AytWY1db7UkOevcvAon2oXLsAGOBSWiQQcjGLJPNPfzhr7HngZ6SiqGlMV
+# vII4eXLzVh2eEVJIytZ3er2MEd9pws1qXqBCLugSjAI3Y17xC/W5s28MxfP6lRLp
+# WEluF2OORvIXdSmb5DTHSsWxF9i89MczgswxgSz4ZEhk1NBqghQSHI+KwHaI/E0E
+# fzeTl1UFV260eslLnsmq+G3vd7X+aL1e3SrGj2sr8xcCUOtCeTd9+3Qa+W7cFJTf
+# ecfs/drKAd25EbRdTTo4n0P+Y7pQ6UE3hbhrvbmqr/YYT2CuJ56urnEj3P9RQmN2
+# FX3BdXY7SERf0NYmq1S4NQA0EAib4olygKe+8bt9XXS3ec18yB6FLp6FrF+VerzQ
+# tnG0Qn/964XwVQnNOOLdoRJYS/xVmn8YNPzItA==
 # SIG # End signature block

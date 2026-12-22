@@ -52,6 +52,9 @@
     Export the discovery plan as secret-redacted CLIXML for the runner.
 .PARAMETER RequireCompletePush
     Require provider paging, API success, and target coverage to be proven before pushing.
+.PARAMETER IgnoreCertErrors
+    Explicitly disable TLS certificate validation for Nutanix Prism.
+    Disabled by default.
 .PARAMETER WUGServer
     WhatsUp Gold server address. Default: 192.168.74.74.
 
@@ -101,6 +104,8 @@ param(
     [switch]$SkipDashboardDeployment,
 
     [switch]$RequireCompletePush,
+
+    [switch]$IgnoreCertErrors,
 
     [switch]$NonInteractive
 )
@@ -213,7 +218,7 @@ $plan = Invoke-Discovery -ProviderName 'Nutanix' `
     -Target $NutanixHosts `
     -ApiPort $NutanixPort `
     -Credential $nutanixCredential `
-    -IgnoreCertErrors $true
+    -IgnoreCertErrors ([bool]$IgnoreCertErrors)
 
 if ($RequireCompletePush -and $Action -in @('PushToWUG', 'DashboardAndPush')) {
     $completenessByTarget = $global:NutanixDiscoveryCompletenessByTarget
@@ -439,10 +444,10 @@ switch ($currentChoice) {
         if (Test-Path $apiResponsePath) { . $apiResponsePath }
 
         if ($WUGCredential) {
-            Connect-WUGServer -serverUri $WUGServer -Credential $WUGCredential -IgnoreSSLErrors
+            Connect-WUGServer -serverUri $WUGServer -Credential $WUGCredential
         }
         else {
-            Connect-WUGServer -AutoConnect -IgnoreSSLErrors
+            Connect-WUGServer -AutoConnect
         }
 
         $stats = @{
@@ -482,7 +487,7 @@ switch ($currentChoice) {
                     -RestApiUsername $psCred.UserName `
                     -RestApiPassword ($psCred.GetNetworkCredential().Password) `
                     -RestApiAuthType '0' `
-                    -RestApiIgnoreCertErrors 'True'
+                    -RestApiIgnoreCertErrors $(if ($IgnoreCertErrors) { 'True' } else { 'False' })
                 if ($credResult) {
                     if ($credResult.PSObject.Properties['data']) { $nutanixCredId = $credResult.data.idMap.resultId }
                     elseif ($credResult.PSObject.Properties['resourceId']) { $nutanixCredId = $credResult.resourceId }
@@ -547,7 +552,7 @@ switch ($currentChoice) {
                     @{ name = 'MonRestApi:RestUrl';                value = "$($mp.RestApiUrl)" }
                     @{ name = 'MonRestApi:HttpMethod';             value = if ($mp.RestApiMethod) { "$($mp.RestApiMethod)" } else { 'GET' } }
                     @{ name = 'MonRestApi:HttpTimeoutMs';          value = if ($mp.RestApiTimeoutMs) { "$($mp.RestApiTimeoutMs)" } else { '10000' } }
-                    @{ name = 'MonRestApi:IgnoreCertErrors';       value = if ($mp.RestApiIgnoreCertErrors) { "$($mp.RestApiIgnoreCertErrors)" } else { '1' } }
+                    @{ name = 'MonRestApi:IgnoreCertErrors';       value = if ($mp.RestApiIgnoreCertErrors) { "$($mp.RestApiIgnoreCertErrors)" } elseif ($IgnoreCertErrors) { '1' } else { '0' } }
                     @{ name = 'MonRestApi:UseAnonymousAccess';     value = if ($mp.RestApiUseAnonymous) { "$($mp.RestApiUseAnonymous)" } else { '0' } }
                     @{ name = 'MonRestApi:CustomHeader';           value = if ($mp.RestApiCustomHeader) { "$($mp.RestApiCustomHeader)" } else { '' } }
                     @{ name = 'MonRestApi:DownIfResponseCodeIsIn'; value = if ($mp.RestApiDownIfResponseCodeIsIn) { "$($mp.RestApiDownIfResponseCodeIsIn)" } else { '[]' } }
@@ -666,7 +671,7 @@ switch ($currentChoice) {
                     @{ name = 'RdcRestApi:JsonPath';           value = "$($mp.RestApiJsonPath)" }
                     @{ name = 'RdcRestApi:HttpMethod';         value = if ($mp.RestApiHttpMethod) { "$($mp.RestApiHttpMethod)" } else { 'GET' } }
                     @{ name = 'RdcRestApi:HttpTimeoutMs';      value = if ($mp.RestApiHttpTimeoutMs) { "$($mp.RestApiHttpTimeoutMs)" } else { '10000' } }
-                    @{ name = 'RdcRestApi:IgnoreCertErrors';   value = if ($mp.RestApiIgnoreCertErrors) { "$($mp.RestApiIgnoreCertErrors)" } else { '1' } }
+                    @{ name = 'RdcRestApi:IgnoreCertErrors';   value = if ($mp.RestApiIgnoreCertErrors) { "$($mp.RestApiIgnoreCertErrors)" } elseif ($IgnoreCertErrors) { '1' } else { '0' } }
                     @{ name = 'RdcRestApi:UseAnonymousAccess'; value = if ($mp.RestApiUseAnonymousAccess) { "$($mp.RestApiUseAnonymousAccess)" } else { '0' } }
                     @{ name = 'RdcRestApi:CustomHeader';       value = if ($mp.RestApiCustomHeader) { "$($mp.RestApiCustomHeader)" } else { '' } }
                 )
@@ -720,7 +725,7 @@ switch ($currentChoice) {
                 @{ name = 'RdcRestApi:JsonPath';           value = "$($mp.RestApiJsonPath)" }
                 @{ name = 'RdcRestApi:HttpMethod';         value = if ($mp.RestApiHttpMethod) { "$($mp.RestApiHttpMethod)" } else { 'GET' } }
                 @{ name = 'RdcRestApi:HttpTimeoutMs';      value = if ($mp.RestApiHttpTimeoutMs) { "$($mp.RestApiHttpTimeoutMs)" } else { '10000' } }
-                @{ name = 'RdcRestApi:IgnoreCertErrors';   value = if ($mp.RestApiIgnoreCertErrors) { "$($mp.RestApiIgnoreCertErrors)" } else { '1' } }
+                @{ name = 'RdcRestApi:IgnoreCertErrors';   value = if ($mp.RestApiIgnoreCertErrors) { "$($mp.RestApiIgnoreCertErrors)" } elseif ($IgnoreCertErrors) { '1' } else { '0' } }
                 @{ name = 'RdcRestApi:UseAnonymousAccess'; value = if ($mp.RestApiUseAnonymousAccess) { "$($mp.RestApiUseAnonymousAccess)" } else { '0' } }
                 @{ name = 'RdcRestApi:CustomHeader';       value = if ($mp.RestApiCustomHeader) { "$($mp.RestApiCustomHeader)" } else { '' } }
             )
@@ -1031,8 +1036,8 @@ Write-Host "Re-run anytime to discover new Nutanix clusters/hosts/VMs." -Foregro
 # SIG # Begin signature block
 # MIImiAYJKoZIhvcNAQcCoIImeTCCJnUCAQExDzANBglghkgBZQMEAgEFADB5Bgor
 # BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCAa8cOPJ8jOnoxU
-# WdvmFupyuJt0LsbFrQ8n0JkLjBSx5aCCH5owggWNMIIEdaADAgECAhAOmxiO+dAt
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCDf6U1iBtsATQi1
+# nuT+E7cXGKn67WlOOtCDIU+72rQrgaCCH5owggWNMIIEdaADAgECAhAOmxiO+dAt
 # 5+/bUOIIQBhaMA0GCSqGSIb3DQEBDAUAMGUxCzAJBgNVBAYTAlVTMRUwEwYDVQQK
 # EwxEaWdpQ2VydCBJbmMxGTAXBgNVBAsTEHd3dy5kaWdpY2VydC5jb20xJDAiBgNV
 # BAMTG0RpZ2lDZXJ0IEFzc3VyZWQgSUQgUm9vdCBDQTAeFw0yMjA4MDEwMDAwMDBa
@@ -1205,34 +1210,34 @@ Write-Host "Re-run anytime to discover new Nutanix clusters/hosts/VMs." -Foregro
 # Z28gTGltaXRlZDErMCkGA1UEAxMiU2VjdGlnbyBQdWJsaWMgQ29kZSBTaWduaW5n
 # IENBIFIzNgIQB5zg5NEUf4XNOXPPdi036zANBglghkgBZQMEAgEFAKCBhDAYBgor
 # BgEEAYI3AgEMMQowCKACgAChAoAAMBkGCSqGSIb3DQEJAzEMBgorBgEEAYI3AgEE
-# MBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCBv
-# Ci2Xbhoi/RxBQ6hcHAzCJf3K5OvrZrkDGvQjTgpW7DANBgkqhkiG9w0BAQEFAASC
-# AgBwv3hkXb7CUVG5pZ9ImRL0TL3xcEy3+EvdfAbagU3Y1Zrj2ZW4RaqzhvUqD/7m
-# SoAo+EaHwm/lvnWFSGQs4D9j8CYXYAnwFP0zXP4CSY7e99MHUxVXekaUM3ODN3Xv
-# 3p3qjPEo4XXyo2Pzr8SCpiLLDIJMOwBDypj1pbiHt9Is+3h/P4ykYnutwQur6g+B
-# KLxzR5bdkAGUTfh4+GDDkQc+vQtOQHPSKOx499H/SWKVDAbsFqPET1wSH50lKkFt
-# tJnv6DsNhnz1IvfuwI8EPT+37xK2XmYX+xNTVYCjq/qDlVZL7WSbtR//3UtFvWk7
-# V2bl8Uno7tBc3bz54o/+029hDnhLcXuRRMYgHcmVuN2gdMNbQi9xzU8HRpeq0MrR
-# 1Of9/NceUl1zF6SJACJCezNVlg1GQyT0/HhyySUlC4yV9xHikqAguLcDAJMa9xT4
-# rTj7cZ3UkFOec5Cyp9fAijkw6oeCvJl35ip8YsT5BdW/AWl9VgKK8v8KXMBpVXfb
-# mrU3sxp64ObDdj4VXN/0MkhMtB4hynffa3IyLYf7GDg4fJAgIBfHBaKvRkc5QbG9
-# EpGAyudtdGs0ugbr6OQiGYX7p+OGVpIPz4vkMAZ1VH9V+1QKVp1ybs03kgyqVRem
-# cwRamqm1zp/VXMVuv/q9v/k5VYnRMZ6T75tkKEoXIceohKGCAyYwggMiBgkqhkiG
+# MBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCB/
+# oRqcmgAudj1a4sW/10W0HyHGR3W1ZzmUhaKFz3BBWzANBgkqhkiG9w0BAQEFAASC
+# AgDtyN4tg9oavfyt8sSWLbrjVULYiqNQKqZXJ4loLQzwzQQx2VwIHpDy6FXQbWAQ
+# bEgfg6OWh6wNwm5UjmO6D7O+mwLN7QRMyCEGBcxtLK035kZmYWbW+HorF/FOyLG+
+# b04WkbGH34+j1kuQ+qDQyuxQ3hniRbQoUu5YR5E4HEKOkk7ppDIn4ps7T7dRWY7H
+# 5wJvuaSN3MOairj9VdElN1Oc18dL9fwCfaYVBWxWSImyOZVaKf6ZAyvL/YO8NLOz
+# OeKCLa336exm8jSbSR7ZaLZspb2o1Kf2r80mANP5yT3mkWQAswxjMMMHWZeUpssd
+# qQHnsMV0n1jBKJMtw5qjECp+gkS7AS+Gzo8u3QA9+I+Q88xZSPVtzy9XDYPRVqBZ
+# 7CC/sf7AgqOcatTTzSP+SBT/7ygykoFrhmxsTq/VLXH4981IdXaxbom1ZmgQpR56
+# 04pu/IuquUD9prUWRwInDdkG4B7jLnvqgQ16/V0mx+vz1b3TOrqSHymc1cCeg/28
+# 9kXSi46o1vN66aivPf5ORb6LuHW7iabFXyQkHPuSzunYJcZX8T5CDh0ggqu9DsV8
+# a4Say8i9GpDLbBsCDmwJNUd5DL8ZU5w/8M+tV7BNe2JEUC8NtWqCtJFcVgqsUMTq
+# 2e7cEOz6m4BWpsOGKtxIqSn/YMIrBtLq5ROxpn1fDLKOW6GCAyYwggMiBgkqhkiG
 # 9w0BCQYxggMTMIIDDwIBATB9MGkxCzAJBgNVBAYTAlVTMRcwFQYDVQQKEw5EaWdp
 # Q2VydCwgSW5jLjFBMD8GA1UEAxM4RGlnaUNlcnQgVHJ1c3RlZCBHNCBUaW1lU3Rh
 # bXBpbmcgUlNBNDA5NiBTSEEyNTYgMjAyNSBDQTECEAhP3DNPfkVO28MPj/mSGDUw
 # DQYJYIZIAWUDBAIBBQCgaTAYBgkqhkiG9w0BCQMxCwYJKoZIhvcNAQcBMBwGCSqG
-# SIb3DQEJBTEPFw0yNjEyMDEwMDQwMjVaMC8GCSqGSIb3DQEJBDEiBCDxLbAK7VXu
-# nVJ+sJ8dyF4CuZCts2V0Q1oCUkPaokfHqzANBgkqhkiG9w0BAQEFAASCAgBsuo61
-# LKoAZcgBZidjE3IlY1Jg014zyXFa0Y3jFD0rsN9RaVwQ9fedQNGm5XnTRREbgxbu
-# CJJ9q8vBoZr7EyKJEFI2dwZr1MfkjzoIApMmk/lXLMYptM7iD8qtomeOVc8Af9iu
-# dAvyE4QFJkHOmu9k764aNBTdZE1UvYqJgbpl3wBV3qab171WSbhKD/MuTfNm9Hnc
-# CM160fkXe2F155w9LTQH/EWZE/+W0CGHhEKIJFeeQ1elGAC3vjWohkZ09z2IXQ9U
-# BgPI2OZ7jhA5xK/9hAap8rcRKo1MetuMo4CJjSLNJGnJtxgkvWFQQ7ncUCRK7fIs
-# pOxJG4KX7woBQvBIQPUjBCFD6ccwaNqqWVGTfwtYEBbxRgn/37vC8XAoQxoEzID0
-# Df96Iy9eUolDck/DFRNGQVWW4WkeeTE+37QhpBvBRSobu8hNCqkqxFZ7h0rrsCmm
-# mq6/yjILq7NL+c/T5fDIcEHv/dIvQdOoKNb31oDBhSTPy1LDPKnpGxwqJAxmmL2Y
-# IIC/g/mKScyhI/a3mU067Fd2j8CGmIIMLck1o+FjAjvpUiWu6t2VOgmUvEyLV2rJ
-# pKDC5GAJkwVwJNGwCIY5vumj+ougNvyjWiLujO6QL0BYb12b3IiMA8NQMvs9ztIT
-# Me78+TvhAi53dRdq18vSHHfc+0D1vCemHl09wA==
+# SIb3DQEJBTEPFw0yNjEyMjIxNDQyNDhaMC8GCSqGSIb3DQEJBDEiBCCjNviY7eFE
+# jVIb4NUoHpDfdeJfzntCRyrC2yCiHBu3zjANBgkqhkiG9w0BAQEFAASCAgBYcPGp
+# LZMRNMR7pJscaiuhrv74ZFbwZWY9pivsD3CjegZ/O1/LpZEwQOCTxWXOhibmjBjY
+# 2mhkPlpOfmYjZWsl2grcp+W/oDygMG88/kNUiEl4dLECyNbd7tc0HFzVbNxovmD2
+# yIqBF0bhQrJfs80KdrLkD4v9qHwoH+NxdyZiYpQ5gqrJ9FrCI7L0mWajBvE9u1yT
+# AxtjDTGWXEZvXlFuHCNP1mbKG6m6Fmzqwd35RFbVHaGRxLrCcLVqKwhECHuMjbO+
+# MNAdDL/lUARvvMEJpGyqCN2rMn5ZPVx4J8CtZ+cUmYZTrsI1TPr895CJT6xaQ3Vr
+# TaViKQCm9S3Zz9DGPUqhgDfzdhIKiKmCiP5VNIj6daS3Qttc6FlCGSswADUvO2uT
+# NRO0bTfOfHunOI4jWe4zdQeFjZ/YV5Wju9WDr42P7ycyA7DjET+uqtVZg7zO0s57
+# /5zGGviz15ZaHL/uy9QFSz4md6wR63i85wLgZjl6+SDFKKpxuItbbZduVoTvXFMX
+# GgUT1aGFCSg5ne8kYo+GtD8ciErJB2Kk2+2fwGA3719K9jErxpOxdsmJGlyygViZ
+# aWwf9j+JlPfZBfvC6aLzOB5PZqmCOvn0f16HzgdLThYyG5SXui00n0qCdiLdg3lS
+# 6dutRj6g2F4kvfL0gelvirVOEgwc+xzte+PQhw==
 # SIG # End signature block

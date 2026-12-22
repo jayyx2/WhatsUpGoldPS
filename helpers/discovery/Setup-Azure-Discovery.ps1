@@ -383,7 +383,7 @@ if (-not $SubscriptionFilter -or $SubscriptionFilter -eq 'all') { $SubscriptionF
 $wugConnected = $false
 if (-not $RequireCompletePush -and $Action -and ($Action -eq 'PushToWUG' -or $Action -eq 'DashboardAndPush' -or $Action -eq 'TestCredential')) {
     if ($WUGCredential) {
-        Connect-WUGServer -serverUri $WUGServer -Credential $WUGCredential -IgnoreSSLErrors -DoNotSave -ErrorAction Stop
+        Connect-WUGServer -serverUri $WUGServer -Credential $WUGCredential -DoNotSave -ErrorAction Stop
     }
     else {
         $wugConnection = Resolve-DiscoveryCredential -Name 'WUG.Server' -CredType WUGServer -NonInteractive
@@ -697,10 +697,10 @@ switch ($currentChoice) {
         # ==================================================================
         if (-not $wugConnected) {
             if ($WUGCredential) {
-                Connect-WUGServer -serverUri $WUGServer -Credential $WUGCredential -IgnoreSSLErrors
+                Connect-WUGServer -serverUri $WUGServer -Credential $WUGCredential
             }
             else {
-                Connect-WUGServer -AutoConnect -IgnoreSSLErrors
+                Connect-WUGServer -AutoConnect
             }
         }
 
@@ -1581,10 +1581,10 @@ switch ($currentChoice) {
     '7' {
         if (-not $wugConnected) {
             if ($WUGCredential) {
-                Connect-WUGServer -serverUri $WUGServer -Credential $WUGCredential -IgnoreSSLErrors -ErrorAction Stop
+                Connect-WUGServer -serverUri $WUGServer -Credential $WUGCredential -ErrorAction Stop
             }
             else {
-                Connect-WUGServer -AutoConnect -IgnoreSSLErrors -ErrorAction Stop
+                Connect-WUGServer -AutoConnect -ErrorAction Stop
             }
         }
         Invoke-AzureTemporaryCredentialTest -TenantId $azTenantId -ClientId $azAppId -ClientSecret $plainAzSecret -ErrorAction Stop
@@ -1683,8 +1683,8 @@ Write-Host "Re-run anytime to discover new Azure resources." -ForegroundColor Cy
 # SIG # Begin signature block
 # MIImiAYJKoZIhvcNAQcCoIImeTCCJnUCAQExDzANBglghkgBZQMEAgEFADB5Bgor
 # BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCBlDkzSwzZRF5dR
-# IDerj49hMjoIalBYzME4ZNwKlQJ4t6CCH5owggWNMIIEdaADAgECAhAOmxiO+dAt
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCCybQB6o8SE9qY+
+# ZaKFE5Cu9Iea/16jSJ6m9jcrNU9FqqCCH5owggWNMIIEdaADAgECAhAOmxiO+dAt
 # 5+/bUOIIQBhaMA0GCSqGSIb3DQEBDAUAMGUxCzAJBgNVBAYTAlVTMRUwEwYDVQQK
 # EwxEaWdpQ2VydCBJbmMxGTAXBgNVBAsTEHd3dy5kaWdpY2VydC5jb20xJDAiBgNV
 # BAMTG0RpZ2lDZXJ0IEFzc3VyZWQgSUQgUm9vdCBDQTAeFw0yMjA4MDEwMDAwMDBa
@@ -1857,34 +1857,34 @@ Write-Host "Re-run anytime to discover new Azure resources." -ForegroundColor Cy
 # Z28gTGltaXRlZDErMCkGA1UEAxMiU2VjdGlnbyBQdWJsaWMgQ29kZSBTaWduaW5n
 # IENBIFIzNgIQB5zg5NEUf4XNOXPPdi036zANBglghkgBZQMEAgEFAKCBhDAYBgor
 # BgEEAYI3AgEMMQowCKACgAChAoAAMBkGCSqGSIb3DQEJAzEMBgorBgEEAYI3AgEE
-# MBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCBN
-# 9A8xlxLQAEXaabPcmxFWvFE/wARSKxBnJeyWkZSS3zANBgkqhkiG9w0BAQEFAASC
-# AgBqoqLw0aV1v4cJT4MRRfKIjbiKJ82+zYtCaX335ERuAZdxIzMrxKC5gC+spGp/
-# lXbA8J+vSB0L5kACmmcJJh9g9lPbntYFJEfFQIQ2l+PUPa4QFCGGJFp7Ye+8me3d
-# lxdjqnTUNXoSSLqGh1+Wq64WN3x+4vnF9Y/YrvzSpG3ggb3ggTDa+Pa7l7YkEaaJ
-# SPlZ3yB1lntSqi2SZwhbePvYAVzQurBqEKf9KE2PZHQ5CWmqNFub3ddXKEyPVUQA
-# /TS4MMcoSXEKdIauC8H3S4J4Mu3Wn5BooI8BbSydunDTUgduIa1W15DtdllkvQvj
-# dFmUhTvE4pY3oV+Kb4hZLg5VkLKksVkrvGMdXNKdFRdCToNLYvWHGhpOSVlAZHVZ
-# VzEXdeZ1vSOuvCWTo9vCMJjX+GIpFVpLny0ruVpl6iY2dwHdT+e41aceR1JSd5ft
-# ta6CQHVofO3987METY65eY6MjSkxWbZ8SVFMM0Cl4mi8XzyxwdH7vxgsLNlS3xan
-# mHc34s6oqtigQ1+hszmXXOuyZC3J1likKSAUwT8GgLMEG3tijHcwTUY8myRuSFnQ
-# LA50s2CwrAbz1xYFvCwcq+lUjiXdjQTKMBOTiWOj2BKxoKHs6XkxEkdH6r6GNWO/
-# hROxWc2ujE3jUxwC6ITriRI7lrf1G8dNxEjqMzAhq8p2kKGCAyYwggMiBgkqhkiG
+# MBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCBp
+# XKTqqB+pd8zuoTbKYrZ26X766hk6Isi88qVTr3K2tTANBgkqhkiG9w0BAQEFAASC
+# AgBmMn7ge51mamJ8UkNNkP8xxWxYgki8D5lIfoXKinxuoafqw2rHuxCXvQ+gAp8s
+# VDwfxut4hw/oGWGGp5tiIaHZLy0saj99tfK5sGKOGJAO1VLELYCspU7RrBQQwF1I
+# ckUpEJjUl1HVplcKcSY7opBX8wVqbedZ7kkOH42Yjg4tFMmnJKbrpxKlsrVN1Cox
+# pdPKEpV/mvGzxIc1Z7HzdmcH/UZVPVUTD6ALWZnKVRHY94XWnJlDd8oiAx0ZwyFv
+# Bd31+w0DUmVQOMU9/ASUJoTtB+jRAyKufJv2pvl1yp6YIWSNdb99qFfNlJVZWc0C
+# xd0EWMjp2WEQYVH3PZlDzsfSqmLIcZ6uoybcy8Sbpmm5WdLA749rmaG9EtDn5JRe
+# mRg0t8PtnltU9YV7XKd+u0zj+N/jH16CUrj/8mJeIJiSRjs/r9Qfi/dv8mdHigdx
+# wSoA5Aa536wT30fG74pWQQArcGSCnq1kvvHe3bIVl/ldHiSSojpMZ6ozSzn0mXsY
+# taDhQWadSPws01sS3Pq94/kPM9nsVayCBnGIIK0VRbO6FAA1NGLfRTVAOuQZe2rD
+# ZQtFumsdc5UcAR7ELFZ2hWPuT4xKseRi8rpvr/Tz9d47zx6a2sB8XOos6V7xFoKj
+# Y40pd49u55UIjfoN8ScnX9KH+3bqz9XvGpbU4AuTtq2glaGCAyYwggMiBgkqhkiG
 # 9w0BCQYxggMTMIIDDwIBATB9MGkxCzAJBgNVBAYTAlVTMRcwFQYDVQQKEw5EaWdp
 # Q2VydCwgSW5jLjFBMD8GA1UEAxM4RGlnaUNlcnQgVHJ1c3RlZCBHNCBUaW1lU3Rh
 # bXBpbmcgUlNBNDA5NiBTSEEyNTYgMjAyNSBDQTECEAhP3DNPfkVO28MPj/mSGDUw
 # DQYJYIZIAWUDBAIBBQCgaTAYBgkqhkiG9w0BCQMxCwYJKoZIhvcNAQcBMBwGCSqG
-# SIb3DQEJBTEPFw0yNjEyMTExNjUyNTRaMC8GCSqGSIb3DQEJBDEiBCB1WBINUaB8
-# gZ2XieGmCXdd391e/fs+bx+ZxBZgb4R/DjANBgkqhkiG9w0BAQEFAASCAgCScYDN
-# hze2lJ+lEmIbfMRXIG1OtpMMWVKATBMjuKKdNfS0AiW91OAQFQc54CRGWJqYL1Rd
-# vPhXWBZnsIIv64lEvo3mD1CiBz7BtrkMh5E9enPdeUmtx2okuHWww/L0XPrOHJrP
-# qFuC+EiyaJ3RmAcucd73PKK+25x3Emx8+5210FHaRRYF8ROgwtKyNAQQSO2ZIacs
-# 5MsUcK+lyxwY+1NrfDiQxnAN3jG+6yzIp7urp4SwwOTeyZ+NvkV0njMjwGj/RsQM
-# tn/4nxuATtEnMu2jIwgNUFEol8GJyeknDv6E16WPskRF2W3paERNBSu3q5kKY/LI
-# hGe3wzCWOw2m6R/D+BTsGVMP3KwlP+ddYovOWa3XyFEpIDFLB3KxBYDBIjKiQuNi
-# Ky0b6mFG6b1QxviQ4jysT7cbw4wN8T7w4TJRY4lwFomeqA3NbWAQkRfZvqanyi41
-# vZzKmsBPdM8jSVtCnnVkGg/xUCuhTTmwOW5AWB3/F6Ia0p99w4tgq87TjzTezQ7w
-# W08RdJ1aHmru+CCkl6xj1upI9/34bBFJ24SZpsbIyxtT12yJ9kvk4g+4Gh+R5SA9
-# 8Bo8RxlHAfJpLrHQiZHhClhRv+fYGuxCIDtX5nRy2JafnPQO6U9GYr4BOrndxi6u
-# 3MZ8nveJfdFiDHrUM8MmQraKVTTfbDWqBhVX+Q==
+# SIb3DQEJBTEPFw0yNjEyMjIxNDQyMjRaMC8GCSqGSIb3DQEJBDEiBCD5hWWTunkR
+# qZzmJQ4biNqvDz+gCJcAIVz+Fuh0TBYzzTANBgkqhkiG9w0BAQEFAASCAgBIAayh
+# vflYOA/WW6N1viwLhBqDl2hiKJc49IM6JCcEwkQVl3+Xz1wk4W6VdAn3ZRs2q2Mr
+# U5L8GDGuPh3JUonoGHIiYe5J65ndP7S+tbMFxYjztE5Oilj89asCYNoo7MfA2b4K
+# zFNx/eVmS0AdeLwybsgyRYAuHxPQ/Uj22eqEpxxRbYPJH53Y0g2fzdhE3qnAo11M
+# QPvaVf7F2ATfWN9Plpsk8Dsl5ESsKGie83J9P1mKmJ4a9ZsEiul9ckgk42Z1JOss
+# SMfzhHNxW3KFFObb3DhH0F6T7QgHOjMWymPUrqGXBmXXPxuhW5HSb5e88V4FizKg
+# BFKRK/fOXPHTTABaEfzh3/az7jzHbcozkNbzX1S/PuvnOhNe5CZXo3ylGVR7ZjW2
+# /946IUSfUp4UzuFaXBm7eIQHg1vfcdMH6BTgxxKeG7UO0VBVpH/cYMSMfoy8yogn
+# +H+RQNwfu60ef1IDq/zBGwwr559X4bbX3shtIZCr0CD3laMOy1NMu0wjvItmw5zB
+# t6IdxDmhH/dIK/dzdYdQfstqYCAcFpQvynE4B/DbHXC8koZ25su+IZvQbgEBuhEa
+# yOojGIIx8SiStrfo4IC4oaDMuinoFCekOp8+T2ohs/XchHZDV054v3VMLKoIrDai
+# mvZBIzqx51vqBb0nGUOQlZbR+8CgNGfMGc1yJA==
 # SIG # End signature block

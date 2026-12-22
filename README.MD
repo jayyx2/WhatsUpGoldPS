@@ -94,6 +94,8 @@ This allows administrators to:
 - **End-to-end CRUD integration test harness**
 - **Hardware code-signed PowerShell module** for improved security
 - **PowerShell Gallery distribution**
+- **Certificate pin management** via `Test-WUGCertificatePin` and `-CertificatePin` / `-TrustCertificate` connection options
+- **Trusted certificate inventory** via `Get-WUGTrustedCertificate` and `Remove-WUGTrustedCertificate`
 
 ---
 
@@ -507,6 +509,12 @@ discovery vault under `NvidiaSmi.Ssh`.
 ---
 
 # Automated Testing
+
+GitHub Actions runs PowerShell 5.1 parsing, UTF-8 BOM, export and Authenticode
+signature checks, plus offline connection/vault and discovery push-guard tests
+on a standard Windows runner. These checks do not require a live WUG server or
+the code-signing private key. Other end-to-end tests still require their own
+environment and are not run by this workflow.
 
 The module includes **multiple end-to-end integration test harnesses** with **473+ tests**.
 

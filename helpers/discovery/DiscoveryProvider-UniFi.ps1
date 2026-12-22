@@ -16,7 +16,8 @@ function Invoke-UniFiNetworkApi {
     param(
         [Parameter(Mandatory = $true)][string]$Uri,
         [Parameter(Mandatory = $true)][string]$ApiKey,
-        [bool]$IgnoreCertificateErrors = $true
+        [bool]$IgnoreCertificateErrors = $false,
+        [string]$PinnedCertificateSha256
     )
 
     $headers = @{ 'X-API-KEY' = $ApiKey; Accept = 'application/json' }
@@ -34,6 +35,9 @@ function Invoke-UniFiNetworkApi {
     try {
         for ($attempt = 0; ; $attempt++) {
             try {
+                if ($PinnedCertificateSha256) {
+                    return Invoke-WUGPinnedHttpRequest -Uri $Uri -Method GET -Headers $headers -CertificatePin $PinnedCertificateSha256
+                }
                 return Invoke-RestMethod @invokeParams
             }
             catch {
@@ -55,7 +59,8 @@ function Get-UniFiNetworkCollection {
     param(
         [Parameter(Mandatory = $true)][string]$Url,
         [Parameter(Mandatory = $true)][string]$ApiKey,
-        [bool]$IgnoreCertificateErrors = $true,
+        [bool]$IgnoreCertificateErrors = $false,
+        [string]$PinnedCertificateSha256,
         [int]$PageSize = 200
     )
 
@@ -64,7 +69,7 @@ function Get-UniFiNetworkCollection {
     do {
         $separator = if ($Url.Contains('?')) { '&' } else { '?' }
         $pageUrl = "${Url}${separator}offset=$offset&limit=$PageSize"
-        $page = Invoke-UniFiNetworkApi -Uri $pageUrl -ApiKey $ApiKey -IgnoreCertificateErrors $IgnoreCertificateErrors
+        $page = Invoke-UniFiNetworkApi -Uri $pageUrl -ApiKey $ApiKey -IgnoreCertificateErrors $IgnoreCertificateErrors -PinnedCertificateSha256 $PinnedCertificateSha256
         foreach ($row in @($page.data)) { $results.Add($row) }
         $total = if ($null -ne $page.totalCount) { [int]$page.totalCount } else { $results.Count }
         $offset += @($page.data).Count
@@ -156,11 +161,12 @@ function Get-UniFiOptionalCollection {
         [Parameter(Mandatory = $true)][string]$Url,
         [Parameter(Mandatory = $true)][string]$ApiKey,
         [string]$Label,
-        [bool]$IgnoreCertificateErrors = $true
+        [bool]$IgnoreCertificateErrors = $false,
+        [string]$PinnedCertificateSha256
     )
 
     try {
-        return @(Get-UniFiNetworkCollection -Url $Url -ApiKey $ApiKey -IgnoreCertificateErrors $IgnoreCertificateErrors)
+        return @(Get-UniFiNetworkCollection -Url $Url -ApiKey $ApiKey -IgnoreCertificateErrors $IgnoreCertificateErrors -PinnedCertificateSha256 $PinnedCertificateSha256)
     }
     catch {
         Write-Verbose "Optional UniFi inventory '$Label' is unavailable at '$Url': $($_.Exception.Message)"
@@ -199,7 +205,7 @@ Register-DiscoveryProvider -Name 'UniFi' `
     -AuthType 'BearerToken' `
     -DefaultPort 443 `
     -DefaultProtocol 'https' `
-    -IgnoreCertErrors $true `
+    -IgnoreCertErrors $false `
     -DiscoverScript {
         param($ctx)
 
@@ -212,14 +218,15 @@ Register-DiscoveryProvider -Name 'UniFi' `
         }
         $apiBase = $ctx.BaseUri.TrimEnd('/') + $apiPrefix.TrimEnd('/') + '/v1'
         $ignoreCert = [bool]$ctx.IgnoreCertErrors
+        $certificatePin = [string]$ctx.PinnedCertificateSha256
 
         Write-Host "UniFi: checking API at $apiBase/info ..." -ForegroundColor Cyan
-        $info = Invoke-UniFiNetworkApi -Uri "$apiBase/info" -ApiKey $apiKey -IgnoreCertificateErrors $ignoreCert
+        $info = Invoke-UniFiNetworkApi -Uri "$apiBase/info" -ApiKey $apiKey -IgnoreCertificateErrors $ignoreCert -PinnedCertificateSha256 $certificatePin
         if (-not $info.applicationVersion) { throw 'UniFi API did not return applicationVersion from /v1/info.' }
         Write-Host "UniFi API is responding (application version $($info.applicationVersion))." -ForegroundColor Green
 
         Write-Host 'UniFi: retrieving sites and pending-adoption inventory ...' -ForegroundColor Cyan
-        $sites = @(Get-UniFiNetworkCollection -Url "$apiBase/sites" -ApiKey $apiKey -IgnoreCertificateErrors $ignoreCert)
+        $sites = @(Get-UniFiNetworkCollection -Url "$apiBase/sites" -ApiKey $apiKey -IgnoreCertificateErrors $ignoreCert -PinnedCertificateSha256 $certificatePin)
         if ($sites.Count -eq 0) { throw 'UniFi Network API returned no sites.' }
         Write-Host "UniFi: found $($sites.Count) site(s)." -ForegroundColor Green
 
@@ -236,7 +243,7 @@ Register-DiscoveryProvider -Name 'UniFi' `
         $pendingDevices = @()
         $pendingDevicesSupported = $true
         try {
-            $pendingDevices = @(Get-UniFiNetworkCollection -Url "$apiBase/pending-devices" -ApiKey $apiKey -IgnoreCertificateErrors $ignoreCert)
+            $pendingDevices = @(Get-UniFiNetworkCollection -Url "$apiBase/pending-devices" -ApiKey $apiKey -IgnoreCertificateErrors $ignoreCert -PinnedCertificateSha256 $certificatePin)
         }
         catch {
             $pendingDevicesSupported = $false
@@ -261,7 +268,7 @@ Register-DiscoveryProvider -Name 'UniFi' `
         $activeBase = @{
             RestApiMethod                  = 'GET'
             RestApiTimeoutMs               = 30000
-            RestApiIgnoreCertErrors        = '1'
+            RestApiIgnoreCertErrors        = $(if ($ignoreCert) { '1' } else { '0' })
             RestApiUseAnonymous            = '1'
             RestApiCustomHeader            = $header
             RestApiDownIfResponseCodeIsIn  = '[400,401,403,404,500,502,503]'
@@ -270,7 +277,7 @@ Register-DiscoveryProvider -Name 'UniFi' `
         $perfBase = @{
             RestApiHttpMethod              = 'GET'
             RestApiHttpTimeoutMs           = 30000
-            RestApiIgnoreCertErrors        = '1'
+            RestApiIgnoreCertErrors        = $(if ($ignoreCert) { '1' } else { '0' })
             RestApiUseAnonymousAccess      = '1'
             RestApiCustomHeader            = $header
         }
@@ -295,11 +302,11 @@ Register-DiscoveryProvider -Name 'UniFi' `
             $clientsUrl = "$siteUrl/clients"
 
             Write-Host "UniFi: collecting site $siteIndex/$($sites.Count) '$siteName' ..." -ForegroundColor Cyan
-            $devices = @(Get-UniFiNetworkCollection -Url $devicesUrl -ApiKey $apiKey -IgnoreCertificateErrors $ignoreCert)
-            $clients = @(Get-UniFiOptionalCollection -Url $clientsUrl -ApiKey $apiKey -IgnoreCertificateErrors $ignoreCert -Label "$siteName clients")
-            $networks = @(Get-UniFiOptionalCollection -Url "$siteUrl/networks" -ApiKey $apiKey -IgnoreCertificateErrors $ignoreCert -Label "$siteName networks")
-            $wifiBroadcasts = @(Get-UniFiOptionalCollection -Url "$siteUrl/wifi/broadcasts" -ApiKey $apiKey -IgnoreCertificateErrors $ignoreCert -Label "$siteName Wi-Fi broadcasts")
-            $wans = @(Get-UniFiOptionalCollection -Url "$siteUrl/wans" -ApiKey $apiKey -IgnoreCertificateErrors $ignoreCert -Label "$siteName WANs")
+            $devices = @(Get-UniFiNetworkCollection -Url $devicesUrl -ApiKey $apiKey -IgnoreCertificateErrors $ignoreCert -PinnedCertificateSha256 $certificatePin)
+            $clients = @(Get-UniFiOptionalCollection -Url $clientsUrl -ApiKey $apiKey -IgnoreCertificateErrors $ignoreCert -PinnedCertificateSha256 $certificatePin -Label "$siteName clients")
+            $networks = @(Get-UniFiOptionalCollection -Url "$siteUrl/networks" -ApiKey $apiKey -IgnoreCertificateErrors $ignoreCert -PinnedCertificateSha256 $certificatePin -Label "$siteName networks")
+            $wifiBroadcasts = @(Get-UniFiOptionalCollection -Url "$siteUrl/wifi/broadcasts" -ApiKey $apiKey -IgnoreCertificateErrors $ignoreCert -PinnedCertificateSha256 $certificatePin -Label "$siteName Wi-Fi broadcasts")
+            $wans = @(Get-UniFiOptionalCollection -Url "$siteUrl/wans" -ApiKey $apiKey -IgnoreCertificateErrors $ignoreCert -PinnedCertificateSha256 $certificatePin -Label "$siteName WANs")
             $deviceInventoryById = @{}
             Write-Host "  Site inventory: $($devices.Count) adopted devices, $($clients.Count) clients, $($networks.Count) networks, $($wifiBroadcasts.Count) Wi-Fi broadcasts, $($wans.Count) WANs." -ForegroundColor Gray
 
@@ -355,7 +362,7 @@ Register-DiscoveryProvider -Name 'UniFi' `
             )
             foreach ($collection in $siteCollections) {
                 $resources = @(Get-UniFiOptionalCollection -Url "$siteUrl/$($collection.Path)" -ApiKey $apiKey `
-                    -IgnoreCertificateErrors $ignoreCert -Label "$siteName $($collection.Type)")
+                    -IgnoreCertificateErrors $ignoreCert -PinnedCertificateSha256 $certificatePin -Label "$siteName $($collection.Type)")
                 foreach ($resource in $resources) {
                     $resourceName = [string](Get-UniFiObjectValue -InputObject $resource -Name @('name', 'displayName', 'id'))
                     $resourceId = [string](Get-UniFiObjectValue -InputObject $resource -Name @('id', 'uuid', 'name'))
@@ -473,14 +480,14 @@ Register-DiscoveryProvider -Name 'UniFi' `
                 Write-Verbose "UniFi: reading detail and statistics for '$siteName / $deviceName'."
                 $deviceDetails = $device
                 try {
-                    $deviceDetails = Invoke-UniFiNetworkApi -Uri $deviceUrl -ApiKey $apiKey -IgnoreCertificateErrors $ignoreCert
+                    $deviceDetails = Invoke-UniFiNetworkApi -Uri $deviceUrl -ApiKey $apiKey -IgnoreCertificateErrors $ignoreCert -PinnedCertificateSha256 $certificatePin
                 }
                 catch {
                     Write-Verbose "Could not read details for UniFi device '$deviceName': $($_.Exception.Message)"
                 }
                 $stats = $null
                 try {
-                    $stats = Invoke-UniFiNetworkApi -Uri $statsUrl -ApiKey $apiKey -IgnoreCertificateErrors $ignoreCert
+                    $stats = Invoke-UniFiNetworkApi -Uri $statsUrl -ApiKey $apiKey -IgnoreCertificateErrors $ignoreCert -PinnedCertificateSha256 $certificatePin
                 }
                 catch {
                     Write-Verbose "Could not read latest statistics for UniFi device '$deviceName': $($_.Exception.Message)"
@@ -571,7 +578,7 @@ Register-DiscoveryProvider -Name 'UniFi' `
         if ($ctx.Options -and $ctx.Options.IncludeProtect) {
             $protectKey = if ($ctx.Credential.ProtectApiToken) { [string]$ctx.Credential.ProtectApiToken } else { $apiKey }
             $protectBase = $ctx.BaseUri.TrimEnd('/') + '/proxy/protect/integration/v1'
-            $protectInfo = Invoke-UniFiNetworkApi -Uri "$protectBase/meta/info" -ApiKey $protectKey -IgnoreCertificateErrors $ignoreCert
+            $protectInfo = Invoke-UniFiNetworkApi -Uri "$protectBase/meta/info" -ApiKey $protectKey -IgnoreCertificateErrors $ignoreCert -PinnedCertificateSha256 $certificatePin
             if (-not $protectInfo.applicationVersion) { throw 'Protect API did not return applicationVersion from /v1/meta/info.' }
             $protectActiveBase = $activeBase.Clone()
             $protectActiveBase['RestApiCustomHeader'] = "X-API-KEY: $protectKey"
@@ -584,7 +591,7 @@ Register-DiscoveryProvider -Name 'UniFi' `
                 @{ Path = 'link-stations'; Type = 'Link Station' }
             )) {
                 $collectionUrl = "$protectBase/$($collection.Path)"
-                $protectDevices = @((Invoke-UniFiNetworkApi -Uri $collectionUrl -ApiKey $protectKey -IgnoreCertificateErrors $ignoreCert) |
+                $protectDevices = @((Invoke-UniFiNetworkApi -Uri $collectionUrl -ApiKey $protectKey -IgnoreCertificateErrors $ignoreCert -PinnedCertificateSha256 $certificatePin) |
                     Where-Object { $null -ne $_ })
                 foreach ($protectDevice in $protectDevices) {
                     $protectId = [string]$protectDevice.id
@@ -593,7 +600,7 @@ Register-DiscoveryProvider -Name 'UniFi' `
                     $protectState = [string]$protectDevice.state
                     if (-not $protectState) { throw "Protect $($collection.Type) '$protectName' response is missing a state." }
                     $detailUrl = "$collectionUrl/$([uri]::EscapeDataString($protectId))"
-                    $detail = Invoke-UniFiNetworkApi -Uri $detailUrl -ApiKey $protectKey -IgnoreCertificateErrors $ignoreCert
+                    $detail = Invoke-UniFiNetworkApi -Uri $detailUrl -ApiKey $protectKey -IgnoreCertificateErrors $ignoreCert -PinnedCertificateSha256 $certificatePin
                     if ([string]$detail.id -ne $protectId -or -not $detail.state) {
                         throw "Protect $($collection.Type) '$protectName' detail response is invalid."
                     }
@@ -690,8 +697,8 @@ Register-DiscoveryProvider -Name 'UniFi' `
 # SIG # Begin signature block
 # MIImiAYJKoZIhvcNAQcCoIImeTCCJnUCAQExDzANBglghkgBZQMEAgEFADB5Bgor
 # BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCAZGbHchY2ca58B
-# lo4iSnOBJlp50FNaTPQJZyCgI0sggaCCH5owggWNMIIEdaADAgECAhAOmxiO+dAt
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCDzzUmm2YwNTEn/
+# LEyQXP8fLgodo3aD+4HjfFOuuXuKXKCCH5owggWNMIIEdaADAgECAhAOmxiO+dAt
 # 5+/bUOIIQBhaMA0GCSqGSIb3DQEBDAUAMGUxCzAJBgNVBAYTAlVTMRUwEwYDVQQK
 # EwxEaWdpQ2VydCBJbmMxGTAXBgNVBAsTEHd3dy5kaWdpY2VydC5jb20xJDAiBgNV
 # BAMTG0RpZ2lDZXJ0IEFzc3VyZWQgSUQgUm9vdCBDQTAeFw0yMjA4MDEwMDAwMDBa
@@ -864,34 +871,34 @@ Register-DiscoveryProvider -Name 'UniFi' `
 # Z28gTGltaXRlZDErMCkGA1UEAxMiU2VjdGlnbyBQdWJsaWMgQ29kZSBTaWduaW5n
 # IENBIFIzNgIQB5zg5NEUf4XNOXPPdi036zANBglghkgBZQMEAgEFAKCBhDAYBgor
 # BgEEAYI3AgEMMQowCKACgAChAoAAMBkGCSqGSIb3DQEJAzEMBgorBgEEAYI3AgEE
-# MBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCCc
-# vXUpXA/HtdRU3PEpZLX15Pl29Wjnvk1AggPblOU03DANBgkqhkiG9w0BAQEFAASC
-# AgDSKPFGwkOSZlv8mKgtJ9eizvZyZ72rtdis7EBp9EHxbd64DayBraVGQ5ms0a69
-# 5sBUauc6w3MOwPy8VZzJJFrIzpoBC7LyF5YPMyuWoCM8gow3AH3FJnA+BUR08Tjl
-# nCQy0IjJXaBpgbozyvApSm5ba0dEVZhNjGaKZNytXwj/4S6b3td3rOeBANKZclsf
-# yvVTgNbXQl63yPMx+u0DMdNybHLn1jJlPg+/BraDteBW0lMt7BaQHYM7hDagPgXt
-# eiYJqQLM0gpbTvSJVnR1DEjvPmhH4immWd8kwfMHirJDWqtEr17C7saAq4wJaXCw
-# yoplvJrByd7D90EFzYu0hr4lk9iuf2PjT+Wdj8t7iG/21ida9Ne2G0/h2E3B2pbL
-# pz7t+g074jwoU6A8Ou4FO1Xxdyxct7XqFEf3+5qtaPfRHniRWBPzNjRGMSz4W2iT
-# CWg7/Eh+hqvD9uXWMkoHoNNRgT6aVZHO6TVKJo1hThWxZT6FS1nJxHXhj5b4extR
-# 3P0ABvT5dsljOSDjm67447XuB4Z4TMgZZrwFCKVIOyOEeio2KtSudwogNKe7Y/qS
-# vOe/LzcpOpcHA7Jin8LsEje/ruHH690PiVY9C1Cjl0OoM3qKJo/eeJ53mSjDIRNA
-# TomW1b/l0uFN5cEwVcr9riTmuXVZtHd5qR5XA75w9bCTwKGCAyYwggMiBgkqhkiG
+# MBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCBv
+# 0YHBmWEVC7+A2lTq1l3c04QfCXTxcVGEMMoSHEYHpzANBgkqhkiG9w0BAQEFAASC
+# AgDX+wqazCjh10DAZRa+7o/JYG+ywekRtyMPfrWEUVqr1ht1ZSFDM4n7QcdULmLW
+# Ycuc8vLsAg2DIAEtZC3VISUurEhSaRNb4WojoPOXaxOY2gsWxOCVzXFWTBIGc0Zj
+# timFVMcnvGVL7Ho5O1l2ccYbdZ24HxPCAwkKxV6pO2iZEM1PiXUfsi3fRXQosjYl
+# kfyp8770Ng86U7a7qCxwZh650LpAkfG9pymhQC6/+M0oCk58KhrNmXh3GZxpsJKh
+# sTreBrA+zgWzcOKpjd8IBmHjJvBd5aed4krTmAR2HzjXYRcizkkuFrALCB24irb9
+# tRIrK7cDZjNWQDDPxVLu7DZ4vIKUVbO/xCipGUJMDRMfFgJ5kio9f1N3TEYMbvhZ
+# 79Z5G3gfMMozon4QUIm7bw80mYursvGm/MqoVLqN0rVR+I/ie/xL3X/07MnDWd4I
+# FQqZUPagjaAvANR32vWnc97eWBNhlxKxPSArFo7uQ7tB0jOtOMvwmP+Pzzo7rHnq
+# ue6pFz/ssOO3fsDpdI8fd3MsdgArYUblO35OfgbrRCS87KC8A3VhmeoAdjUdKfHB
+# Ny4XcYVowFmv3HJptOoerJuDJxwBYMTEagHp65buhTeo6ujynkdymd7kXVanMiKm
+# GlyhCLJirMQmKgGVGoSstWowoO7hR/7NXy+7S+kSb2hY1aGCAyYwggMiBgkqhkiG
 # 9w0BCQYxggMTMIIDDwIBATB9MGkxCzAJBgNVBAYTAlVTMRcwFQYDVQQKEw5EaWdp
 # Q2VydCwgSW5jLjFBMD8GA1UEAxM4RGlnaUNlcnQgVHJ1c3RlZCBHNCBUaW1lU3Rh
 # bXBpbmcgUlNBNDA5NiBTSEEyNTYgMjAyNSBDQTECEAhP3DNPfkVO28MPj/mSGDUw
 # DQYJYIZIAWUDBAIBBQCgaTAYBgkqhkiG9w0BCQMxCwYJKoZIhvcNAQcBMBwGCSqG
-# SIb3DQEJBTEPFw0yNjEyMTQwMjQyMzBaMC8GCSqGSIb3DQEJBDEiBCD1q9/q/pxX
-# sn5u30U1i0N+eBTtKA90TYJUjojeJhjIJjANBgkqhkiG9w0BAQEFAASCAgBllkMy
-# IJ6eUWhvI5A9rR9xDTZCdjDMX4wMFrEMjQs8sUxQslJusax5W8QDGbv2I8EoxtPO
-# YZM207Cmq4y4G9/JW4RkZpCGMZjzVH5C9MEpxhcFFKyMiJS/NL8yoT91ZWZqeSVn
-# jgFaUxdcxW12geXIc+mfIpYxb8IRbUyGQ9UYi7R/GXjKl711Fnpl+ebd2NTbTZX3
-# r6i123r1sDDicy0SL35EmgcvyvSuerLiDLOumFVOanSVtpVFu3lZx4ISRbQWthYI
-# d+AWzT1h+TLOhSdI+hJt/aixFW+yNp9qe3nQ4GlRjNdENiJ6eBv7JXyztBZScFc7
-# Gkownvjk1iYlk0xBx3x5SYs0cLAH/JksD85ydOUQpxLjQmPVKkRmHKsW9DPoxw9t
-# cwRM2xqtzJgH5qIGL9feqid97zE0oF2SIOS242E1haksyNu6hLMLzT5FRQYlbI53
-# Anhv8lJ4B9+cFmKNrdw9WHhSdHdMmn3Nz4yh5KZ+M+DnKLBIL74kAdo8yTD+tRgq
-# 5nJzXmy3Vc+szCrvxsMn8+DdU9BZnj421B+d9Hs2iEIgtkJOpO41J9LT7hHipYJd
-# jKTANTSnpOGgkZ+hcUEOJog1W+77qFLtFKFJXC6sDqJIqOPBMjYx8Ts+GVWs+dsn
-# 0BuIU1iT3/phrtDGhq3qZgPXzxyazAliobKe7A==
+# SIb3DQEJBTEPFw0yNjEyMjIxNDQyMThaMC8GCSqGSIb3DQEJBDEiBCDP53eQ/ido
+# EWfsv9HqxD9Vm1gABNxcxpGv8zzrmzTJGzANBgkqhkiG9w0BAQEFAASCAgBNH9cu
+# ET4UDSGOJVSBwgFng6nuSe8mj7A3R1Ub1d75j8x+UQELsIpEsl4a+gqwzK9T5Xu3
+# OayYbYhZ2vnm4C9+o98Ys4W3dIrqgbe6iaaqG+fj3cgve998jFs/hBigaEGOlZL+
+# dxXhzPEd6+nN5K+cDJtCFFJlGJHwnJbnJgd+G4Sl9pivTtEMnpQisPCChkr03cad
+# jBkrDw1zcTCXC192CnF7DkVdbvwor8JgAuG9z4o4vN9bNjHjQQ6eC3yrEMiQ/BXJ
+# GqEZqKOOlwCTtrB5M5SGJiAo3LGFO4YyWRFRAKQHdJzHLj1rP5LUr4CkoNLpx+8S
+# wiqsolBEOEW4GY9x6X5RP5rWZouZzMwtUmt1qUghWg+QF9MFVAlnK4k3bOjBcIpu
+# yACNhzO/mfwMyRqEJDdDOAsJMxG+CQF/beYbXUZVM48vVOehZcpbWYc/rl1hhPAu
+# 0SYLnd6ppi4HL2XBSRkdCR+34AkGRqrjLfTLzICKI+A1LfUzqvEJMvq3Kv/QMU9U
+# cdSXH1ZCCiWSKy7ONi9a0xrkk7RJoRrbbzwOGYdn8Uac3MElQpcPhYXrNLMDeg1V
+# EDrv8bB1JSn84V/jAk1suXyByoh0k5wuGhlglULWT9vJacDtGNjyaN5HVML/GpNi
+# yU527HtnJopIUuUZLtFV/0oNPuJ3ZvIkHHKFYg==
 # SIG # End signature block

@@ -20,6 +20,7 @@ Modified 2024-04-14
 
 function Disconnect-WUGServer {
     begin {
+        . (Join-Path $PSScriptRoot '..\helpers\DiscoveryCertificateValidation.ps1')
         Write-Debug "Starting Disconnect-WUGServer function"
         
         # Check if there is an active connection
@@ -39,15 +40,7 @@ function Disconnect-WUGServer {
 
         # Restore SSL certificate validation if it was bypassed
         if ($global:IgnoreSSLErrors) {
-            if ($PSVersionTable.PSEdition -eq 'Core') {
-                if ($null -ne $Script:PSDefaultParameterValues) {
-                    $Script:PSDefaultParameterValues.Remove("Invoke-RestMethod:SkipCertificateCheck")
-                    $Script:PSDefaultParameterValues.Remove("Invoke-WebRequest:SkipCertificateCheck")
-                }
-            }
-            else {
-                [System.Net.ServicePointManager]::ServerCertificateValidationCallback = $null
-            }
+            Restore-WUGCertificatePolicy
             Write-Verbose "Restored default SSL certificate validation."
         }
 
@@ -60,6 +53,7 @@ function Disconnect-WUGServer {
         $global:tokenUri = $null
         $global:WUGRefreshToken = $null
         $global:IgnoreSSLErrors = $null
+        $global:WUGCertificatePin = $null
         $global:_WUGAllowedSSLHosts = $null
     }
 
@@ -70,8 +64,8 @@ function Disconnect-WUGServer {
 # SIG # Begin signature block
 # MIImiAYJKoZIhvcNAQcCoIImeTCCJnUCAQExDzANBglghkgBZQMEAgEFADB5Bgor
 # BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCBvR4EP5d6vX6Lw
-# GPj6q4F3abt25hYw0Zp78xYS7gzyPaCCH5owggWNMIIEdaADAgECAhAOmxiO+dAt
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCCr3sVaDFBlL8OT
+# CH63nrNGuhd77NLFU8rSaGEbUGceEKCCH5owggWNMIIEdaADAgECAhAOmxiO+dAt
 # 5+/bUOIIQBhaMA0GCSqGSIb3DQEBDAUAMGUxCzAJBgNVBAYTAlVTMRUwEwYDVQQK
 # EwxEaWdpQ2VydCBJbmMxGTAXBgNVBAsTEHd3dy5kaWdpY2VydC5jb20xJDAiBgNV
 # BAMTG0RpZ2lDZXJ0IEFzc3VyZWQgSUQgUm9vdCBDQTAeFw0yMjA4MDEwMDAwMDBa
@@ -244,34 +238,34 @@ function Disconnect-WUGServer {
 # Z28gTGltaXRlZDErMCkGA1UEAxMiU2VjdGlnbyBQdWJsaWMgQ29kZSBTaWduaW5n
 # IENBIFIzNgIQB5zg5NEUf4XNOXPPdi036zANBglghkgBZQMEAgEFAKCBhDAYBgor
 # BgEEAYI3AgEMMQowCKACgAChAoAAMBkGCSqGSIb3DQEJAzEMBgorBgEEAYI3AgEE
-# MBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCD/
-# 5+tK4QiYDTpLkexKL3v7HrLdwfN9YjudNO93aqwucTANBgkqhkiG9w0BAQEFAASC
-# AgBAjcxotP+neazUq2rNpoHe96w1Xqq6DTNAO+hpk8sc13/R+DZ+XNHZ0zyKk8QL
-# zaUndZsYSl0iVHGrU+M5YTnSHpuWrGMvRJ3u1GtJEIjCsicBUCc2XWKbMTOmD9UQ
-# XQ7dhLrR5zBQLylU5u2eCTlZGVThaNxeGS4qRejCYJKn4xdRzl6dXPPVp3jOSZMz
-# 9Fu6RtGlJMIOKXTYx0gDecURcR5i6mcSQKuZv/qjKc5Mx9R93lbNVsJb9+VaCxft
-# GzP/BwAtCErEkMgJ/Zn4FhNip52aiy2eFzftKlpvNFxZwmuUPLkqHH3dZ2X0Kswm
-# dDQDP9kP06rUxpV4EkIV76tLLVArjS9WT2HIUTr68GyWTevJUqYzGHoAMwJ07Fvx
-# 0DR0mvM15UOkz15s9ddOwX46V3fqUpQk6QJPH6HP+gJGciTT17Nx7/mNMIFJzQRt
-# r2XTuSWfUub4HAICJOb+UTm4uXS9Sa0rWfeMXeQI4awQZJf0qxkezRw8UwOanjJV
-# MmSwYwoMRMGhFVKG3Kb6uIkvuM3KJYWvQ4b8ndhuszsrSxqNR10mqh4vHZ6inunw
-# 3T9kzXyCpSvcFvgpX6rOTeYK0vp9pJ6VNDkhkD/gX1KkvUU0lg+wIHkLFeFtccOI
-# YI0m68qEArZ81V9B5oMWFQlFMrKqG04z9TT56CwrByDHWqGCAyYwggMiBgkqhkiG
+# MBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCDb
+# JKqBog3G/3/nHHvtOUErsTLgkhxYNRt51rU/UmYDmzANBgkqhkiG9w0BAQEFAASC
+# AgA+zLfu6Kj2UTXh4mVZnsMEhPwjfeG0vDRZ9aZz7ftcADfZoEFMcfDFqb1RU5ls
+# RrTmjVx4j5Iya1qh3cAeVq21wpDKlbHAn2W5D247TCLxC6vnIcUzlpqePBSgTKs6
+# UEfSGW3x/yQtRJ/NBwLqJwLZM5GqcEb6a0r91hitD8eA0v2gjiClWfPs3rtLP/56
+# 3/QVR9/PZKpnYbBc4pWjV8tIUcXdKGZpFbAknM3XoxgUVAN/ecXOwXlRuCBhzfCG
+# ClUSXTuVu0M4BaW40288DM/ayWOH8xt6vhVj7lN5MyAzdtb4mUJqdtsv0GQhdgjx
+# iNwdlee/yeLQvOGdXncuOk4DXn+JJ+u0Yq5AYSgkkm/s0yeVsIeiX80gEjbqnleV
+# t5xAsQqTFUbBgOW/RjPrUbt0larpwSV/20a/ThjpCyG9I2T0WmpB35zEAjyxC41r
+# 2YPhgVOE187LR047t8EFaQJJpx2CjOt8UQgV3IrHIQcBWhsFaJnH5fHbSP4S0hQu
+# pOOu8TiNgIlsweoB0Cz9HcIaSHrjFVw98x0HCPljyRGqIYOAsNsJv1Rxn+0dyQqF
+# dlBNWYr3LA9bi1zAmaZhqPNLl9IHv3CQDaZhQTSXHBdYd196fIK+0cOOE7eiy9vS
+# HBJI+i4yeRPGra3Op/qMhWsJlrdXDpGJtz9hur18DwwpHaGCAyYwggMiBgkqhkiG
 # 9w0BCQYxggMTMIIDDwIBATB9MGkxCzAJBgNVBAYTAlVTMRcwFQYDVQQKEw5EaWdp
 # Q2VydCwgSW5jLjFBMD8GA1UEAxM4RGlnaUNlcnQgVHJ1c3RlZCBHNCBUaW1lU3Rh
 # bXBpbmcgUlNBNDA5NiBTSEEyNTYgMjAyNSBDQTECEAhP3DNPfkVO28MPj/mSGDUw
 # DQYJYIZIAWUDBAIBBQCgaTAYBgkqhkiG9w0BCQMxCwYJKoZIhvcNAQcBMBwGCSqG
-# SIb3DQEJBTEPFw0yNjExMDgyMDM5MDlaMC8GCSqGSIb3DQEJBDEiBCA4O3TUOA4/
-# LaYhlxwGx1HamepZLHUGADxDsgccN1m7DTANBgkqhkiG9w0BAQEFAASCAgCmQqT2
-# Dipm9MJk/KOZpqKHmkmMGRvtBLHJg0C12gdFLTapBKzc81h3+7nGwncnFp8LqVNX
-# PtvrVaNP+saydG30BAqTQzONEfmDJx2fmvyAc1ll6X9/TLXTCHKYqYeJy5YwbKis
-# ttaHMCgYAaq+IFh+pmbXNLXgfbbZafyqKhxHx32cH3A3T6TFiNzPKcf2vcWpAnUj
-# Ka+cuYPyfciwVuXhl6zlNNnu2KpfJyiyTR7BCVtVef+nFtpoIkW19Ch17P3LHwNK
-# CC1Znbio3yGju6Uk6t+1eZ/2SCIyCZpPLGev3FkpomOBP79xgRlnlVSYmB4E9ESg
-# 52Ug+LLt+LiVuhinoL5oIBHPI/auW+QzoNGLlFnZQn2VI/Q16uy4WtLp0ea3LPoW
-# D7+LygyvfEY5AoyhSjxJiaSbzIhvSaiOXqiCWexwLq6kKbHE0VeEcqHBv5gGKKXj
-# Txe9/vJJehwFC4Wcw8CbC+nvK6D0+6Hq9oADQNa3x4rpXvz9VVwf5j2dP8uekGWj
-# mCPc8yf0e2VMB03p159oEQvOkAKCr4k/aANKfsqaRBF53Pv2k/4Dtspzmk0GtY8Z
-# w3q+TGYZkUWZdbbvOtUULq0LZ7xWN3fVPu2CXD9A1qRkvas5ndYic4pT9FOjKh4U
-# zSDvlIWwanxClz7iD7OSka4PX7XF4g9iwewvJA==
+# SIb3DQEJBTEPFw0yNjEyMjIxNDQxNTJaMC8GCSqGSIb3DQEJBDEiBCBM1nPDdica
+# QxYx60Zhfl5HD2BPI/p5yz13vR7o4683ITANBgkqhkiG9w0BAQEFAASCAgBkJu3w
+# scWeOKLmrr1AV7WoIi5Cw+o9v/ywyxDKraQEZFEtTEGByjHXjLOqQac1aJA/j7CX
+# lwQDOSxgF1Bnu0Albkcr/WVUSGGRUeatrewAPwaoWDX5AW+5HUidbHuzMqzrDSXP
+# 6UmqL1ZyUrXQVvJk3iIN4C1+n8BFqvCurjZfYWF54/JgT1PjMV5WI9aCks2hvXvI
+# wvFA5LYEETLAG3GJcENvqeECz/rFyfFFxwV7VVRpXWw2v5lRWa07fSsdssb0RN2y
+# Ag162Py7yzLRmB+2PswrZWJIw9XeyuZQkFGZVhMICQag9DvbukrkNNrBF62SE3RH
+# /UV851zgk1+8EwH8DZnAQ7d8CeGdh7w5L0zzf+MYQK+tkuKfOOv/7CUW9B/i1x0y
+# I7KWlYLPTEE+84ZZb3mEp/L1DU/2dKkO/QbTCbrVT7yzmi6o4DwYr1OJ/vKm34Iq
+# tSEbKaMyMkAD1sFOpwFLXmceOWgNbS4uoaa0Gm2f9AFTd6YoGT8ND0wWAdoANIBm
+# qElwkzkcspPtbsSeNfyyCKLUAJ6FBqxDiA6QNc0PXrJObcw9EKwaOsLOvEDSPYm2
+# AF2Q7k6qI4e/8DE7YDCawocqi3GKRsqoL1hZWmzlNlUBPjp6KGa0cYPtKL0GtnK8
+# LfyCOu7Rq5sbykcGEcJ2V6PklkYKptgV+EnMcQ==
 # SIG # End signature block

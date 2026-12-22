@@ -78,7 +78,8 @@ function Invoke-DiscoveryRestApi {
         [Parameter(Mandatory = $true)][string]$Uri,
         [PSCredential]$Credential,
         [string]$BearerToken,
-        [bool]$IgnoreCertificateErrors = $false
+        [bool]$IgnoreCertificateErrors = $false,
+        [ValidatePattern('^[0-9a-fA-F]{64}$')][string]$PinnedCertificateSha256
     )
 
     $headers = @{}
@@ -95,6 +96,9 @@ function Invoke-DiscoveryRestApi {
     }
 
     $parameters = @{ Uri = $Uri; Method = 'GET'; Headers = $headers; ErrorAction = 'Stop' }
+    if ($PinnedCertificateSha256) {
+        return Invoke-WUGPinnedHttpRequest -Uri $Uri -Method GET -Headers $headers -CertificatePin $PinnedCertificateSha256
+    }
     $oldCallback = [Net.ServicePointManager]::ServerCertificateValidationCallback
     try {
         if ($IgnoreCertificateErrors) {
@@ -490,6 +494,18 @@ function Invoke-Discovery {
         Write-Verbose "Discovering '$name' ($host_target)..."
 
         $baseUri = "${proto}://${host_target}:${port}"
+        $certificatePin = $null
+        if ($proto -ieq 'https') {
+            if ($Options -and $Options.PinnedCertificateSha256) {
+                $certificatePin = [string]$Options.PinnedCertificateSha256
+                Save-WUGCertificatePin -HostName $host_target -Port $port -Sha256 $certificatePin -Provider $ProviderName -Force | Out-Null
+            }
+            elseif (-not $certErrors) {
+                $pinTrustOnFirstUse = [bool]($Options -and $Options.TrustCertificateOnFirstUse)
+                $certificatePin = Resolve-WUGCertificatePin -HostName $host_target -Port $port -Provider $ProviderName `
+                    -TrustOnFirstUse:$pinTrustOnFirstUse -NonInteractive:$(-not [Environment]::UserInteractive)
+            }
+        }
 
         $ctx = @{
             DeviceId         = $i + 1     # Sequential ID for standalone
@@ -503,6 +519,7 @@ function Invoke-Discovery {
             Credential       = $Credential
             ExistingMonitors = @()
             IgnoreCertErrors = $certErrors
+            PinnedCertificateSha256 = $certificatePin
             Options          = $Options
         }
 
@@ -2421,7 +2438,7 @@ function Resolve-DiscoveryCredential {
             }
 
             if (-not $DeferSave) {
-                $combined = "$srv|$port|$proto|$wugUser|$plainWugPwd"
+                $combined = "$srv|$port|$proto|$wugUser|$plainWugPwd|$($ignoreSSL.ToString())|"
                 $ss = ConvertTo-SecureString $combined -AsPlainText -Force
                 Save-DiscoveryCredential -Name $VaultName -SecureSecret $ss `
                     -Description "WUG $proto`://$srv`:$port ($wugUser)" -Force | Out-Null
@@ -2659,15 +2676,21 @@ function ConvertFrom-VaultStored {
             # Already hashtable-friendly
             if ($Stored -is [hashtable] -and $Stored.Server) { return $Stored }
             if ($Stored -is [string] -and $Stored -match '\|') {
-                $parts = $Stored -split '\|', 5
+                $parts = $Stored -split '\|', 7
                 if ($parts.Count -ge 5) {
                     $secPwd = ConvertTo-SecureString $parts[4] -AsPlainText -Force
+                    $ignoreSSL = $false
+                    if ($parts.Count -ge 6) {
+                        $ignoreSSL = $parts[5] -match '^(True|1|Yes|Y)$'
+                    }
+                    $certificatePin = if ($parts.Count -ge 7) { $parts[6] } else { $null }
                     return @{
                         Server     = $parts[0]
                         Port       = [int]$parts[1]
                         Protocol   = $parts[2]
                         Credential = [PSCredential]::new($parts[3], $secPwd)
-                        IgnoreSSL  = $true
+                        IgnoreSSL  = $ignoreSSL
+                        CertificatePin = $certificatePin
                     }
                 }
             }
@@ -2749,7 +2772,9 @@ function Save-ResolvedCredential {
             $bstr = [System.Runtime.InteropServices.Marshal]::SecureStringToBSTR($c.Password)
             try { $pwd = [System.Runtime.InteropServices.Marshal]::PtrToStringAuto($bstr) }
             finally { [System.Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr) }
-            $combined = "$($Value.Server)|$($Value.Port)|$($Value.Protocol)|$($c.UserName)|$pwd"
+            $ignoreSSL = [bool]$Value.IgnoreSSL
+            $certificatePin = [string]$Value.CertificatePin
+            $combined = "$($Value.Server)|$($Value.Port)|$($Value.Protocol)|$($c.UserName)|$pwd|$($ignoreSSL.ToString())|$certificatePin"
             $ss = ConvertTo-SecureString $combined -AsPlainText -Force
             Save-DiscoveryCredential -Name $Name -SecureSecret $ss `
                 -Description "WUG $($Value.Protocol)://$($Value.Server):$($Value.Port) ($($c.UserName))" -Force | Out-Null
@@ -2891,6 +2916,18 @@ function Invoke-WUGDiscovery {
             $proto = if ($ApiProtocol) { $ApiProtocol } else { $provider.DefaultProtocol }
             $port = if ($ApiPort) { $ApiPort } else { $provider.DefaultPort }
             $baseUri = "${proto}://$($device.DeviceIP):${port}"
+            $certificatePin = $null
+            if ($proto -ieq 'https') {
+                if ($Options -and $Options.PinnedCertificateSha256) {
+                    $certificatePin = [string]$Options.PinnedCertificateSha256
+                    Save-WUGCertificatePin -HostName ([string]$device.DeviceIP) -Port $port -Sha256 $certificatePin -Provider $provider.Name -Force | Out-Null
+                }
+                elseif (-not $provider.IgnoreCertErrors) {
+                        $pinTrustOnFirstUse = [bool]($Options -and $Options.TrustCertificateOnFirstUse)
+                    $certificatePin = Resolve-WUGCertificatePin -HostName ([string]$device.DeviceIP) -Port $port -Provider $provider.Name `
+                            -TrustOnFirstUse:$pinTrustOnFirstUse -NonInteractive:$(-not [Environment]::UserInteractive)
+                }
+            }
 
             # Get existing monitors assigned to this device for skip logic
             $existingMonitors = @()
@@ -2914,6 +2951,7 @@ function Invoke-WUGDiscovery {
                 Credential       = $Credential
                 ExistingMonitors = $existingMonitors
                 IgnoreCertErrors = $provider.IgnoreCertErrors
+                PinnedCertificateSha256 = $certificatePin
                 Options          = $Options
             }
 
@@ -4182,20 +4220,38 @@ function Connect-WUGDiscoveryServer {
     }
 
     try {
+        $wugResolved = $null
+        try {
+            $wugResolved = Resolve-DiscoveryCredential -Name 'WUG.Server' -CredType 'WUGServer' -ErrorAction SilentlyContinue
+        }
+        catch { $wugResolved = $null }
+
         if ($WUGServer -and $WUGCredential) {
-            Connect-WUGServer -serverUri $WUGServer -Credential $WUGCredential -IgnoreSSLErrors -ErrorAction Stop | Out-Null
+            $connectSplat = @{ serverUri = $WUGServer; Credential = $WUGCredential; ErrorAction = 'Stop' }
+            if ($wugResolved -and $wugResolved.IgnoreSSL) { $connectSplat.IgnoreSSLErrors = $true }
+            if ($wugResolved -and $wugResolved.CertificatePin) { $connectSplat.CertificatePin = $wugResolved.CertificatePin }
+            Connect-WUGServer @connectSplat | Out-Null
         }
         elseif ($WUGServer -and $NonInteractive) {
-            Connect-WUGServer -AutoConnect -IgnoreSSLErrors -ErrorAction Stop | Out-Null
+            $connectSplat = @{ AutoConnect = $true; ErrorAction = 'Stop' }
+            if ($wugResolved -and $wugResolved.IgnoreSSL) { $connectSplat.IgnoreSSLErrors = $true }
+            if ($wugResolved -and $wugResolved.CertificatePin) { $connectSplat.CertificatePin = $wugResolved.CertificatePin }
+            Connect-WUGServer @connectSplat | Out-Null
             if (-not $global:WhatsUpServerBaseURI -or ([uri]$global:WhatsUpServerBaseURI).Host -ine $WUGServer) {
                 throw "The saved WhatsUp Gold connection does not match '$WUGServer'."
             }
         }
         elseif ($WUGServer) {
-            Connect-WUGServer -serverUri $WUGServer -IgnoreSSLErrors -ErrorAction Stop | Out-Null
+            $connectSplat = @{ serverUri = $WUGServer; ErrorAction = 'Stop' }
+            if ($wugResolved -and $wugResolved.IgnoreSSL) { $connectSplat.IgnoreSSLErrors = $true }
+            if ($wugResolved -and $wugResolved.CertificatePin) { $connectSplat.CertificatePin = $wugResolved.CertificatePin }
+            Connect-WUGServer @connectSplat | Out-Null
         }
         else {
-            Connect-WUGServer -AutoConnect -IgnoreSSLErrors -ErrorAction Stop | Out-Null
+            $connectSplat = @{ AutoConnect = $true; ErrorAction = 'Stop' }
+            if ($wugResolved -and $wugResolved.IgnoreSSL) { $connectSplat.IgnoreSSLErrors = $true }
+            if ($wugResolved -and $wugResolved.CertificatePin) { $connectSplat.CertificatePin = $wugResolved.CertificatePin }
+            Connect-WUGServer @connectSplat | Out-Null
         }
         return $true
     }
@@ -4808,8 +4864,8 @@ function Write-DiscoveryStats {
 # SIG # Begin signature block
 # MIImiAYJKoZIhvcNAQcCoIImeTCCJnUCAQExDzANBglghkgBZQMEAgEFADB5Bgor
 # BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCBqSWpG1YD2scpz
-# hb47FCKdbv5ho8ATpV/8hLdKIwT+w6CCH5owggWNMIIEdaADAgECAhAOmxiO+dAt
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCBR9yM1k2jVNHu9
+# iKSrTmIyDEYmzFjhqWRLIQ8ef4nbM6CCH5owggWNMIIEdaADAgECAhAOmxiO+dAt
 # 5+/bUOIIQBhaMA0GCSqGSIb3DQEBDAUAMGUxCzAJBgNVBAYTAlVTMRUwEwYDVQQK
 # EwxEaWdpQ2VydCBJbmMxGTAXBgNVBAsTEHd3dy5kaWdpY2VydC5jb20xJDAiBgNV
 # BAMTG0RpZ2lDZXJ0IEFzc3VyZWQgSUQgUm9vdCBDQTAeFw0yMjA4MDEwMDAwMDBa
@@ -4982,34 +5038,34 @@ function Write-DiscoveryStats {
 # Z28gTGltaXRlZDErMCkGA1UEAxMiU2VjdGlnbyBQdWJsaWMgQ29kZSBTaWduaW5n
 # IENBIFIzNgIQB5zg5NEUf4XNOXPPdi036zANBglghkgBZQMEAgEFAKCBhDAYBgor
 # BgEEAYI3AgEMMQowCKACgAChAoAAMBkGCSqGSIb3DQEJAzEMBgorBgEEAYI3AgEE
-# MBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCCH
-# xC6xx1iZc5HDn+deFB9s5Pji0pgJcouaxNXIxeAhbDANBgkqhkiG9w0BAQEFAASC
-# AgC66fXkBLhJpBOj+M2klWAv2z+2xKYKjeiVj0YpcSx0Z2Zk9FNdpAVT58ptKU+h
-# h2zhWBkJ5UOz+ElLR2PXCkVmNRh7HAz9HoZwTdzIGa8WEo8jhvvbL0dlSTfY7Lny
-# NSCzIMM+46xi2Du4QN02A0FnQxzqwXeD9IueluqCvrkuc0qvswZP6vm0yM+yK5Vk
-# MTgV/o4DjS/DyBqCHYuGVNgP8Z4qCBJqG/g4KI6YyvWAnnPDw2VcjB1qaVHa4CsH
-# oZ103f+WaWo9l6uTccE2D9gwDn/4/x9nVvk/lAgLgLRAh7knhIsBVETB+gXzIXK8
-# LXJ+5OzCmnfpvnZET+EKBeo1pxbfdMnAFDr0TGHitGYxoruVOvDiYqgK7eNbXs9a
-# pXH6vMSbIKHe53cYznffqGbni4V+xvD+MNrBSpeI13jKWQ4WNKmKzvSIutrk7BT4
-# vbPl/f2AQ+c72daR7QNNQY88s5VnvbX4c+7NE4aE3ZUgJD+pHPlGt0I1Lx5iUOtr
-# d/tBe3LhOmiNeF3wRTX65TA17JEzh35cINUhmJQGMtjAEbnStbydu4jQFj7r8stC
-# r/k/5mRsWVqwWZulgiHZxGZGVmypWdarc9OqDkpas2TmfxYf1x2P8v474JVKzTB1
-# Uv+eJpG9kXUYBoB87ww8b+OwsI/Sj2oIMws5geijzZz2gKGCAyYwggMiBgkqhkiG
+# MBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCAD
+# Vpi0suqOJRi94+UQocxedILdYdcXUQQnNQb95Xr45DANBgkqhkiG9w0BAQEFAASC
+# AgCVRJBI8KHVu3LEQ/sY1cXB5GVrT4XEC2f4X8S6/rSNxdF5Nh9OSS0Se2arszH1
+# 9joWiplxM9TCbRcLIEtKthg12ozIiARpAqPKiy9h9iDbErp2Oe9Y15mSiuoT3AH/
+# oBCmvEA87UHd2AMEQ62co3Y0MOgR3XRj+5023orUdmPORgYCpbmbdrLlt/wSK67v
+# 3veIzdFqziJuG5LeGCCZYY7bzOVKpW8XXwDf1H4sLtZYkv/jgSdhtm8qQMZhyA6u
+# d7bZho0wdu8jRbtq98PyzhSqVsfM9cyqEg6fsF+++tuVrtOrJ1AKGhZFjaAfXJBz
+# PvEevO6Dz9VoORpTsiR3YXgwEzRsjtZ9Lom4SWDuNn5l+v7mEdDYWvBJ2s8vGPcH
+# Xg0Faog1yHH3qlklhFLuB7/i0GLd8QqAg/bggNtUgTV/t0TZeAmFlLqlUa+wCAdV
+# J3WTwoPIFcFgBaGsIgDjcUJPKhwX2rfByHdtpBn97U27aboyMRbKf6GHIIYlN06/
+# dIlhibjhzW1CIChUB6LHNMum1SK1E8oNtUf7llxmHyKiQDsTdsbbVLfYNCUBeIJE
+# 5AqSeZ+hVnASc4PNSVnrrCBY0KgxnA1RwTjgfSixEFtgWs26EahHVopWs3WS4a7f
+# MkBSWm2aXM0SRKAQkWYxwvW1n7Nbs0cNd4Hj8NOYUS5PoKGCAyYwggMiBgkqhkiG
 # 9w0BCQYxggMTMIIDDwIBATB9MGkxCzAJBgNVBAYTAlVTMRcwFQYDVQQKEw5EaWdp
 # Q2VydCwgSW5jLjFBMD8GA1UEAxM4RGlnaUNlcnQgVHJ1c3RlZCBHNCBUaW1lU3Rh
 # bXBpbmcgUlNBNDA5NiBTSEEyNTYgMjAyNSBDQTECEAhP3DNPfkVO28MPj/mSGDUw
 # DQYJYIZIAWUDBAIBBQCgaTAYBgkqhkiG9w0BCQMxCwYJKoZIhvcNAQcBMBwGCSqG
-# SIb3DQEJBTEPFw0yNjEyMTYwMDA4MDNaMC8GCSqGSIb3DQEJBDEiBCBggVWNzkaF
-# qskmR7pq4Oyn2QDJZMH2jK6ogDER/FSzjzANBgkqhkiG9w0BAQEFAASCAgAy7kpW
-# ydFp3GWSd2CnQE5AB30isO0eqSwlHZSYGcuvd46fY/BKSBUvuzk1VI7+z4eX/7JR
-# Fd3vYV711jt8n5mqZE13KrCpYcbGlM+QbtK21cu+CqLvfbzOndbwjd+0EdSFTpP7
-# 9fzlw/gtHCH+l5HZ8d81bEBn4COU9IHxsE/pIhjim08yrfY+7pQlctSq/8NS+6Tv
-# ma5eQnJpktn2Znng9Ad376Da8mKFLXRhIsBum6264HfKJUf0CfvYHjadqpqIoJwp
-# rY2M2NrAaNha1Ovq+gOP07fs0LQRxrlzaNKeknlgZebST0LnNjugtDObXalcAbPJ
-# 45FFV6hAt0Q/rFaLQyuZ4AIc3TcNqUby7O9t8ly7LuIm621MUBA6RAXzyBQqrbBu
-# 3LwbDrEApNfzV2/Wit0OsPQEBGwH77NoNIynIHVsdE7Ol4v/IUkjlW7hPyDSCEdN
-# 47JmqpArAyaV6NORiiO36mNb9URAI+QVMa5uj2zsyt/fifJsxIqnw1mrggUyJnWy
-# YOhrtJJLnRYPr9LLx1J8k9ITq7h43ZK0kvW1L8B87c9hSi4Rwo8c1YQxq+WzV+Vk
-# +bOFgxdbeJVMZ53TK3YgLxZ4fEsiuhaxVJGlK0ZlKCnRvIQ0e9jAlmcADRNTXSQB
-# sslHpd0hHH5PgoR62dyDeIxsgWQcMFCppqSQTg==
+# SIb3DQEJBTEPFw0yNjEyMjIxNDQyMDJaMC8GCSqGSIb3DQEJBDEiBCCbffW8uLEE
+# I8+rzOusdOsHUwn6VRdq+IxaG/rxLOr3rzANBgkqhkiG9w0BAQEFAASCAgAmyLrI
+# 0+qHPJb8I6Be8hb4SOYmgVoDUJ15ueWyFGYaN0wAyXNxKXaPEED0OQmW9qP/z+xm
+# fWrPzQBDHhssC6943FJUUE5H4U1Qz5SxyCWZmnLD82v2GFIQk3dH3wl8Nd24/XEv
+# RbNP6Z+zlELwDdyNdPX9rU84yXh6uVk3cRN+H4nheCsxCZdUXqXXHR+eMvy2JV0r
+# Hffh1KfJH1RjbmW50W40WjKvXfocIrQS+yTvv/stywNfx5GqHvXF7NfUamY8BmsJ
+# 52onYF/y8doFXn0seY7bNbLPUzd0Tf/tKbUhogKeNZ+74neFBn8enjG3a1dkwl0d
+# Wv/dZROH51ihBI/5Oax/uXNd8K/7aFAX5hftCee7vvSulz94rCRsA2ectgQadD2L
+# 3QKc3bAhpR4z1rvcSk0JJT2Qw/u7euaXLuylYFefpmshpdjhyx8B4mH/QpiLCb/I
+# lFrQhxhnEL/RInRe7M3vISEY3h1EhptOrEJafIPpFCGivWAQAMksOOLbOqG7vycS
+# Dfm/KNevjHXhX0wqPVomAbWTNFJyZwmnA28RJt7jBZxUe4hS04RjwZOOZ037rNH0
+# TZ07dNzCDqCcOAa3cFa4iv4tXTz7tVXhgEU+NO4JWyhm25XhPBMfX9KrLyHyVYpf
+# sGeihnUkg4LMQQ4e50lLL22OTvQsiNSg5heMSw==
 # SIG # End signature block

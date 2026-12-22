@@ -49,6 +49,10 @@
 .PARAMETER AllowApiKeyInMonitorLibrary
     Acknowledge that WUG REST monitor templates store the UniFi API key.
 
+.PARAMETER IgnoreCertErrors
+    Explicitly disable TLS certificate validation for this UniFi controller.
+    Disabled by default.
+
 .PARAMETER PlanOutputPath
     Optional secret-redacted CLIXML monitor plan for the discovery runner.
 
@@ -89,6 +93,8 @@ param(
     [string]$PlanOutputPath,
 
     [switch]$AllowApiKeyInMonitorLibrary,
+
+    [switch]$IgnoreCertErrors,
 
     [switch]$NonInteractive
 )
@@ -155,15 +161,15 @@ try {
 
     $currentPhase = 'UniFi API discovery'
     Write-Host "Discovery: querying UniFi Network API on $Target`:$ApiPort ..." -ForegroundColor Cyan
-    if ($PSBoundParameters.ContainsKey('Verbose')) {
-        Write-Verbose 'TLS certificate validation is disabled for this local controller session.'
+    if ($IgnoreCertErrors) {
+        Write-Warning 'TLS certificate validation is explicitly disabled for this UniFi controller session.'
     }
     $plan = Invoke-Discovery -ProviderName 'UniFi' `
         -Target @($Target) `
         -ApiPort $ApiPort `
         -Credential $discoveryCredential `
         -Options @{ ApiPathPrefix = $ApiPathPrefix; MaxDevicesPerSite = $MaxDevicesPerSite; IncludeProtect = [bool]$IncludeProtect } `
-        -IgnoreCertErrors $true
+        -IgnoreCertErrors ([bool]$IgnoreCertErrors)
 
     if (-not $plan -or $plan.Count -eq 0) { throw 'UniFi discovery returned no monitor plan.' }
 
@@ -404,7 +410,7 @@ try {
                     @{ name = 'MonRestApi:RestUrl'; value = [string]$mp.RestApiUrl }
                     @{ name = 'MonRestApi:HttpMethod'; value = 'GET' }
                     @{ name = 'MonRestApi:HttpTimeoutMs'; value = [string]$mp.RestApiTimeoutMs }
-                    @{ name = 'MonRestApi:IgnoreCertErrors'; value = '1' }
+                    @{ name = 'MonRestApi:IgnoreCertErrors'; value = $(if ($IgnoreCertErrors) { '1' } else { '0' }) }
                     @{ name = 'MonRestApi:UseAnonymousAccess'; value = '1' }
                     @{ name = 'MonRestApi:CustomHeader'; value = [string]$mp.RestApiCustomHeader }
                     @{ name = 'MonRestApi:DownIfResponseCodeIsIn'; value = [string]$mp.RestApiDownIfResponseCodeIsIn }
@@ -438,7 +444,7 @@ try {
                     @{ name = 'RdcRestApi:JsonPath'; value = [string]$mp.RestApiJsonPath }
                     @{ name = 'RdcRestApi:HttpMethod'; value = 'GET' }
                     @{ name = 'RdcRestApi:HttpTimeoutMs'; value = [string]$mp.RestApiHttpTimeoutMs }
-                    @{ name = 'RdcRestApi:IgnoreCertErrors'; value = '1' }
+                    @{ name = 'RdcRestApi:IgnoreCertErrors'; value = $(if ($IgnoreCertErrors) { '1' } else { '0' }) }
                     @{ name = 'RdcRestApi:UseAnonymousAccess'; value = '1' }
                     @{ name = 'RdcRestApi:CustomHeader'; value = [string]$mp.RestApiCustomHeader }
                     @{ name = 'Cred:Type'; value = '8192' }
@@ -534,8 +540,8 @@ finally {
 # SIG # Begin signature block
 # MIImiAYJKoZIhvcNAQcCoIImeTCCJnUCAQExDzANBglghkgBZQMEAgEFADB5Bgor
 # BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCAZqai7XBLkODkX
-# jKhLdqRw5/L2dq67TGd0i3REnXYWWqCCH5owggWNMIIEdaADAgECAhAOmxiO+dAt
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCAruKRGzBPWFhtA
+# hxq458vDGBeB6i826kG8jQfgtAHcGqCCH5owggWNMIIEdaADAgECAhAOmxiO+dAt
 # 5+/bUOIIQBhaMA0GCSqGSIb3DQEBDAUAMGUxCzAJBgNVBAYTAlVTMRUwEwYDVQQK
 # EwxEaWdpQ2VydCBJbmMxGTAXBgNVBAsTEHd3dy5kaWdpY2VydC5jb20xJDAiBgNV
 # BAMTG0RpZ2lDZXJ0IEFzc3VyZWQgSUQgUm9vdCBDQTAeFw0yMjA4MDEwMDAwMDBa
@@ -708,34 +714,34 @@ finally {
 # Z28gTGltaXRlZDErMCkGA1UEAxMiU2VjdGlnbyBQdWJsaWMgQ29kZSBTaWduaW5n
 # IENBIFIzNgIQB5zg5NEUf4XNOXPPdi036zANBglghkgBZQMEAgEFAKCBhDAYBgor
 # BgEEAYI3AgEMMQowCKACgAChAoAAMBkGCSqGSIb3DQEJAzEMBgorBgEEAYI3AgEE
-# MBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCBn
-# Pyb5+PbsXNgTNljxnyOyMqjAEzMLBlIa84vwGd+yvTANBgkqhkiG9w0BAQEFAASC
-# AgBM9Gq4iypB5JnE6LLsxL4ifoW19uAbj3sRXE7act7PRILRCQWvUzK1JOOSiBVH
-# ++F+PRgG9zeWMGmzkaiPL+lwrhIY1xX/4osAzWpNeqW5+Cy8yA1d+i4q4bMtGiDy
-# 7I9olct5PiiGg6Kna7fubThCQ5mWOXv0IdU1OylYsTahGOP6062ZclJhCkMXorOa
-# 3eAAx2f8eAI5svVVzzFjKWrTxqROkDBx5i/Ue4z0FUjGA0WRN6esgeQWHCUxYXQT
-# LRxpIfZGJ9wnisAD9IWTYphImVdaZZW0KAq4SfvxkTHnU7ixY2xYqGFl2JijWxoe
-# K1DPr/Kfk0HBK4XdcxYJVf5MeqaPEhNnj9cEgXLEwbx8kyu44l6EcbZcxl0v+Cd0
-# 2M69ARQjaw+6RckZX7iF0xKmyGOxanlVM+Ju/0QpEv2S5muIdXrBJ2wx6DFxF0HQ
-# z3CfNHEUgHRaIBzrqOPDGbGMyjAPB3FmAN937v/a4eK/Y2pDi2XvOc2W8ZzxVzHR
-# Zm5cRM7I1VwItJ6bF/0qZ1tYpHXOC7yCA+3qFSjUh2655oxPBYNqlwnEvf8uGT5o
-# 2/B5EIEOhiN1rJe6qUhHaCnwL+eMe4o/y6oyHbTTtEjMU0ltKB9m5j7gNKCYqyqT
-# ac0x6oofYp4Nm2ZourVhtwFaXnESH9udHHakXeEnhHiX6aGCAyYwggMiBgkqhkiG
+# MBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCBt
+# pgLTkfrVsTIProLkBb0wuVmkBD8VCJ+/uhu63SGPGjANBgkqhkiG9w0BAQEFAASC
+# AgC5Q93f5nhKop+u3K6aGh/+sNc7rIZcJULoQS/A7mw1lhpVuMXf5L32oeCne2rG
+# kOBK6JIIZM9cG3hYDl4J8/ko285eVv3HPuCmoUy229XdnvNxXPT+DYPlSP1u7UEB
+# 4BBzTjrHQcrhgX0iXX/qXTj1u8pM+yeBdTNmX7HvJ5CXGVkVzYYTCZA2qU7PAglZ
+# EJ2TaH9Xug8hEbgn47hrTyIsOUME8CtFbcTCLC25a8n+EeTkUPUKuq6MV2C1G7XP
+# kdQ4Gx3YbwaiopWeXD7PvG/3N3a76L/Mul6hFIhayIDmH9L50QOMI5cwe93KSj/E
+# m/V7Y7QeWq8Pw0NX2POisAEFd90YtPDSGYM0WbIX4z2o8SmMyH2S6lsKaRE5c4iU
+# cDRpye0dYX0svDUsfiW1EoMqDbiwWLiEtSopi+JnR3wJM29BYaQ59bCqCms2qNMt
+# fPYX8M8s0TT1KM4QC5k5d3GIu07AKS8RwnU3vrV5EHCIEQQUf+gxpoPZe2V9UX5D
+# CmS864fIeZIsNLFtx+pP9NapHRcJ+EYF1f7or7vIiwhEduOZm6GuzXI+KzaY4bu4
+# 4U+KLufa4z52GUMaSaEQtzIYxwefUSFiNGvLElL4YPX4BrPUIJzL8melLF+fsMjp
+# R4UeMJRhCRpJQZ7Zwa02/7Df9UsoXQltVWFbPo72XxgVR6GCAyYwggMiBgkqhkiG
 # 9w0BCQYxggMTMIIDDwIBATB9MGkxCzAJBgNVBAYTAlVTMRcwFQYDVQQKEw5EaWdp
 # Q2VydCwgSW5jLjFBMD8GA1UEAxM4RGlnaUNlcnQgVHJ1c3RlZCBHNCBUaW1lU3Rh
 # bXBpbmcgUlNBNDA5NiBTSEEyNTYgMjAyNSBDQTECEAhP3DNPfkVO28MPj/mSGDUw
 # DQYJYIZIAWUDBAIBBQCgaTAYBgkqhkiG9w0BCQMxCwYJKoZIhvcNAQcBMBwGCSqG
-# SIb3DQEJBTEPFw0yNjEyMDEwMTQ1NTRaMC8GCSqGSIb3DQEJBDEiBCDBNv+36y+M
-# h/Kxg3GYiFFxWdd/4pcUOkMJc0AvWROZQDANBgkqhkiG9w0BAQEFAASCAgACDMPn
-# 077DaBVUq8ZvFIXMNrSiwQq/UjBfvrAmZR34U3aVkdwNSKKQPIwuMweKVM+HRfhZ
-# 9fjg03OzU/5Rn4Ci4TVeQH9XlMTbmnXxJicCMz2ve16JpEhV7cfLiwb1lgv3x0b7
-# XfEV/+u7cqPGV9y50WEpjmsTsgCWQdlZBS5PVNvMGoC4ioVHkhhwtOXKSnU7k/47
-# uewzhDxbJby1zHQ/ZVu0T75jF9petT+38Kmk4BtHV4mx5bIrhh4q1GVCZG3WdDtk
-# BhFN87O3P/NNwlOMYzit1QaAXjTsxmGHsAConHKfuNdYxB+Dt8gAsth3N3yKuknD
-# /yJOVl7Q4L23ouAmw3N2vz8ucMtRaqmx7Nz4l/qOcOJQWOMYizKe5+Bf80d6DVuw
-# kRejriIFQLYK5MjQ1R8daD3uXoNoSLGmdNii1LxAHmz29AGvtA8tsSH7uVFGudQF
-# QJkW1N76xMkO8IZYGiXnJxARP40QB1J3jSXwC/QIBQSPPucIIffMEaBpk5TbWAPs
-# gLas+wkYVNRmLqfKp0pNrqLi8zjBlmxTqMUey8Mn1mffHLnbEgyI6voYE3FST8pJ
-# GnyUtzghh83QjybwBmm/k8rY1m3GJbZeHBHQlolo80ZUVNKjRM9IMCnpM/e79K51
-# ey3Aac0ICG+HPwSN4SYWnNYb6d6WfNenVT1hIw==
+# SIb3DQEJBTEPFw0yNjEyMjIxNDQyNThaMC8GCSqGSIb3DQEJBDEiBCB/Xh1Ta4V9
+# o+MipPc7CZtt5vBDa4DP8SIZlf+b6IT1MjANBgkqhkiG9w0BAQEFAASCAgCUkTBY
+# UFmXopsURpxFzwf2+Epyl51SddcUuDBXnBa8zoC0UJRvc3j/Rd6O+UA7mCbd9atB
+# 9avYtvZot+MyyQMjRPr0VmRxk7koJA3n8spneqq8Yo4id3QedvBaH6YRSd6RnJVQ
+# qJ3XHJ403tJbltt5CSua+FInU4M75hwSqDAua89Q6J8VMk2azX5kKRaRUxVogbfK
+# yHrk7y+APh5U60lORSvK1PAh+qU+hu4lHIrDNuU70648fHXqwB+qGAPGPc+aIPZG
+# cwX9K0lAJYMqTTmCn7gg6aZcAIztk5L1hpGTKyZcwOHEB9t6qJjN6H6X4WLfN/7y
+# L9AVE+q37EUqRACOMaHqflkdDKLUSCI0WpI4xGMMIysUHr/Ooy8YmUuD4prx/j8F
+# oUfB4O0Z/fUc4rPkLGoPxQDgUXvPrqOnrEu7WKKKHAaT/uvG/55mG2kcYho7hXBk
+# Q12exEMWLZ7bpbdXFVXC4qVPVQvUoS53yh0CUYE2tUNispB78yHfwLyl/UGeNd1B
+# TRYxCYi+G/ozBTxE+2tjFET+PqpEE431H/nBDv16frh0S/Z3v3NeDeVMdAZv4Qy8
+# WyAbGyyS9ueREsEihlAtxCl7WIoCbphsdJs7DP9324p/KIdfooPRnm4Lzi/pAhry
+# ou2IPRpMBBHMdbSYO9uQNWeeXAkYCYxSmKp5FA==
 # SIG # End signature block

@@ -5,6 +5,8 @@ $ErrorActionPreference='Stop'
 . (Join-Path $PSScriptRoot '..\..\functions\Connect-WUGServer.ps1')
 . (Join-Path $PSScriptRoot '..\..\functions\Get-WUGAPIResponse.ps1')
 . (Join-Path $PSScriptRoot '..\..\functions\Disconnect-WUGServer.ps1')
+. (Join-Path $PSScriptRoot '..\..\functions\Get-WUGConnectionStatus.ps1')
+. (Join-Path $PSScriptRoot '..\..\functions\Test-WUGCertificatePin.ps1')
 . (Join-Path $PSScriptRoot '..\discovery\DiscoveryHelpers.ps1')
 $root=Join-Path $env:TEMP ('WUG-ConnectionScope-' + [guid]::NewGuid().ToString('N'))
 $savedLocal=$env:LOCALAPPDATA
@@ -54,9 +56,17 @@ try {
     . (Join-Path $PSScriptRoot '..\discovery\DiscoveryHelpers.ps1')
     $listener.Start()
     $port=([Net.IPEndPoint]$listener.LocalEndpoint).Port
+    $pin=('A'*64)
+    $savedPin=Save-WUGCertificatePin -HostName '127.0.0.1' -Port $port -Sha256 $pin -Provider 'PinTest'
+    Assert-True ($savedPin.Sha256 -ceq $pin.ToLowerInvariant()) 'Certificate pin was not saved.'
+    Assert-True ((Get-WUGCertificatePin -HostName '127.0.0.1' -Port $port -Provider 'PinTest').Sha256 -ceq $pin.ToLowerInvariant()) 'Certificate pin was not loaded.'
+    Assert-True (Remove-WUGCertificatePin -HostName '127.0.0.1' -Port $port -Provider 'PinTest' -Confirm:$false) 'Certificate pin was not removed.'
+    Assert-True ($null -eq (Get-WUGCertificatePin -HostName '127.0.0.1' -Port $port -Provider 'PinTest')) 'Removed certificate pin was still loaded.'
+    $pinCallback=Get-WUGCertificatePinCallback -HostName '127.0.0.1' -Sha256 $pin
+    Assert-True ($null -ne $pinCallback) 'Certificate pin callback was not created.'
     $secret=[Security.SecureString]::new()
     try {
-        foreach ($character in "127.0.0.1|$port|https|fixture-user|offline-fixture-password".ToCharArray()) { $secret.AppendChar($character) }
+        foreach ($character in "127.0.0.1|$port|https|fixture-user|offline-fixture-password|True".ToCharArray()) { $secret.AppendChar($character) }
         $null=Save-DiscoveryCredential -Name 'WUG.Server' -SecureSecret $secret
     }
     finally {$secret.Dispose()}
@@ -77,6 +87,13 @@ try {
         $response=Get-WUGAPIResponse -Uri "$global:WhatsUpServerBaseURI/api/v1/devices/818" -Method GET
         Assert-True ($response.data[0].id -eq 818) 'API response shape changed.'
         Assert-True ($script:requestCount -eq 2) 'Unexpected request count.'
+        $status=Get-WUGConnectionStatus
+        Assert-True $status.Connected 'Connection status did not report the active authenticated session.'
+        Assert-True ($status.Server -eq '127.0.0.1') 'Connection status returned the wrong server.'
+        Assert-True ($status.Protocol -eq 'https') 'Connection status returned the wrong protocol.'
+        Assert-True $status.Authenticated 'Connection status did not report authentication.'
+        Assert-True $status.RefreshTokenAvailable 'Connection status did not expose refresh-token availability.'
+        Assert-True $status.IgnoreCertificateErrors 'Connection status did not report the saved TLS opt-in.'
         if ($withDefaults) {
             Assert-True ($script:PSDefaultParameterValues.Count -eq 1) 'SSL defaults leaked into caller table.'
             Assert-True ($script:PSDefaultParameterValues['Invoke-WebRequest:TimeoutSec'] -eq 17) 'Caller defaults changed.'
@@ -104,8 +121,8 @@ finally {
 # SIG # Begin signature block
 # MIImiAYJKoZIhvcNAQcCoIImeTCCJnUCAQExDzANBglghkgBZQMEAgEFADB5Bgor
 # BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCBCyVjr0ulbOopR
-# d/Y3/Pu3EJ/nzNLukYR80FV5MuOMOaCCH5owggWNMIIEdaADAgECAhAOmxiO+dAt
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCA1qGgUCBc7xM8r
+# Fw/ee7zFpAbj1RrFNPNRRm4h+o136KCCH5owggWNMIIEdaADAgECAhAOmxiO+dAt
 # 5+/bUOIIQBhaMA0GCSqGSIb3DQEBDAUAMGUxCzAJBgNVBAYTAlVTMRUwEwYDVQQK
 # EwxEaWdpQ2VydCBJbmMxGTAXBgNVBAsTEHd3dy5kaWdpY2VydC5jb20xJDAiBgNV
 # BAMTG0RpZ2lDZXJ0IEFzc3VyZWQgSUQgUm9vdCBDQTAeFw0yMjA4MDEwMDAwMDBa
@@ -278,34 +295,34 @@ finally {
 # Z28gTGltaXRlZDErMCkGA1UEAxMiU2VjdGlnbyBQdWJsaWMgQ29kZSBTaWduaW5n
 # IENBIFIzNgIQB5zg5NEUf4XNOXPPdi036zANBglghkgBZQMEAgEFAKCBhDAYBgor
 # BgEEAYI3AgEMMQowCKACgAChAoAAMBkGCSqGSIb3DQEJAzEMBgorBgEEAYI3AgEE
-# MBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCDA
-# waUbuo71KnI9MJm8qECp1mcjf3Vw7pqfDFATmaP33jANBgkqhkiG9w0BAQEFAASC
-# AgA0IQGqw8sNyddyGgcwGld8HwY5GKDzqBWtHJsVXxGxmx9+O3io5XojcujOH63d
-# yax0FnCVoDDP+BLMApZ0rUh7Z6xO27uUkM3kbe6R9X/kMQyhsAicIYg5LJrYMi6J
-# wmQohHo2Wt7UdJQNXKUeyYhwbACcLdRHWmk8M2NwOuPx4usi9ZfXxn7cPxbfmMxA
-# r79g2iFrFx6T2JEUM0KHBw1+mLiQlYuS5zHgK4d9trgXav/svVrxtBL3X9BiqKfk
-# Cg+G8xRob5hCUIXigM2CLwoQwiqZ1ODOTRXKqD+3BE5/J3E93FhdYYtrNN9IVBMR
-# aLiO0GIVbT8N0cNGybFlQCLFyp53D1l+TDwotiJKmY8lmq8n6JqMhE3AfDiZcxbg
-# XWQSzQTWmjzDjDbKLxs3cbFF3TrJTEnxz1YW7KOtGyVEWx453qnq/U02uSV7xqZW
-# 8fs4v+85+mKrOPyq4PTAsR12rp9Q8w5f/TBn3VwEtL2cFo2+WQ8zw8PUE9fbSOCs
-# x1kum/XAhVDPNe6qJ03l3T8es+883hRi27mhquJnD4qm8g6Pb5yvDDq9tcXVDPgR
-# g/+M+FnOYgOIh4+vrBRaIhSBh2BcWQ1W5LBwTFO/Vp9HpBrAzohN6jE+MYSEDhf2
-# 7cmBIwPH97nAybFSJaoF6R3M1LoIRd5qeH0sY1qvb8KbVKGCAyYwggMiBgkqhkiG
+# MBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCBc
+# 2qSb1LKSpRlJBVVk6LTvqxSMPszv6ca84o4n9RdZNDANBgkqhkiG9w0BAQEFAASC
+# AgAAVyk263Fhd3FMQ47swrHIFGrS3g43iiWKgrmCGallqJw+/L4C+BtUgKgQ6+FL
+# Q77biTQy2vVBXCqAbYiR+0kakSASbN4PBMpKsiHkniE5+wXzWCsG9eI0rsfzswGP
+# MIpT/NWY2PHLpn2NVfldxiV4sdOAgWNPofhrcZ8T5bPG5a58PwcSds1sd4CL2ftQ
+# VSI+VBjrCLpHLVk2cddMrXURPgxXYEGva8EHZyS8c3JUzrIZrjKm/hvU0PIiIHkS
+# ktDyEbwn+gNsU9tXI0bPcDNlnLucDyFqy3KV993xg+k1yuyDGgIcPSIfKvwjipP3
+# 3ASXhVtSLfPIUnNMeIoquNbF232zFLpmDDOqfdt2JePeUJA3WagUeocC3JbMlUd0
+# xQk1DjeFAbmSC472DMSqVsWZWRHMUeMRvHUeb4iWWbCF/1Rndsa4I5droZ7g9yLy
+# UnaoppLXHpP/VCrPMyqtinOV4vjU3S6Edhon8YFlH+0tQvCCcZ9dxCMbjA0hsZV/
+# x1CW0fpxKxYSs0WsF0adxd74OGyAfEYwocUBQ0teeyXnzJahffhVuKPYl1JTw6JI
+# +957cMntF3pMZqOQ538yMN3YrgGNudXXJkfOb++lhrMsmDLNyFjbTDYlcAaNQ4BV
+# eaX8rUkyGVIXcLVorZIZ0OyQKhYwMt/Bs/OjIHqYoQbb3qGCAyYwggMiBgkqhkiG
 # 9w0BCQYxggMTMIIDDwIBATB9MGkxCzAJBgNVBAYTAlVTMRcwFQYDVQQKEw5EaWdp
 # Q2VydCwgSW5jLjFBMD8GA1UEAxM4RGlnaUNlcnQgVHJ1c3RlZCBHNCBUaW1lU3Rh
 # bXBpbmcgUlNBNDA5NiBTSEEyNTYgMjAyNSBDQTECEAhP3DNPfkVO28MPj/mSGDUw
 # DQYJYIZIAWUDBAIBBQCgaTAYBgkqhkiG9w0BCQMxCwYJKoZIhvcNAQcBMBwGCSqG
-# SIb3DQEJBTEPFw0yNjEyMTQwMjQyNThaMC8GCSqGSIb3DQEJBDEiBCC/3n/AVnAP
-# NvdoP9V+mcTuzkoP+CTroAbO1cZoq8a2BTANBgkqhkiG9w0BAQEFAASCAgBmKdMU
-# bph5NuO074dy0FV7x5uQbDeAsUZCJ9rXbtA//lOUYvNpe2UzwJCvQYfluJUHao5Z
-# 7ouikx+X6qI0YRG6KtbXnL6nqpGQtVDL4n3Jnj3oDKFnDHPKxwCldfKAJyzEIme2
-# yk93vpxEG6p81ZkAHC80G4tR2Bi8sGJELrH3dB9CwDLnEtOBKExh+epCpRFY/o20
-# XYoGejIk7Ek+55FlwUDEOray4eg4h0UKPBf5T1OkGfF1ePsLrt/Rd1pyFWJVq6KV
-# oEWFhhV5tx252SjavOELkgg3zOgZQGR5aEepavnBeopfXcA0l3M5kbdkCU8ljBpB
-# M4RRILvmn8kBzBY+wAX5E0eoyplizE4XnYyM9ecFuied7Qol26g1MCz6t4MVJ3R6
-# 49+DtN46LqtrxJ01E33dGIqZSHyanj1pBhxqFUwIKd3ZayyUpDTsbKqWHsTdRLvx
-# D8A+Sn4MdvnwlQNScvoi/rbPKD7h8PEb7jlX1lT9rJ+atOZBJ05mMRyItM6fBup4
-# AS+NOun9CmBUcLJEK2XqMIAb9DTSzEYuft1eIRNWN00LIaIbCqJ9uHzxk+3Qs9kV
-# SLMuVgMwy62zMlj4VcpI614FPBKeDdwU2i/EaU/Rx4NQYTTFDf+0OghmwoBQeS/q
-# 80u/XOrBbR+XvzhiXOaDOjlHr/hWiKNzF6F3hQ==
+# SIb3DQEJBTEPFw0yNjEyMjIxNTE2MzdaMC8GCSqGSIb3DQEJBDEiBCDXXw2doIJK
+# qgU0c8GyTN12UANoCdbu2HW0IQ6KuLiK8jANBgkqhkiG9w0BAQEFAASCAgBjtna8
+# jAiOpXCIjiPEE1rTmVVsGXfaDO+f7VrrVc6u2J4Op4QW8D1xfASU1zmZP3VdbvkK
+# C8vAZ2i0lCyrj6iafM/vslJmdxvqunjNhAbsnxeSdFM8/+5dXbMSYaxurX1THalA
+# Z4O6dn8BcNVcBQOZBUSz2wh0Qog6y25+bIqxdrEmge6XBFdHOspXzHfiVd6cPyBC
+# rcI/RObixX0s7A9r+G3W6FODVoDlas9RAbBOdGjfzNE/E4thhZetF/AnIrtOAkio
+# hp1qPByn76L/+XFmysKooOVwtghHwAMsOaXoU684JHE+p3xAMhwsqPC+edABJ0nU
+# RxE4tzK0YgFYvgpVAWlP4MAUAWAF+nK27KP18HXTv40g/s3/5ucXd8q+2XF2uSTZ
+# PFSR2mtYG7oT/YfBOeOsFxUi2/m9GBKppkulzIu94ZWzvu9IvJeqCUBz+uLOGrpo
+# plpXh2brrYLz9MJ6A+Me5YC9g+TuU++A2EliHhrzlEPZnc8s8atYzuYrAn0CLxJE
+# 5KjAq7wqcYzI+WfMoZkUem7FyVbKUOVt+gJ677kEHZ/GznozmRAOlwK+lv/n2bRZ
+# vNvnlaAPfDOk0eZzTaKhPnsILwYBdbuod+hmceKMd7GZfGOvcTkM4zovxTsw1uU2
+# g8OHbnNBWkCUdVw8GOFTzrhkRQEOxOG1aiOaxQ==
 # SIG # End signature block

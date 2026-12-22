@@ -58,6 +58,9 @@ function Get-WUGAPIResponse {
     )
 
     begin {
+        . (Join-Path $PSScriptRoot '..\helpers\DiscoveryCertificateValidation.ps1')
+        $certificateParams = Get-WUGCertificateInvocationParameters
+
         # Write debug information
         Write-Debug "Starting Get-WUGAPIResponse function"
         Write-Debug "URI: $Uri"
@@ -74,28 +77,7 @@ function Get-WUGAPIResponse {
             Connect-WUGServer
         }
 
-        # Ignore SSL errors if flag is present (reuse the hostname-scoped callback set by Connect-WUGServer)
         if ($global:ignoreSSLErrors) {
-            if ($PSVersionTable.PSEdition -eq 'Core') {
-                if ($null -eq $PSDefaultParameterValues) { $PSDefaultParameterValues = @{} }
-                else { $PSDefaultParameterValues = $PSDefaultParameterValues.Clone() }
-                $PSDefaultParameterValues["Invoke-RestMethod:SkipCertificateCheck"] = $true
-                $PSDefaultParameterValues["Invoke-WebRequest:SkipCertificateCheck"] = $true
-            }
-            elseif (-not [System.Net.ServicePointManager]::ServerCertificateValidationCallback) {
-                # Re-apply the hostname-scoped callback if it was cleared (e.g. by another module)
-                if ($global:_WUGAllowedSSLHosts) {
-                    [System.Net.ServicePointManager]::ServerCertificateValidationCallback = {
-                        param($sender, $certificate, $chain, $sslPolicyErrors)
-                        if ($sslPolicyErrors -eq [System.Net.Security.SslPolicyErrors]::None) { return $true }
-                        if ($sender -is [System.Net.HttpWebRequest]) {
-                            $reqHost = ([System.Uri]$sender.RequestUri).Host.ToLower()
-                            if ($global:_WUGAllowedSSLHosts -contains $reqHost) { return $true }
-                        }
-                        return $false
-                    }
-                }
-            }
             Write-Verbose "Ignoring SSL certificate validation errors."
         }
 
@@ -107,7 +89,18 @@ function Get-WUGAPIResponse {
             $refreshTokenBody = "grant_type=refresh_token&refresh_token=$($global:WUGRefreshToken)"
 
             try {
-                $newToken = Invoke-RestMethod -Uri $refreshTokenUri -Method Post -Headers $refreshTokenHeaders -Body $refreshTokenBody -ErrorAction Stop
+                $refreshParams = @{
+                    Uri = $refreshTokenUri
+                    Method = 'Post'
+                    Headers = $refreshTokenHeaders
+                    Body = $refreshTokenBody
+                    ErrorAction = 'Stop'
+                }
+                foreach ($key in $certificateParams.Keys) { $refreshParams[$key] = $certificateParams[$key] }
+                if ($global:WUGCertificatePin) {
+                    $newToken = Invoke-WUGPinnedHttpRequest -Uri $refreshTokenUri -Method POST -Headers $refreshTokenHeaders -Body $refreshTokenBody -CertificatePin $global:WUGCertificatePin
+                }
+                else { $newToken = Invoke-RestMethod @refreshParams }
 
                 # Update global variables with the new token information
                 $global:WUGBearerHeaders = @{
@@ -139,11 +132,32 @@ function Get-WUGAPIResponse {
             try {
                 Write-Debug "Attempting to invoke REST method. Auth retries: $authRetryCount, transient retries: $transientRetryCount"
                 if (-not $Body) {
-                    $response = Invoke-RestMethod -Uri $Uri -Method $Method -Headers $global:WUGBearerHeaders -ErrorAction Stop
+                    $responseParams = @{
+                        Uri = $Uri
+                        Method = $Method
+                        Headers = $global:WUGBearerHeaders
+                        ErrorAction = 'Stop'
+                    }
+                    foreach ($key in $certificateParams.Keys) { $responseParams[$key] = $certificateParams[$key] }
+                    if ($global:WUGCertificatePin) {
+                        $response = Invoke-WUGPinnedHttpRequest -Uri $Uri -Method $Method -Headers $global:WUGBearerHeaders -CertificatePin $global:WUGCertificatePin
+                    }
+                    else { $response = Invoke-RestMethod @responseParams }
                     Write-Debug "Invoked REST Method without body."
                 }
                 else {
-                    $response = Invoke-RestMethod -Uri $Uri -Method $Method -Headers $global:WUGBearerHeaders -Body $Body -ErrorAction Stop
+                    $responseParams = @{
+                        Uri = $Uri
+                        Method = $Method
+                        Headers = $global:WUGBearerHeaders
+                        Body = $Body
+                        ErrorAction = 'Stop'
+                    }
+                    foreach ($key in $certificateParams.Keys) { $responseParams[$key] = $certificateParams[$key] }
+                    if ($global:WUGCertificatePin) {
+                        $response = Invoke-WUGPinnedHttpRequest -Uri $Uri -Method $Method -Headers $global:WUGBearerHeaders -Body $Body -CertificatePin $global:WUGCertificatePin
+                    }
+                    else { $response = Invoke-RestMethod @responseParams }
                     Write-Debug "Invoked REST Method with body."
                 }
                 Write-Debug "Response received: $response"
@@ -173,7 +187,18 @@ function Get-WUGAPIResponse {
                             $refreshTokenHeaders = @{ "Content-Type" = "application/json" }
                             $refreshTokenBody = "grant_type=refresh_token&refresh_token=$($global:WUGRefreshToken)"
 
-                            $newToken = Invoke-RestMethod -Uri $refreshTokenUri -Method Post -Headers $refreshTokenHeaders -Body $refreshTokenBody -ErrorAction Stop
+                            $refreshParams = @{
+                                Uri = $refreshTokenUri
+                                Method = 'Post'
+                                Headers = $refreshTokenHeaders
+                                Body = $refreshTokenBody
+                                ErrorAction = 'Stop'
+                            }
+                            foreach ($key in $certificateParams.Keys) { $refreshParams[$key] = $certificateParams[$key] }
+                            if ($global:WUGCertificatePin) {
+                                $newToken = Invoke-WUGPinnedHttpRequest -Uri $refreshTokenUri -Method POST -Headers $refreshTokenHeaders -Body $refreshTokenBody -CertificatePin $global:WUGCertificatePin
+                            }
+                            else { $newToken = Invoke-RestMethod @refreshParams }
 
                             # Update global variables with the new token information
                             $global:WUGBearerHeaders = @{
@@ -242,8 +267,8 @@ function Get-WUGAPIResponse {
 # SIG # Begin signature block
 # MIImiAYJKoZIhvcNAQcCoIImeTCCJnUCAQExDzANBglghkgBZQMEAgEFADB5Bgor
 # BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCB92+NPRwVWOmeR
-# gt+guOgY/e8OA0F53/nsJUuLT4Lv7qCCH5owggWNMIIEdaADAgECAhAOmxiO+dAt
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCC3p0aAMHdi+EjV
+# UBr4Do+W/J1HD0UjxiDbAivjw3P43qCCH5owggWNMIIEdaADAgECAhAOmxiO+dAt
 # 5+/bUOIIQBhaMA0GCSqGSIb3DQEBDAUAMGUxCzAJBgNVBAYTAlVTMRUwEwYDVQQK
 # EwxEaWdpQ2VydCBJbmMxGTAXBgNVBAsTEHd3dy5kaWdpY2VydC5jb20xJDAiBgNV
 # BAMTG0RpZ2lDZXJ0IEFzc3VyZWQgSUQgUm9vdCBDQTAeFw0yMjA4MDEwMDAwMDBa
@@ -416,34 +441,34 @@ function Get-WUGAPIResponse {
 # Z28gTGltaXRlZDErMCkGA1UEAxMiU2VjdGlnbyBQdWJsaWMgQ29kZSBTaWduaW5n
 # IENBIFIzNgIQB5zg5NEUf4XNOXPPdi036zANBglghkgBZQMEAgEFAKCBhDAYBgor
 # BgEEAYI3AgEMMQowCKACgAChAoAAMBkGCSqGSIb3DQEJAzEMBgorBgEEAYI3AgEE
-# MBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCC3
-# sxoeUyL/iUrimsv6rWby6bryC1zBlto8r30iYaFTdzANBgkqhkiG9w0BAQEFAASC
-# AgDJwD2jOotjExyHhs8I7DOR9sXUd+kucMzCof9pGLxbbZfQDR+wm46j6R5sAo1X
-# O8Vf1AtnL8hBX88O8wfA3EgI+EX6C6zgw+Kf26jJ/wUeLMPMxQPOihrnB1yL6MjB
-# w5mC5wb+j5pMHYDpJRuWKydGfiL2gOBKd1atbrltpiSPSZepCrVU8/qGsiXTKTNg
-# WS6riLETqb73lKvVf9AU9gd6y7/jPZp3dY07MG3umV3kKtvqbILUmmkeLUPAxKW2
-# xlT4Y3M4KMajMt7hHJyEyvOGOx9JpUomsCW1fbQZ6rF8o2Lw4MMJKRftOV9C6/6j
-# AOUD0k0uaK256WAs2uXywHlo7gm5D6hYrKhJNFuXAHxRsCZXKnAxK46MbtlqsfyF
-# IqtPZFixKeMnN2zkZpdO1Eer0/4U4+MLTEO99z86zhtjRx5YcAcUSPylWBChfZQV
-# dRrQ4IzD2ZR0Zv732ClMy7c1FJxr2vv4PEX+u2PvQRabNKQdXMa1GX8/dJIb9/Cq
-# NPui2toKuQ9zSIttBEfn+CtwUQw6pMPcf0p0pUqo0k3i4C+r9J9CY7aII24E/KXp
-# T7w9bLAV71Fk/G3EkrbBfohP0TnFhpSHmkqJyUh5FDS2TeWJdMRv/0N7KKIX+luw
-# 7KPrRzhx+jh4X2cKPvvukkhlP6YznHo8GY675a3aTqOFuKGCAyYwggMiBgkqhkiG
+# MBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCCj
+# QNaY2CMqUaL8nEg7wZ6TEKd+ugwu4zcgSLRsm5As6zANBgkqhkiG9w0BAQEFAASC
+# AgB3NzHSho8VT3e6ZrBkqxsZwGeJf/1LkdimJ3qU1jxgO5AyClXdbX/q2MRLBhgy
+# uIec2ZYaE5hlzU86fnm3UlToFbjnsjeGfAMUzQ/ERjcoNlY2hZerZuio0FezezIf
+# OlxDlTe9iW42CVQXaCwUA7xEBS9tNz5ZbMYyBWHrKfNk40uokSSBvUn0w9SdCLIg
+# u6X7ZxtV8dBg06mBxRtppCYIp/T//iJqnKWVPOuvzEASTVXSzIO+OILrpupRwY48
+# VKxXHCTCUQJ6vIhJikDdTjgOSjtSb3/j1TUgGTbGKKeFCawy5pZk/y9ZKG9rFTKt
+# E6Gv7YoO15iH4KMkW1/+K4hG9uoQdqT0Gprzs7VPJBUPSsx6W9nGdMKRAiPa4s2u
+# kKXukR92x2WghsgdqpZabpsM3qLqxz17eyfOLdrUpvKRhLfgxDfBj/7JG5RhpRe1
+# hr/Ji42rOAraMZSMLgbgIs/OByxbDpm0mzUK7A/0omchWUxvwS7NYWaxDUbQj+Pw
+# SeofkE1subDHkUX3F7Qz2fMN6B6w6ossAlKuxj+LM0UAIaw9Vphbe2H/EHLdRqD3
+# BPHI8hcRl4NNsWOKD1DuL5ob56KaUz11+hAKRjSHG6upWdrvJ/fs8FD1NPXLlWXh
+# Z1bkdF0E+FIcGedGfWp/EL2Ki5h3c1bmkJBDsQ3no7xoBqGCAyYwggMiBgkqhkiG
 # 9w0BCQYxggMTMIIDDwIBATB9MGkxCzAJBgNVBAYTAlVTMRcwFQYDVQQKEw5EaWdp
 # Q2VydCwgSW5jLjFBMD8GA1UEAxM4RGlnaUNlcnQgVHJ1c3RlZCBHNCBUaW1lU3Rh
 # bXBpbmcgUlNBNDA5NiBTSEEyNTYgMjAyNSBDQTECEAhP3DNPfkVO28MPj/mSGDUw
 # DQYJYIZIAWUDBAIBBQCgaTAYBgkqhkiG9w0BCQMxCwYJKoZIhvcNAQcBMBwGCSqG
-# SIb3DQEJBTEPFw0yNjExMDgyMDM5MDZaMC8GCSqGSIb3DQEJBDEiBCBUCZG9GLCf
-# zd3NvMXkF9orJI1OK5SunROKKlvdmE19pDANBgkqhkiG9w0BAQEFAASCAgAfffka
-# +8I/sq00tmrUp5KdD+CB/MMpm/dsJTj8rAdEmYoMinrDuLBdJLX63DbIRLGmM9Bu
-# MPSd0AP2Kc01qUfR48WcXDcrjhU49qUPRcUm+RPhPk/Pz5e4svk2RrA6x5InihCD
-# oEtRCeBR0o5fRVre+xZBPWZHR3g5dmF60G+1Dxp1FbZQ3yhYaQ1uPg+94015f0H7
-# IeecDE1LFpXEIRgedbc7ftb7tEh8PLroKLm0aw7Ghpj1xseAHysb7AzRTN1iEuD9
-# F/4camEJSuCLvp0yF39Vd9yy4eJ4vIga0j+AgVCZR9c1R/FEeJfwFksCmM47vb0z
-# qC9f+6h0E0JOmorigtEIrqxnPCDR+ArYXoATKAJhcD75wf6vwGG0i5GxqVr9MsMU
-# czCnLp7ov14P+41sEsrV/nqM4opLz6dU5KFihRLzkzvzDcQSmTQrG8yhdG5tWiwj
-# wXmykVAZzKUl+YvXw/O0esmPv59c7BPchuIgl6gSsn/oKPpW+9gqu8y2Z1rb5JPa
-# ixXENoFRgNdktX+3fXG0/e4ghyRZuru3FeHJH7kQlOTnmSYNK//DklLcO+6Qn+cU
-# JPckW9CcVKEh85MWAXx23EZJevpq8gsqeaAMZgAClzBLXMxllrbXkAWuijj4W6xO
-# jhCbTfE/OhJwDFoBpstrrDZ6xa5rhr4IWhTCYA==
+# SIb3DQEJBTEPFw0yNjEyMjIxNDQxNTZaMC8GCSqGSIb3DQEJBDEiBCDVTbsRxHAx
+# hX+fvBQ4XY4orYlT+cu/NtGpBFfS6L8Z3TANBgkqhkiG9w0BAQEFAASCAgB2JFPE
+# Ex3T6shbUTOD0mg6m1Xspf3nlzZTbymR6nwuaCBMG5vzFY4Qn+bRJfw2mkD6caRl
+# rZpKMp9OaZlNhcgBVwkMSdaVzm67jzgtxrzIaaNo0LEPaAjKJJRB3x7V8Yemh9PH
+# Rq7+40OSP4Emhlrqvq89du+AuPJydrUHMbZezcj/vAyaytJ5/uL+Mh49fg8msCki
+# gUNFh9k0aoIzkylPjq48l3InNWRdaq7czeYysF8rKuDxC6qPyMVQL5u+/J/7jOGf
+# 1nwaWZ/QGHXMwTCff1DZLWOESf5Z1L2zcxg/kFSUvfDgk7xmSiT5Rw4uCILBuoNS
+# d/y4xLnPQt4lOp5G+Va2Qf9l1yRLfAra5dK3h5rY138exfjgVyzOFjb1fsOesj3q
+# BzNJ6sUswkDTxYaZsPdsdupPV2MEIt5u9OBFJyN7fbWKvC+4ftvuZLkeasAOojd9
+# Trivh+sC+ofgstPV/fK2Mp4nbBp5ISrW72eQSVUCAXQdspyZIdaQnopgBHDKoeB4
+# UAZo1DXi9k39KHKvs0fiN16wei1n4FoCkPjXI2fSV8yE5XOFuol6mI+H1UAk4JeF
+# ph4mxTnpTUv6p2jGVAtB1tHiNMzsF+B1cLjq8X0DAJn41K7P52ATJG0IbVmt8euH
+# z3C7JyIl70Dvojh+Xqxnok7DNteUqMbdLeq4Ig==
 # SIG # End signature block

@@ -38,6 +38,14 @@ The TCPIP port to use for the connection. Default is 9644.
 A switch that allows for ignoring SSL certificate validation errors. WARNING: Use this option with caution
 For best security, use a valid certificate
 
+.PARAMETER CertificatePin
+A 64-character SHA-256 fingerprint of the trusted HTTPS leaf certificate.
+When supplied, certificate name, validity, revocation, and pin are validated.
+
+.PARAMETER TrustCertificate
+On first use, displays the observed certificate fingerprint and prompts before
+saving it to the local trusted-certificate store.
+
 .PARAMETER DoNotSave
 Do not save a successful connection to the current-user vault.
 
@@ -53,6 +61,10 @@ Connect-WUGServer -serverUri 192.168.1.250 -Credential $Cred -IgnoreSSLErrors
 Connect-WUGServer
 When called with no parameters, checks the vault for a saved connection. If found, prompts to use it.
 If no saved connection exists, interactively prompts for server, port, protocol, and credentials.
+
+.EXAMPLE
+Connect-WUGServer -serverUri "whatsup.example.com" -Credential $Cred -TrustCertificate
+On first use, displays the server certificate SHA-256 fingerprint and asks for confirmation.
 
 .EXAMPLE
 Connect-WUGServer -AutoConnect -IgnoreSSLErrors
@@ -93,6 +105,13 @@ function Connect-WUGServer {
 
         [Parameter()]
         [switch]$IgnoreSSLErrors,
+
+        [Parameter()]
+        [AllowEmptyString()]
+        [string]$CertificatePin,
+
+        [Parameter()]
+        [switch]$TrustCertificate,
 
         [Parameter()]
         [switch]$DoNotSave,
@@ -188,15 +207,21 @@ function Connect-WUGServer {
                 $bstr = [System.Runtime.InteropServices.Marshal]::SecureStringToBSTR($ss)
                 try { $plain = [System.Runtime.InteropServices.Marshal]::PtrToStringAuto($bstr) }
                 finally { [System.Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr) }
-                $parts = $plain -split '\|', 5
+                $parts = $plain -split '\|', 7
                 if ($parts.Count -ge 5) {
                     $secPwd = ConvertTo-SecureString $parts[4] -AsPlainText -Force
+                    $savedIgnoreSSL = $false
+                    if ($parts.Count -ge 6) {
+                        $savedIgnoreSSL = $parts[5] -match '^(True|1|Yes|Y)$'
+                    }
+                    $savedCertificatePin = if ($parts.Count -ge 7) { $parts[6] } else { $null }
                     return @{
                         Server     = $parts[0]
                         Port       = [int]$parts[1]
                         Protocol   = $parts[2]
                         Credential = [PSCredential]::new($parts[3], $secPwd)
-                        IgnoreSSL  = $true
+                        IgnoreSSL  = $savedIgnoreSSL
+                        CertificatePin = $savedCertificatePin
                     }
                 }
                 return $null
@@ -209,7 +234,7 @@ function Connect-WUGServer {
 
         # Save a WUG connection to the DPAPI vault
         function _SaveWUGConnection {
-            param([string]$VaultDir, [string]$Path, [string]$Server, [int]$ConnPort, [string]$Proto, [string]$User, [string]$Pass)
+            param([string]$VaultDir, [string]$Path, [string]$Server, [int]$ConnPort, [string]$Proto, [string]$User, [string]$Pass, [bool]$IgnoreSSL, [string]$CertificatePin)
             if (-not (Test-Path $VaultDir)) {
                 New-Item -Path $VaultDir -ItemType Directory -Force | Out-Null
                 try {
@@ -226,7 +251,7 @@ function Connect-WUGServer {
                 }
                 catch { Write-Warning "Could not restrict vault directory ACL: $_. Credentials may be accessible to other users on this system." }
             }
-            $combined = "$Server|$ConnPort|$Proto|$User|$Pass"
+            $combined = "$Server|$ConnPort|$Proto|$User|$Pass|$($IgnoreSSL.ToString())|$CertificatePin"
             $ss = ConvertTo-SecureString $combined -AsPlainText -Force
             $encrypted = ConvertFrom-SecureString -SecureString $ss
             # HMAC-SHA256 integrity using a DPAPI-protected random key
@@ -292,7 +317,8 @@ function Connect-WUGServer {
                     $Port = $saved.Port
                     $Protocol = $saved.Protocol
                     $Credential = $saved.Credential
-                    $IgnoreSSLErrors = [switch]$true
+                    $IgnoreSSLErrors = [switch]($saved.IgnoreSSL)
+                    $CertificatePin = $saved.CertificatePin
                     $Username = $Credential.GetNetworkCredential().UserName
                     $Password = $Credential.GetNetworkCredential().Password
                     $_fromVault = $true
@@ -305,7 +331,9 @@ function Connect-WUGServer {
                     if (-not $Credential) { throw "Credentials are required." }
                     $Username = $Credential.GetNetworkCredential().UserName
                     $Password = $Credential.GetNetworkCredential().Password
-                    $IgnoreSSLErrors = [switch]$true
+                    if (-not $PSBoundParameters.ContainsKey('IgnoreSSLErrors')) {
+                        $IgnoreSSLErrors = [switch]$false
+                    }
                     $useExisting = $true
                 }
             }
@@ -315,7 +343,9 @@ function Connect-WUGServer {
                 if (-not $Credential) { throw "Credentials are required." }
                 $Username = $Credential.GetNetworkCredential().UserName
                 $Password = $Credential.GetNetworkCredential().Password
-                $IgnoreSSLErrors = [switch]$true
+                if (-not $PSBoundParameters.ContainsKey('IgnoreSSLErrors')) {
+                    $IgnoreSSLErrors = [switch]$false
+                }
                 $useExisting = $true
             }
             elseif (-not $hasServerUri -and $saved) {
@@ -327,7 +357,8 @@ function Connect-WUGServer {
                     $Port = $saved.Port
                     $Protocol = $saved.Protocol
                     $Credential = $saved.Credential
-                    $IgnoreSSLErrors = [switch]$true
+                    $IgnoreSSLErrors = [switch]($saved.IgnoreSSL)
+                    $CertificatePin = $saved.CertificatePin
                     $Username = $Credential.GetNetworkCredential().UserName
                     $Password = $Credential.GetNetworkCredential().Password
                     $_fromVault = $true
@@ -347,7 +378,8 @@ function Connect-WUGServer {
                             $Port = $saved.Port
                             $Protocol = $saved.Protocol
                             $Credential = $saved.Credential
-                            $IgnoreSSLErrors = [switch]$true
+                            $IgnoreSSLErrors = [switch]($saved.IgnoreSSL)
+                            $CertificatePin = $saved.CertificatePin
                             $Username = $Credential.GetNetworkCredential().UserName
                             $Password = $Credential.GetNetworkCredential().Password
                             $_fromVault = $true
@@ -378,9 +410,9 @@ function Connect-WUGServer {
                 if (-not $Credential) { throw "Credentials are required." }
                 $Username = $Credential.GetNetworkCredential().UserName
                 $Password = $Credential.GetNetworkCredential().Password
-                $sslInput = Read-Host -Prompt "    Ignore SSL errors? [Y/N] (default: Y)"
-                if ($sslInput -match '^[Nn]') { $IgnoreSSLErrors = [switch]$false }
-                else { $IgnoreSSLErrors = [switch]$true }
+                $sslInput = Read-Host -Prompt "    Ignore SSL errors? [Y/N] (default: N)"
+                if ($sslInput -match '^[Yy]') { $IgnoreSSLErrors = [switch]$true }
+                else { $IgnoreSSLErrors = [switch]$false }
             }
         }
 
@@ -433,24 +465,34 @@ function Connect-WUGServer {
             }
         }
     
-        # SSL Certificate Validation Handling
-        # WARNING: On PowerShell 5.1, SSL bypass is process-wide and cannot be scoped per-request.
-        # This affects all .NET HTTP connections in this process until Disconnect-WUGServer is called.
-        # On PowerShell Core, request defaults are scoped to this function invocation.
-        if ($IgnoreSSLErrors -and $Protocol -eq "https") {
-            if ($PSVersionTable.PSEdition -eq 'Core') { 
-                if ($null -eq $PSDefaultParameterValues) { $PSDefaultParameterValues = @{} }
-                else { $PSDefaultParameterValues = $PSDefaultParameterValues.Clone() }
-                $PSDefaultParameterValues["Invoke-RestMethod:SkipCertificateCheck"] = $true
-                $PSDefaultParameterValues["Invoke-WebRequest:SkipCertificateCheck"] = $true
-            } else {
-                # Scope SSL bypass to the WUG server hostname only (PS 5.1 limitation: callback is process-wide,
-                # but we check the hostname inside), so other HTTPS connections are still validated.
-                $global:_WUGAllowedSSLHosts = @($serverUri.ToLower())
-                [System.Net.ServicePointManager]::ServerCertificateValidationCallback = Get-DiscoveryHostCertificateCallback -HostName $serverUri
+        # If an explicit switch was not supplied, honor the saved TLS policy for this server.
+        if (-not $PSBoundParameters.ContainsKey('IgnoreSSLErrors') -and $_fromVault -eq $false) {
+            $savedTlsConnection = _GetSavedWUGConnection -Path $vaultFile
+            if ($savedTlsConnection -and $savedTlsConnection.Server -eq $serverUri) {
+                $IgnoreSSLErrors = [switch]($savedTlsConnection.IgnoreSSL)
             }
+        }
+
+        # SSL Certificate Validation Handling
+        if (-not $CertificatePin -and $Protocol -eq "https") {
+            $savedPin = Resolve-WUGCertificatePin -HostName $serverUri -Port $Port -Provider 'WUG' -TrustOnFirstUse:$TrustCertificate -NonInteractive:$false
+            if ($savedPin) { $CertificatePin = $savedPin }
+        }
+        if ($CertificatePin -and $CertificatePin -notmatch '^[0-9a-fA-F]{64}$') {
+            throw "CertificatePin must be exactly 64 hexadecimal characters."
+        }
+
+        if ($CertificatePin -and $Protocol -eq "https") {
+            Set-WUGCertificatePolicy -HostName $serverUri -IgnoreCertificateErrors $false -CertificatePin $CertificatePin
+            Write-Verbose "Using pinned certificate for $serverUri."
+        }
+        elseif ($IgnoreSSLErrors -and $Protocol -eq "https") {
+            Set-WUGCertificatePolicy -HostName $serverUri -IgnoreCertificateErrors $true
             Write-Warning "Ignoring SSL certificate validation errors for $serverUri. Use Disconnect-WUGServer to restore validation."
-        }    
+        }
+        elseif ($Protocol -eq "https") {
+            Set-WUGCertificatePolicy -HostName $serverUri -IgnoreCertificateErrors $false
+        }
     
         # Without this the default 2-connection limit and unpinned TLS drop sends to WUG under load.
         if ([System.Net.ServicePointManager]::SecurityProtocol -notmatch 'Tls12') {
@@ -463,6 +505,7 @@ function Connect-WUGServer {
 
         # Set variables
         $global:IgnoreSSLErrors = $IgnoreSSLErrors
+        $global:WUGCertificatePin = $CertificatePin
         $global:WhatsUpServerBaseURI = "${Protocol}://${serverUri}:${Port}"
         $global:tokenUri = "${global:WhatsUpServerBaseURI}${TokenEndpoint}"
         $global:WUGBearerHeaders = @{"Content-Type" = "application/json" }
@@ -474,7 +517,20 @@ function Connect-WUGServer {
     process {
         # Attempt to connect and retrieve the token
         try {
-            $token = Invoke-RestMethod -Uri $global:tokenUri -Method Post -Headers $global:WUGBearerHeaders -Body $tokenBody
+            $tokenParams = @{
+                Uri = $global:tokenUri
+                Method = 'Post'
+                Headers = $global:WUGBearerHeaders
+                Body = $tokenBody
+            }
+            $certificateParams = Get-WUGCertificateInvocationParameters
+            foreach ($key in $certificateParams.Keys) { $tokenParams[$key] = $certificateParams[$key] }
+            if ($CertificatePin) {
+                $token = Invoke-WUGPinnedHttpRequest -Uri $global:tokenUri -Method POST -Headers $global:WUGBearerHeaders -Body $tokenBody -CertificatePin $CertificatePin
+            }
+            else {
+                $token = Invoke-RestMethod @tokenParams
+            }
             # Check if the token contains all necessary fields
             if (-not $token.token_type -or -not $token.access_token -or -not $token.expires_in) {
                 throw "Token retrieval was successful but did not contain all necessary fields (token_type, access_token, expires_in)."
@@ -510,7 +566,8 @@ function Connect-WUGServer {
             try {
                 _SaveWUGConnection -VaultDir $vaultDir -Path $vaultFile `
                     -Server $serverUri -ConnPort $Port -Proto $Protocol `
-                    -User $Username -Pass $Password
+                    -User $Username -Pass $Password -IgnoreSSL ([bool]$IgnoreSSLErrors) `
+                    -CertificatePin ([string]$CertificatePin)
                 Write-Host "  Connection saved to vault." -ForegroundColor DarkGray
             }
             catch {
@@ -527,8 +584,8 @@ function Connect-WUGServer {
 # SIG # Begin signature block
 # MIImiAYJKoZIhvcNAQcCoIImeTCCJnUCAQExDzANBglghkgBZQMEAgEFADB5Bgor
 # BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCBPPe4vC5p22d06
-# sHR8Iwrn7St1BE4J26TzduNoNZ9AhqCCH5owggWNMIIEdaADAgECAhAOmxiO+dAt
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCANlXhfNLqbADQu
+# sTggjtj68t6fdrmOMKwQkRyC67lJg6CCH5owggWNMIIEdaADAgECAhAOmxiO+dAt
 # 5+/bUOIIQBhaMA0GCSqGSIb3DQEBDAUAMGUxCzAJBgNVBAYTAlVTMRUwEwYDVQQK
 # EwxEaWdpQ2VydCBJbmMxGTAXBgNVBAsTEHd3dy5kaWdpY2VydC5jb20xJDAiBgNV
 # BAMTG0RpZ2lDZXJ0IEFzc3VyZWQgSUQgUm9vdCBDQTAeFw0yMjA4MDEwMDAwMDBa
@@ -701,34 +758,34 @@ function Connect-WUGServer {
 # Z28gTGltaXRlZDErMCkGA1UEAxMiU2VjdGlnbyBQdWJsaWMgQ29kZSBTaWduaW5n
 # IENBIFIzNgIQB5zg5NEUf4XNOXPPdi036zANBglghkgBZQMEAgEFAKCBhDAYBgor
 # BgEEAYI3AgEMMQowCKACgAChAoAAMBkGCSqGSIb3DQEJAzEMBgorBgEEAYI3AgEE
-# MBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCDn
-# oqrFWPnZRCD55pbmqRtUxO+ot3jkQzbM+w9Kj/HdlTANBgkqhkiG9w0BAQEFAASC
-# AgCSXQdkaRTGQZOhDuEFNz96aurFUhsoQOogkhPMXXYlZIY180xwW6KEugvPI0LR
-# DEjCt2Rs9GAOIAjFJGWt+eRNVDk6hjAom0DnXvZEvyHCWoOMMg03PrXaVzOBfJj4
-# ERCHJTsnrSQD+qrh+8WVNvZHbcKj4j4oz9Vijjx5RctfCsK3/hPgKHbL2Y+dlO3T
-# tez4zkoTgCoG5NqBqXYDIZ8TzuAwgtteNh8dUSDxljrE2rmxBi767jfZfxUSc0JE
-# 9H/6oxm5VDW5Wsb3MJOqWZRoNhg1oIx7Pa21NRMfwX9uglNL94d1FdecCWuJ+xL8
-# 1qovwFskCEpkHhoOLv0zx+9Wz8CiCJURp2/ad7FA1MVDK1JGEMH5jnncfbN6eARi
-# l8eW39XmP1OOhLhJc4keytW9TG5XIVGA7A6BalHumvtrHyqX4IwArZKuFHYbh774
-# 1LI22Gqys08l2D7nVjCqsEYMWA9LqSLO64mIku7Ld1Ldw7C8vzZnnj6eVWRXe8Ix
-# brY2M/rQJyRHGZA9PfxYwozhvwPTmMQ5Ul33vlnOBJuQhbA2QEZxn+Y4c1ETtC2P
-# BmYA4YU5jFBBf5e+VRnwRVX1amfB1ngEoD91CfzLAeoy/nu375qu/Vii6Y9C8rrp
-# TPi1VDwigVKiBtYmgS4TRWrTWDIoXByRozGB2NW0ERiIgKGCAyYwggMiBgkqhkiG
+# MBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCDg
+# crMfrUkakBj8pGjYu+8VjhZid8X1nxp/a9PLRRNY2DANBgkqhkiG9w0BAQEFAASC
+# AgDLLFCVlpnbxgNB151DSud0WuQ4t++e/xNXjrGj2Ysa7Wm/8TZbo2qla/bsmR7y
+# I0J/jtCy7k2s0ZXfYA9JDbg06UH4+JzKwD0ESnpt6DMUMoIdunalOeBv3A+QxARB
+# g0gcg9ELZkshbgr3HDdLmDj7o2nau99cl8/tpfPmS6yMPPkSgf5Akt4QIXtOF7KM
+# s0eFMYUO3m3NZ4huxhmYCANDsy8hbyJYxs/NrtwJOTnwkJ66/OoZVNPIwFzu+MKv
+# qdh86q1UZ8b4unY+AURt+vuX+UsMhb5q67tcQsL+aCwp81mFzzDN8dpWpbyogF0M
+# sy6L+E4RPKceQSZA9A4/PTWWpXTM4xgOHORJwG+pyCTpTTaKc+9NlRAgMBTd8PbO
+# Zzb9a3ctrIx4WiAAuqQxx6Y+tD3BfDbcZMXLZhMPdbLQ3MHt/NL4709sNW7eZpKU
+# hwJbQBo3FN2VqoDYQ2u/LslstTF6o0wArMSd5+useWUdUi0+gsTNOMMtKVL+upst
+# itek58Xe0Tjh3fl52cPOxZQ9E99/kbSs2pXXzS9bm52C1jnG1xX95someRFfKxz+
+# wc3fFOScY2EFcEub70XstQRCOwe1FbzWZKkOIsgOu6dmZCyL54OENBZrC4Y8dAH+
+# 07nJHacc3Z0zmPt7D/ITZms6+0CWJVmGre5XYwaC2b7zxaGCAyYwggMiBgkqhkiG
 # 9w0BCQYxggMTMIIDDwIBATB9MGkxCzAJBgNVBAYTAlVTMRcwFQYDVQQKEw5EaWdp
 # Q2VydCwgSW5jLjFBMD8GA1UEAxM4RGlnaUNlcnQgVHJ1c3RlZCBHNCBUaW1lU3Rh
 # bXBpbmcgUlNBNDA5NiBTSEEyNTYgMjAyNSBDQTECEAhP3DNPfkVO28MPj/mSGDUw
 # DQYJYIZIAWUDBAIBBQCgaTAYBgkqhkiG9w0BCQMxCwYJKoZIhvcNAQcBMBwGCSqG
-# SIb3DQEJBTEPFw0yNjEyMTQwMjQyMTJaMC8GCSqGSIb3DQEJBDEiBCDj1QQFFE7O
-# SOO3zSqcYGu0LrAuqgzHwLIj+P3GIyH5UjANBgkqhkiG9w0BAQEFAASCAgCopmpY
-# nCy1ibX788BykTDY35q5ypf3DL+oMrqwxY73alAXb/63eIlZuNUxElbf+DkpmJdD
-# v4/luGVhBq4L1reYSBUH+pt72eqGJTufn+rxwTT6dixgzx4uw2ubsYlThw4zKfB7
-# ie06e1w3qzORXXDO9deSFuJWGK+4czg8MDVKfsFGF0lAk7y16EgdL3DFc2t7PqpZ
-# XX/ATTUAlm+o65wQxoBXjPERs3dl7ZkGWTlx+GxSg/wDjOgeRqrU6duEjIuzWCZI
-# Y5KE+owfZV2cTgtkYapsuNH38dKySlRZrUGBSYhvakDJ69Own0LY/0AUO/zdPOap
-# koyjRfw9F+BmwxRRDXCnB6dSRwqGQL7pUEC8CEktxYEBP0Jl59DtRqg/iAD9rVNh
-# 0LBOg9DpTn75o5BWDIDxwrTYS66vqlcOjRcvyje4MaqKzZLUgnNWDOapy+8LYDuT
-# vUj/NNJXzil89qGfhO/xMWub6i8MgunrzTZPrQrl0K1EvUohpYxBDBskPwrjkATh
-# Ni/iRIHTjRtcmuUqtAuEb0uEXm81Qd3w0+po9HDOuHLxDvZJhbNxLaA8JQHCdGp0
-# URVv4q3F/+SJ/807AETE6otvwizocBmWFazfWKYFfqbMrz7oBJOEoLSdLV+2XCp8
-# yXAuWfZif1I15PjgvYXANBub+mGYP1bzeCj9rA==
+# SIb3DQEJBTEPFw0yNjEyMjIxNDQxNDlaMC8GCSqGSIb3DQEJBDEiBCATpDhKevtY
+# OFt0GBa+vIOGbC5bnzDm/gph7f5Ob83hajANBgkqhkiG9w0BAQEFAASCAgA+G0ma
+# vWcrwWeNQ4NCwPR1C4RgmI6190T7WV6y5wEqJ+NuwFf2kYVbFdNmHRwA8mEmuEgO
+# DUQ93qLfogAnGSR/MnZRlLraDODKqD52aVyHCq7IAO288EohB2dfMi+xgjywfrtT
+# WHxuzX46AjqY3ApNNt0zXi9WfEUwUHXnbC1DZxGDor25Op9pFOsJeJsDHkurYBe6
+# x0NkaDUo22wIDcXv6bexDnn/sgP55y3cmwcwKpCYufdrozfzrcEKY5EvE33UTmhc
+# P3EIdHhCw22d4BfGp7fMlg8ckkXXqADhCw2xGYGUpyalLo+nmyry26xASCachbxH
+# +49OlAXpKtLfObg0rYs6961Mzyj9TkczmA3ZhN7mqJQ1L7iHRgPabwbJpxasWR+3
+# hbP3F9ELeZ39uca1LBBQxAE3p7FAJsHR2MiuNwBaUagxGmnDDMIuo3X8dwv7gVtb
+# +wkaN7Kjlnh+3+XdxScZ1HSbtjb2yCmulKuqKQMBNr1ayk7nYSil3MGnY4C86s79
+# N8n7gHe9cQXk4saNHqeiMvk6Ohjliwh0GbcdarMFgiuaweTwpjhBusgQJUQhAjB6
+# 9CxNbADIVKiL48UshB62Nsxg4XStWHGB3U203SxFROmS2hTBDwwZdLnB8OUvU6DO
+# 7XHn3OrE5faCI9b5cy4/gL+TqcSFqrx8ORcPEw==
 # SIG # End signature block

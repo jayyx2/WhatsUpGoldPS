@@ -43,11 +43,352 @@ function Get-DiscoveryHostCertificateCallback {
     return [WugDiscoveryCertificateValidation]::CreateHostCallback($HostName)
 }
 
+function Set-WUGCertificatePolicy {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)][string]$HostName,
+        [Parameter(Mandatory = $true)][bool]$IgnoreCertificateErrors,
+        [AllowEmptyString()]
+        [ValidatePattern('^[0-9a-fA-F]{64}$')][string]$CertificatePin
+    )
+
+    if ($null -eq $global:_WUGTlsPolicy) {
+        $global:_WUGTlsPolicy = @{
+            IgnoreCertificateErrors = $false
+            HostName                = $null
+            PreviousCallback        = $null
+            CallbackCaptured        = $false
+        }
+    }
+
+    $policy = $global:_WUGTlsPolicy
+    if (-not $policy.CallbackCaptured -and $PSVersionTable.PSEdition -ne 'Core') {
+        $policy.PreviousCallback = [System.Net.ServicePointManager]::ServerCertificateValidationCallback
+        $policy.CallbackCaptured = $true
+    }
+
+    $policy.IgnoreCertificateErrors = $IgnoreCertificateErrors
+    $policy.CertificatePin = $CertificatePin
+    $policy.HostName = $HostName.ToLowerInvariant()
+    $global:_WUGTlsPolicy = $policy
+
+    if ($CertificatePin -and $PSVersionTable.PSEdition -ne 'Core') {
+        [System.Net.ServicePointManager]::ServerCertificateValidationCallback =
+            Get-WUGCertificatePinCallback -HostName $HostName -Sha256 $CertificatePin
+    }
+    elseif ($IgnoreCertificateErrors -and $PSVersionTable.PSEdition -ne 'Core') {
+        $global:_WUGAllowedSSLHosts = @($policy.HostName)
+        [System.Net.ServicePointManager]::ServerCertificateValidationCallback =
+            Get-DiscoveryHostCertificateCallback -HostName $HostName
+    }
+    elseif ($PSVersionTable.PSEdition -ne 'Core') {
+        Restore-WUGCertificatePolicy
+    }
+}
+
+function Restore-WUGCertificatePolicy {
+    [CmdletBinding()]
+    param()
+
+    if ($PSVersionTable.PSEdition -eq 'Core') {
+        $global:_WUGTlsPolicy = $null
+        $global:_WUGAllowedSSLHosts = $null
+        return
+    }
+
+    $policy = $global:_WUGTlsPolicy
+    if ($policy -and $policy.CallbackCaptured) {
+        [System.Net.ServicePointManager]::ServerCertificateValidationCallback = $policy.PreviousCallback
+    }
+    else {
+        [System.Net.ServicePointManager]::ServerCertificateValidationCallback = $null
+    }
+
+    $global:_WUGTlsPolicy = $null
+    $global:_WUGAllowedSSLHosts = $null
+}
+
+function Get-WUGCertificateInvocationParameters {
+    [CmdletBinding()]
+    param()
+
+    $parameters = @{}
+    if ($PSVersionTable.PSEdition -eq 'Core' -and
+        $global:_WUGTlsPolicy -and
+        $global:_WUGTlsPolicy.IgnoreCertificateErrors) {
+        $parameters['SkipCertificateCheck'] = $true
+    }
+    return $parameters
+}
+
+function Get-WUGCertificatePinCallback {
+    param(
+        [Parameter(Mandatory = $true)][string]$HostName,
+        [Parameter(Mandatory = $true)][ValidatePattern('^[0-9a-fA-F]{64}$')][string]$Sha256
+    )
+    if (-not ([System.Management.Automation.PSTypeName]'WugCertificatePinValidator').Type) {
+        Add-Type -TypeDefinition @'
+using System;
+using System.Net;
+using System.Net.Security;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
+public static class WugCertificatePinValidator {
+    public static RemoteCertificateValidationCallback Create(string expectedHost, string expectedSha256) {
+        return delegate(object sender, X509Certificate certificate, X509Chain chain, SslPolicyErrors errors) {
+            if (certificate == null || (errors & (SslPolicyErrors.RemoteCertificateNameMismatch | SslPolicyErrors.RemoteCertificateNotAvailable)) != 0) return false;
+            HttpWebRequest request = sender as HttpWebRequest;
+            if (request != null && !String.Equals(request.RequestUri.Host, expectedHost, StringComparison.OrdinalIgnoreCase)) return false;
+            using (var leaf = new X509Certificate2(certificate)) {
+                if (DateTime.UtcNow < leaf.NotBefore.ToUniversalTime() || DateTime.UtcNow > leaf.NotAfter.ToUniversalTime()) return false;
+                if (chain != null) foreach (var status in chain.ChainStatus)
+                    if ((status.Status & X509ChainStatusFlags.Revoked) != 0) return false;
+                using (var sha = SHA256.Create()) {
+                    string actual = BitConverter.ToString(sha.ComputeHash(leaf.RawData)).Replace("-", "");
+                    return String.Equals(actual, expectedSha256, StringComparison.OrdinalIgnoreCase);
+                }
+            }
+        };
+    }
+}
+'@
+    }
+    return [WugCertificatePinValidator]::Create($HostName, $Sha256)
+}
+
+function Invoke-WUGPinnedHttpRequest {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)][string]$Uri,
+        [ValidateSet('GET','HEAD','POST','PUT','DELETE','PATCH','OPTIONS')][string]$Method = 'GET',
+        [hashtable]$Headers,
+        [string]$Body,
+        [Parameter(Mandatory = $true)][ValidatePattern('^[0-9a-fA-F]{64}$')][string]$CertificatePin
+    )
+    $uriObject = [Uri]$Uri
+    if ($uriObject.Scheme -ine 'https') { throw 'Certificate pinning requires HTTPS.' }
+
+    $request = [Net.HttpWebRequest]::Create($uriObject)
+    $request.Method = $Method
+    $request.Timeout = 30000
+    $request.ReadWriteTimeout = 30000
+    $request.AllowAutoRedirect = $true
+    $request.KeepAlive = $true
+    $request.ConnectionGroupName = [guid]::NewGuid().ToString()
+    $request.ServerCertificateValidationCallback = Get-WUGCertificatePinCallback -HostName $uriObject.Host -Sha256 $CertificatePin
+    if ($Headers) {
+        foreach ($key in $Headers.Keys) {
+            if ($key -ieq 'Content-Type') { $request.ContentType = [string]$Headers[$key] }
+            elseif ($key -ieq 'Accept') { $request.Accept = [string]$Headers[$key] }
+            elseif ($key -ieq 'Authorization') { $request.Headers[[Net.HttpRequestHeader]::Authorization] = [string]$Headers[$key] }
+            else { $request.Headers[$key] = [string]$Headers[$key] }
+        }
+    }
+
+    $requestStream = $null
+    $response = $null
+    $reader = $null
+    try {
+        if (-not [string]::IsNullOrEmpty($Body)) {
+            $bodyBytes = [Text.Encoding]::UTF8.GetBytes($Body)
+            $request.ContentLength = $bodyBytes.Length
+            $requestStream = $request.GetRequestStream()
+            $requestStream.Write($bodyBytes, 0, $bodyBytes.Length)
+            $requestStream.Dispose()
+            $requestStream = $null
+        }
+        $response = $request.GetResponse()
+        if ($Method -eq 'HEAD') { return [pscustomobject]@{ StatusCode = [int]$response.StatusCode } }
+        $reader = New-Object IO.StreamReader($response.GetResponseStream(), [Text.Encoding]::UTF8)
+        $text = $reader.ReadToEnd()
+        if ([string]::IsNullOrWhiteSpace($text)) { return $null }
+        return (ConvertFrom-Json -InputObject $text -Depth 100 -ErrorAction Stop)
+    }
+    finally {
+        if ($requestStream) { $requestStream.Dispose() }
+        if ($reader) { $reader.Dispose() }
+        if ($response) { $response.Dispose() }
+    }
+}
+
+function Get-WUGTrustedCertificateDirectory {
+    $root = if ($env:LOCALAPPDATA) { $env:LOCALAPPDATA } elseif ($env:APPDATA) { $env:APPDATA } elseif ($env:ProgramData) { $env:ProgramData } else { [IO.Path]::GetTempPath() }
+    $directory = Join-Path $root 'WhatsUpGoldPS\TrustedCertificates'
+    if (-not (Test-Path -LiteralPath $directory)) {
+        [void](New-Item -ItemType Directory -Path $directory -Force)
+        if ($env:OS -and $env:OS -ieq 'Windows_NT') {
+            try {
+                $acl = New-Object System.Security.AccessControl.DirectorySecurity
+                $acl.SetAccessRuleProtection($true, $false)
+                $currentUser = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+                $acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule(
+                    $currentUser, 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow')))
+                $acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule(
+                    'SYSTEM', 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow')))
+                Set-Acl -LiteralPath $directory -AclObject $acl
+            }
+            catch {
+                Write-Warning "Could not restrict trusted-certificate directory ACL: $_"
+            }
+        }
+    }
+    return $directory
+}
+
+function Get-WUGCertificatePinPath {
+    param(
+        [Parameter(Mandatory = $true)][string]$HostName,
+        [ValidateRange(1, 65535)][int]$Port = 443,
+        [string]$Provider = 'WUG'
+    )
+    $safeHost = ([string]$HostName).ToLowerInvariant() -replace '[^a-z0-9_.:-]', '_'
+    $safeProvider = ([string]$Provider).ToLowerInvariant() -replace '[^a-z0-9_-]', '_'
+    $fileName = "${safeProvider}-${safeHost}-${Port}.certpin.json"
+    Join-Path (Get-WUGTrustedCertificateDirectory) $fileName
+}
+
+function Get-WUGCertificateSha256 {
+    param(
+        [Parameter(Mandatory = $true)][string]$HostName,
+        [ValidateRange(1, 65535)][int]$Port = 443,
+        [ValidateSet('https')][string]$Protocol = 'https',
+        [switch]$AllowInteractive
+    )
+
+    $tcpClient = New-Object Net.Sockets.TcpClient
+    $tcpClient.ReceiveTimeout = 10000
+    $tcpClient.SendTimeout = 10000
+    $tcpClient.Connect($HostName, $Port)
+    $tcpStream = $tcpClient.GetStream()
+    $sslStream = New-Object Net.Security.SslStream($tcpStream, $false,
+        [Net.Security.RemoteCertificateValidationCallback]{ param($sender,$certificate,$chain,$errors) return $true })
+    try {
+        $sslStream.AuthenticateAsClient($HostName)
+        $certificate = New-Object Security.Cryptography.X509Certificates.X509Certificate2($sslStream.RemoteCertificate)
+        $sha = [Security.Cryptography.SHA256]::Create()
+        try {
+            $hash = ([BitConverter]::ToString($sha.ComputeHash($certificate.RawData))).Replace('-', '').ToLowerInvariant()
+            $subject = $certificate.Subject
+            $issuer = $certificate.Issuer
+            $notBefore = $certificate.NotBefore.ToUniversalTime()
+            $notAfter = $certificate.NotAfter.ToUniversalTime()
+        }
+        finally { $sha.Dispose(); $certificate.Dispose() }
+        return [PSCustomObject]@{
+            HostName = $HostName
+            Port = $Port
+            Sha256 = $hash
+            Subject = $subject
+            Issuer = $issuer
+            NotBefore = $notBefore
+            NotAfter = $notAfter
+        }
+    }
+    finally {
+        $sslStream.Dispose()
+        $tcpStream.Dispose()
+        $tcpClient.Dispose()
+    }
+}
+
+function Get-WUGCertificatePin {
+    param(
+        [Parameter(Mandatory = $true)][string]$HostName,
+        [ValidateRange(1, 65535)][int]$Port = 443,
+        [string]$Provider = 'WUG'
+    )
+    $path = Get-WUGCertificatePinPath -HostName $HostName -Port $Port -Provider $Provider
+    if (-not (Test-Path -LiteralPath $path)) { return $null }
+    try {
+        $record = Get-Content -LiteralPath $path -Raw -Encoding UTF8 | ConvertFrom-Json -ErrorAction Stop
+        if ([string]$record.HostName -ine $HostName -or [int]$record.Port -ne $Port -or
+            [string]$record.Sha256 -notmatch '^[0-9a-fA-F]{64}$') { return $null }
+        return $record
+    }
+    catch { return $null }
+}
+
+function Save-WUGCertificatePin {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)][string]$HostName,
+        [ValidateRange(1, 65535)][int]$Port = 443,
+        [Parameter(Mandatory = $true)][ValidatePattern('^[0-9a-fA-F]{64}$')][string]$Sha256,
+        [string]$Provider = 'WUG',
+        [switch]$Force
+    )
+    $path = Get-WUGCertificatePinPath -HostName $HostName -Port $Port -Provider $Provider
+    if ((Test-Path -LiteralPath $path) -and -not $Force) { return Get-WUGCertificatePin -HostName $HostName -Port $Port -Provider $Provider }
+    $record = [ordered]@{
+        SchemaVersion = 1
+        HostName = ([string]$HostName).ToLowerInvariant()
+        Port = $Port
+        Provider = $Provider
+        Sha256 = $Sha256.ToLowerInvariant()
+        TrustedUtc = (Get-Date).ToUniversalTime().ToString('o')
+    }
+    [System.IO.File]::WriteAllText($path, ($record | ConvertTo-Json -Depth 3), [Text.UTF8Encoding]::new($true))
+    return (Get-WUGCertificatePin -HostName $HostName -Port $Port -Provider $Provider)
+}
+
+function Resolve-WUGCertificatePin {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)][string]$HostName,
+        [ValidateRange(1, 65535)][int]$Port = 443,
+        [string]$Provider = 'WUG',
+        [switch]$TrustOnFirstUse,
+        [switch]$NonInteractive,
+        [AllowEmptyString()]
+        [string]$CertificatePin
+    )
+
+    if ($CertificatePin) {
+        if ($CertificatePin -notmatch '^[0-9a-fA-F]{64}$') { throw 'Certificate pin must be exactly 64 hexadecimal characters.' }
+        $record = Save-WUGCertificatePin -HostName $HostName -Port $Port -Sha256 $CertificatePin -Provider $Provider -Force
+        return $record.Sha256
+    }
+
+    $record = Get-WUGCertificatePin -HostName $HostName -Port $Port -Provider $Provider
+    if ($record) { return $record.Sha256 }
+    if (-not $TrustOnFirstUse) { return $null }
+
+    $observed = Get-WUGCertificateSha256 -HostName $HostName -Port $Port
+    Write-Warning "This is the first trusted certificate connection to ${HostName}:${Port}."
+    Write-Warning "Verify SHA-256 fingerprint: $($observed.Sha256)"
+    if ($NonInteractive) {
+        throw "Certificate trust confirmation is required for ${HostName}:${Port}. Re-run interactively or supply -CertificatePin."
+    }
+
+    $answer = Read-Host -Prompt "Trust this certificate and save it in the WhatsUpGoldPS vault? [y/N]"
+    if ($answer -notmatch '^[Yy]') { throw "Certificate trust was not confirmed for ${HostName}:${Port}." }
+    $saved = Save-WUGCertificatePin -HostName $HostName -Port $Port -Sha256 $observed.Sha256 -Provider $Provider
+    return $saved.Sha256
+}
+
+function Remove-WUGCertificatePin {
+    [CmdletBinding(SupportsShouldProcess = $true, ConfirmImpact = 'High')]
+    param(
+        [Parameter(Mandatory = $true)][string]$HostName,
+        [ValidateRange(1, 65535)][int]$Port = 443,
+        [string]$Provider = 'WUG'
+    )
+
+    $path = Get-WUGCertificatePinPath -HostName $HostName -Port $Port -Provider $Provider
+    if (-not (Test-Path -LiteralPath $path)) { return $false }
+
+    $description = "$Provider certificate pin for ${HostName}:${Port}"
+    if (-not $PSCmdlet.ShouldProcess($description, 'Remove')) { return $false }
+
+    Remove-Item -LiteralPath $path -Force -ErrorAction Stop
+    return $true
+}
+
 # SIG # Begin signature block
 # MIImiAYJKoZIhvcNAQcCoIImeTCCJnUCAQExDzANBglghkgBZQMEAgEFADB5Bgor
 # BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCChkm9nyQaeRCdy
-# 0tXeaWeNxTrrpsPg6KndJHqyhCysVKCCH5owggWNMIIEdaADAgECAhAOmxiO+dAt
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCByvthvEleTVWdR
+# ubaldPum/OO6fIzFJdn4aX1vpL+OU6CCH5owggWNMIIEdaADAgECAhAOmxiO+dAt
 # 5+/bUOIIQBhaMA0GCSqGSIb3DQEBDAUAMGUxCzAJBgNVBAYTAlVTMRUwEwYDVQQK
 # EwxEaWdpQ2VydCBJbmMxGTAXBgNVBAsTEHd3dy5kaWdpY2VydC5jb20xJDAiBgNV
 # BAMTG0RpZ2lDZXJ0IEFzc3VyZWQgSUQgUm9vdCBDQTAeFw0yMjA4MDEwMDAwMDBa
@@ -220,34 +561,34 @@ function Get-DiscoveryHostCertificateCallback {
 # Z28gTGltaXRlZDErMCkGA1UEAxMiU2VjdGlnbyBQdWJsaWMgQ29kZSBTaWduaW5n
 # IENBIFIzNgIQB5zg5NEUf4XNOXPPdi036zANBglghkgBZQMEAgEFAKCBhDAYBgor
 # BgEEAYI3AgEMMQowCKACgAChAoAAMBkGCSqGSIb3DQEJAzEMBgorBgEEAYI3AgEE
-# MBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCAQ
-# 4yesMxZyxklwC4eFv0pakWHlqB47i/WsRlEkLOZ5UjANBgkqhkiG9w0BAQEFAASC
-# AgDOZzS7KZSZkIRkdo1g7M0lP/pR+i7X4qNUlviLZcqyxKXv9cRyLL8yd30KrArO
-# h89MysqcXPkf4NZIctW8k4WcBwrurExtGnq7xzZVZG3QgM/Ri3gOxREKANEieMqH
-# fYf6asMci5EK9MvVp+LdyhZNVx2YDUR+KL8KA/CLWixgAAizrXhjG4laI6R0VT2L
-# q90JUwGaGqxOWgtIMt+wuLWfCmEI1Q32ItoISu+oMnk6ZwDsqK09ZYgX7pQ7WJ4K
-# JPIFCWyAGIghR8ZrhkIbVnXxwGgHFGA6GJZD2AnXW6HIaYnfo7szg06PZ6bHeQnn
-# dl0/IfYvvj5kcXuhpVqRicVxrVbI2g2qYs1MrH5fKbwEeK73nPQmR6MrkPuo5Hv3
-# pUK4H54sklycsyPg1FCV/RvX9ql2KwabHRdoFJeIJUs7RDV1T/oDG2BaEFTVk4EH
-# /OqCDgYawgVYEHDlxuWXPLbZkVKxkODPErkdIXjw6p4aRd+kCReQXOVlBboh+Qhb
-# kFB1GB6FaxsHjYR9uOBEo3u2zSikDC9KxjF9qPnaYYyJXO2lqooi5Ed4iKSCxOMR
-# 0TzgQv1PGE1HGmHjmgpxpNWpfJ6lVn4cG7zq9VjZIuMk18iFZ5GgheCmaxGvgWy6
-# NIEFlPPQ8BA9e8USwMKelcvjbeKzHOpS5PtQPZmRiwlQcKGCAyYwggMiBgkqhkiG
+# MBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCC2
+# tqia8M3Tt29K2TcKH4/yRX83eyDfzvr5ir32GDquSDANBgkqhkiG9w0BAQEFAASC
+# AgDVzcgrAT72/oQG+Pxm93JnD3cJahIRo3urMmCdzIO31euPXb7ZVVhxjc7vto8m
+# MNHudYkD5hwTKT6PpxCsA40N8B8l99heVQkp+POx1nksyVz+sTi0BkLjW9OyF+w3
+# hZMPPcz0oSbtaaDDVQYHNmDYqQx1TF81YOu5iHP9i34jm+E7ARykulr3W7Bxm6bL
+# DXAgo7VWXbixIpTw0I+SOUg/WumLBl7Vo9qMKyuyP1/EHqccP35jN1rXmsxAZ41f
+# O3dPIdefFj7tHdn0cPloZV3O2X+77FAWdgDE8M0KgnYyhMIAQv6MpPbJ7nPNfb6U
+# 34C5iCL2p7NX/k9TQFttKvWTOjQm5CpFIsPNClBHl695VH/U2UbSxCcUvpJuIwHY
+# YbuxgtcaHQHofbwvZL8QeYMJLC9BkrL9mJ9GB1pLZA+Lj3tjiP2rN3HqbrPkhuDP
+# Fvc2EZYmfnzY7TCvSlFgVgrTk45pxZXJQzaMy6HrHIbS601sjPxdRKahhRw1qOll
+# 88Itg1nAv82B9aRczi/XOiAsS2NzrETI/1EKP0s0yiYQzwnCej16jvwqYsQx638E
+# 9Vr/oDpRn22Q4Kn0jpm7L9ZNG0/+1V3EUkdM1F0SEDN2oylvzoNDW1Qfl9gj6Xl3
+# WWdaZaeCy5PMXPRZMixvmEck13IqQGASBoJjvUY8GnvC3KGCAyYwggMiBgkqhkiG
 # 9w0BCQYxggMTMIIDDwIBATB9MGkxCzAJBgNVBAYTAlVTMRcwFQYDVQQKEw5EaWdp
 # Q2VydCwgSW5jLjFBMD8GA1UEAxM4RGlnaUNlcnQgVHJ1c3RlZCBHNCBUaW1lU3Rh
 # bXBpbmcgUlNBNDA5NiBTSEEyNTYgMjAyNSBDQTECEAhP3DNPfkVO28MPj/mSGDUw
 # DQYJYIZIAWUDBAIBBQCgaTAYBgkqhkiG9w0BCQMxCwYJKoZIhvcNAQcBMBwGCSqG
-# SIb3DQEJBTEPFw0yNjEyMTQwMjQzMTlaMC8GCSqGSIb3DQEJBDEiBCDX08ChS82L
-# ksZEQN7Di5rHzyb9zK2iWq+u0F8HAkN3djANBgkqhkiG9w0BAQEFAASCAgB2GVLo
-# eiAJKj8Kf4B3jVR+IU2FG3kbaQHfq+VSulVBaJULE5SdYkP7CVNODkf3ggZukxGN
-# 5ZceCjxsl3gEYoXZvF0S5aGQevRWoXwyzTMgVgAeT/t/cd9z5P41NXDwuqmtufjR
-# /pxRTjokM4qsEig8anI4K32DgDRZNfIvi24pRoVDj3pmCwtRm9t52fCJjoUOnM/a
-# ikaJBtz6nvWwgDHRS6YBQO7S9yAgwEtR7m57vuOHd4Ye9XxZ97N6hVA805tqo5zE
-# 7OPY89+8PSwf/XnfHZ+OhKfINV9x5QJ8xO3rSOmhoDOQR7i02wgJlsyXMFMqtUkT
-# dJw0xNH0EyLko9ywEkukZUIjXF3dpJFxSjX/I3Z/glLoU54VnjO5q+xrjld+4yE6
-# p/cpPvDGXwuDInitPMCppgxMYxPsw2xNxMMT/mH8HicdzjcrR8z6lJuExEWUFHBA
-# 4EuKrfbpixNcjXXUFP13Ke2ynYRsTHG/G2v9DecmmA+tJ6CI7dV3q0QWF68oJAw4
-# rTtvOAAa0rtXKcYhiEPBvZEEVB3DwNHa0LEL4ZNzDpenR0kzGETwDyeM7bKEkpa5
-# PWIRyfPiXn9tw1WmhhBFvLPIJYzWrE+/Tt0aOmtm9dHiMlZFsLy69gnjkkRlJr3/
-# Qi2K4w+XxurCswsI0l2ElVI7KkHo/xHMqC2jLQ==
+# SIb3DQEJBTEPFw0yNjEyMjIxNTE2MzRaMC8GCSqGSIb3DQEJBDEiBCB8TUFj0xkn
+# 0hTrImGfCf7nIMlrsiv/oHi1IM530doIGjANBgkqhkiG9w0BAQEFAASCAgAyEkVP
+# va7rDvmAo3NdiF8HGfPTAvBoT8cOPPie3KBTISD6PG61Y3Cn9Nh9OURIiraaSTR1
+# L/P4eyqG8oQnHfQfO+xBTOJuUZCRD5K1vpwN/UCpI3lKJb6InRFcYhOCZyyZ1FdZ
+# rOLlSkkPhO4rQQ5aRwftQe/xn0P+hl+BwpXPI/ZsBHYCR84jopoJZIoY3eOvH3cr
+# Qty54eVXnRJBtrFF5sxyK9falZyzvs+htaTeDb39gJFCMvF/buwKXK7PFhmEyDzE
+# +CU5r/a+pok1dncPAtEdw6H4goKIN3h/MzOFyjTU7c/WVYxiG5f0jWrbrZowFVgn
+# ztlGpZaFn0n4czUduglU73ON+z6d0QkdIkMRl108CkQTAG5/18hpPbojsVrnOAI7
+# 2GUGQozSX9+vlskj7omcYdEtMzWmiLm+RdhntdNuc2BScVyHzdse0lStpCe9ailr
+# UKii85UPi6UoR7P6dHeWS5GP1j5F+y3UVYvTV7zWWDEsK+2/0KMyxd7xGpsNq6e3
+# jajPGqycikZmUWlreL6yz/babkQ3ZuU8QokxVW/gIVzdKzR2jFp2+pMkhKf006fO
+# uVw2NkQfhZio+opa1oGLN+zfsedJcazBN5mqKIhBgU2djWvGlyvB5F8TPLxELkFe
+# PGYTqG5DI6t+kLzZLRxghOEpr+R/iAQQApUt1A==
 # SIG # End signature block

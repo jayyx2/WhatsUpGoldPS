@@ -47,7 +47,7 @@ and improve connection security and core API reliability.
 - Windows PowerShell 5.1 or later.
 - WhatsUp Gold REST API access; individual discovery workflows may require
   provider-specific credentials, permissions, or network access.
-- Bundled SharpSnmpLib 12.5.11 requires .NET Framework 4.7.1 or later on
+- Bundled SharpSnmpLib 12.5.12 requires .NET Framework 4.7.1 or later on
   Windows PowerShell; bundled SSH.NET 2026.0.1 requires 4.6.2 or later.
   SSH.NET no longer supports DSA keys and removes some legacy algorithms;
   older SSH endpoints may need updated keys or configuration.
@@ -77,9 +77,13 @@ match, but exited zero despite the error.
 The standalone SYSTEM scheduled-task test reported **8 passes, 1 failure, and
 1 skip**. Its log check flagged `Devices failed: 0` despite successful discovery
 and dashboard generation, and its process exited zero despite the reported
-failure. The task was removed. These results do not establish complete provider
-or write-path coverage. The complete GitHub Actions workflow was not run in
-this E2E session.
+failure. The task was removed. The test harness has since been corrected to
+recognize the zero count and propagate failures. A 2026-12-29 SYSTEM rerun
+reported **9 passes, 0 failures, and 1 skip** (vault setup was skipped in favor
+of the existing vault); discovery and dashboard generation succeeded and the
+task was removed. These results do not establish complete provider or
+write-path coverage. The complete GitHub Actions workflow was not run in this
+E2E session.
 
 ## Upgrade
 

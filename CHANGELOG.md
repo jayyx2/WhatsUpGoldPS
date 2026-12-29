@@ -1,13 +1,11 @@
 ﻿# WhatsUpGoldPS Release History
-## 0.1.23 - 2026-12-11
+## 0.1.23 - Unreleased
 
-### Discovery helper modernization - session summary
+Changes since the published v0.1.22 release include discovery and scheduling
+improvements, inventory and interface reporting, experimental migration tools,
+connection security, and API and test-harness fixes.
 
-This session extends the 0.1.22 discovery framework into more consistent
-dashboard, vault, scheduling, and opt-in WUG provisioning workflows. It includes
-the earlier discovery reporting/provisioning and wizard/scheduling commits,
-plus the final cloud, Proxmox, and shared SNMP improvements documented below.
-The other 0.1.23 changes remain listed in the existing release notes.
+### Discovery helper modernization
 
 * **Dashboards and reporting** -- Fixed dashboard publication paths; expanded the multi-provider runner to use native setup dashboards and redacted plans rather than placeholder targets. Reporting does not publish dashboards to a local WUG installation by default. Added explicit account, tenant, project, host, and region selection where needed.
 * **Shared WUG synchronization** -- Reused library, credential, device-matching, assignment, inventory, and group helpers instead of repeating provider-specific lookup/create loops. New and existing devices are separated before creation; paginated pre-checks prevent duplicate assignments, unchanged inventory is preserved, and failed reads stop rather than pretending resources are absent.
@@ -20,6 +18,9 @@ The other 0.1.23 changes remain listed in the existing release notes.
 * **Regression coverage and release hygiene** -- Expanded offline provider, vault, scheduler, dashboard, identity, provisioning, and failure-path tests. Preserved UTF-8 BOM/CRLF compatibility and refreshed timestamped Authenticode signatures on all changed PowerShell files.
 
 ### Fixed
+* **Device attribute requests and geolocation** -- Attribute creation and updates now send an explicit zero-length body for the query-parameter API endpoints, avoiding HTTP 411 from servers that require `Content-Length: 0`. The API helper and pinned HTTPS transport preserve explicit empty bodies while keeping an omitted or null body absent.
+* **Master E2E results and failure status** -- The read-only module suite can return result objects to the master runner without changing its default standalone display. Missing scripts, empty results, and suite exceptions are reported as failures; single-result counts work on PowerShell 5.1, and an overall failure raises a terminating error after the report is written.
+* **Discovery pre-checks and UniFi retries** -- Failed monitor-library pre-checks stop affected discovery pushes instead of being treated as missing entries. UniFi discovery handles rate limiting with bounded retries, including pinned-request failures and `Retry-After` responses.
 * **Discovery credential/export failures** -- Azure credential tests use uniquely named temporary credentials, selected-vault connections, and verified cleanup; their create/read/delete lifecycle was tested against WUG. Cisco WLC exports bind inventory to the controller, require ownership markers, validate monitor definitions and assignment readback, and reject failures rather than silently succeeding. Both actions are schedulable with explicit approval; WLC provisioning remains unverified against live controller inventory. Device-template and active-monitor creation no longer retry transient or network failures automatically.
 * **LoadMaster SubVS discovery** -- Distinguish SubVS entries returned alongside parent services and account for SubVS entries in parent server counts. An isolated disabled service and its real server verified discovery and device planning against a live LoadMaster; the fixture was removed afterward.
 * **Network-neighbor SNMP loading** -- BGP, EIGRP, CDP and LLDP helpers load the complete SNMP module instead of isolated functions with missing private dependencies. Shared SNMPv2 and v3 profiles authenticated to live devices. A live switch returned four LLDP neighbors whose names and ports matched raw SNMP data; discovery also generated the expected table monitor. WLC and CUCM profile resolution was checked without live controller or CUCM discovery.
@@ -101,6 +102,8 @@ The other 0.1.23 changes remain listed in the existing release notes.
 * **Silent discovery lookup failures** -- Empty `catch` blocks around monitor, device, and credential lookups in the AWS, Azure, Bigleaf, Docker, GCP, LoadMaster, Nutanix, NvidiaSmi, OCI, and Proxmox discovery scripts now report the failure. Previously a failed lookup was indistinguishable from "not found", so the script could create a duplicate or silently skip assigning monitors.
 
 ### Added
+* **WUG certificate trust and connection status** -- `Test-WUGCertificatePin`, `Get-WUGTrustedCertificate`, and `Remove-WUGTrustedCertificate` inspect and manage scoped HTTPS leaf-certificate pins. `Connect-WUGServer` supports explicit pinning or interactive trust enrollment; `Get-WUGConnectionStatus` reports a secret-free connection snapshot.
+* **SNMP inventory and history** -- Added monitored-device SNMP system and ENTITY-MIB collection, hardware/firmware and explicitly classified OT reports, CSV/JSON exports, snapshots, comparisons, and a scheduled-run entry point. Optional custom-attribute synchronization supports preview and read-back verification. Native WUG inventory fields are not written; the scheduled-run entry point does not register a Windows task.
 * **Read-only UniFi end-to-end tests** -- Exercise live Network and optional Protect discovery, monitor endpoints and numeric values, redacted exports, and dashboard generation without WUG writes.
 * **UniFi Protect discovery** -- Opt-in Protect inventory and controller-assigned device health monitor plans use the existing Network key or a separately vaulted Protect key. Live WUG validation covered device assignments and active polling; performance sample collection has not yet been verified.
 * **Linux command validation and reusable monitors** -- `Setup-Linux-Discovery.ps1 -Action Validate` runs the exact planned commands over SSH without changing WUG. Pushes validate with password authentication before provisioning; valid unhealthy health responses remain eligible to alert, while failed/empty/malformed commands are excluded. Performance monitors are shared by command or mount point rather than hostname. Existing shared health commands are refreshed after validation, Linux OS classification fills only unset roles, and legacy host-named monitors are left untouched for manual review.
@@ -126,14 +129,36 @@ The other 0.1.23 changes remain listed in the existing release notes.
 * **Additional discovery wizard providers** -- Added UniFi Network Controller, TLS certificate, configuration-drift, and network-neighbor discovery to the provider workflow, alongside the Linux monitoring integration. Provider-specific requirements and limits are documented in the discovery guide.
 
 ### Changed
+* **Bundled SNMP and SSH dependencies** -- Updated bundled SharpSnmpLib to 12.5.11 and SSH.NET to 2026.0.1; the modules load bundled assemblies without runtime downloads. Windows PowerShell requires .NET Framework 4.7.1 or later for bundled SNMP and 4.6.2 or later for bundled SSH. SSH.NET no longer supports DSA keys and removes some legacy algorithms; older endpoints may need updated keys or configuration.
+* **Automated checks and safe module tests** -- Added Windows PowerShell 5.1 parsing, UTF-8 BOM, export and Authenticode checks, plus offline connection, vault, push-guard, retry and bundled-dependency tests in GitHub Actions. Core module E2E tests are read-only by default; `-AllowWrites` is opt-in and intended only for a disposable server.
 * **Per-provider device groups** -- Microsoft Failover Cluster and Proxmox discovery now place the devices they manage into a root-level static group named after the provider (`MSCluster-WhatsUpGoldPS`, `Proxmox-WhatsUpGoldPS`) through the shared `Sync-WUGDiscoveryDeviceGroup` helper. Membership is additive and idempotent, so existing group contents are preserved. Only the cluster script issues a rescan; the Proxmox script places devices in the group without queuing one, so existing monitoring is untouched.
 * **Transient API retries** -- `Get-WUGAPIResponse` now retries dropped connections and HTTP 408/429/500/502/503/504 responses using exponential backoff (2, 4, 8 seconds, capped at 30). Controlled by the new `-MaxRetries` parameter (default 3; set 0 to disable). Previously only HTTP 401 was retried.
 * **TLS and connection tuning for the WhatsUp Gold API** -- `Connect-WUGServer` now enables TLS 1.2, raises `DefaultConnectionLimit` to 64, and disables `Expect100Continue`, matching the settings the provider helpers already applied. The core API path was previously the least-hardened HTTP client in the module.
 * **MSCluster group-based rescan** -- Cluster devices are added to a root-level `MSCluster-WhatsUpGoldPS` static group and refreshed with a single group call instead of one refresh request per device. Falls back to per-device refresh if the group cannot be prepared.
 
-### Session validation and remaining limits
+### Validation and remaining limits
 
-The final Windows PowerShell 5.1 offline runs passed:
+On 2026-12-28, the Windows PowerShell 5.1 master E2E run reported 180 passed,
+0 failed, and 15 skipped: module cmdlets 7/7, credential API 21/21, discovery
+framework 99/99, discovery providers 13 passed and 15 skipped, and geolocation
+40/40. Skipped provider checks lacked their configured targets or prerequisites.
+An isolated failure probe confirmed that the master runner reports one failed
+result and exits nonzero. Core module write-mode tests were not run.
+
+Separate live tests reported UniFi Network 5/5 and Cloud Cost 8 passed, 2
+skipped (Azure Reservations permission and unavailable OCI modules). The Cisco
+WLC standalone test reported 2 passes and 2 failures: SNMP timed out and its
+expected discovery script path does not exist. The approved single-AP test
+stopped before device changes because its hard-coded monitor lookup found no
+match; it exited zero despite the error. The standalone SYSTEM scheduled-task
+test reported 8 passes, 1 failure, and 1 skip: its log check matched
+`Devices failed: 0` as an error even though discovery completed and the
+dashboard was generated; it also returned process exit zero. The test task was
+removed. These are test/environment limitations, not evidence that every
+provider or write path passed. The full GitHub Actions workflow was not run as
+part of this E2E session.
+
+Earlier Windows PowerShell 5.1 offline runs passed:
 
 ```powershell
 & "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File '.\helpers\test\Invoke-WUGDiscoveryIntegrationTest.ps1'

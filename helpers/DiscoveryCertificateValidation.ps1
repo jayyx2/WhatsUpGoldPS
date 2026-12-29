@@ -164,7 +164,7 @@ function Invoke-WUGPinnedHttpRequest {
         [Parameter(Mandatory = $true)][string]$Uri,
         [ValidateSet('GET','HEAD','POST','PUT','DELETE','PATCH','OPTIONS')][string]$Method = 'GET',
         [hashtable]$Headers,
-        [string]$Body,
+        [AllowEmptyString()][string]$Body,
         [Parameter(Mandatory = $true)][ValidatePattern('^[0-9a-fA-F]{64}$')][string]$CertificatePin,
         [switch]$AllowCertificateNameMismatch
     )
@@ -191,12 +191,15 @@ function Invoke-WUGPinnedHttpRequest {
     $requestStream = $null
     $response = $null
     $reader = $null
+    $bodyWasProvided = $PSBoundParameters.ContainsKey('Body') -and $null -ne $Body
     try {
-        if (-not [string]::IsNullOrEmpty($Body)) {
-            $bodyBytes = [Text.Encoding]::UTF8.GetBytes($Body)
+        if ($bodyWasProvided) {
+            $bodyBytes = [Text.Encoding]::UTF8.GetBytes([string]$Body)
             $request.ContentLength = $bodyBytes.Length
             $requestStream = $request.GetRequestStream()
-            $requestStream.Write($bodyBytes, 0, $bodyBytes.Length)
+            if ($bodyBytes.Length -gt 0) {
+                $requestStream.Write($bodyBytes, 0, $bodyBytes.Length)
+            }
             $requestStream.Dispose()
             $requestStream = $null
         }
@@ -392,8 +395,8 @@ function Remove-WUGCertificatePin {
 # SIG # Begin signature block
 # MIImiAYJKoZIhvcNAQcCoIImeTCCJnUCAQExDzANBglghkgBZQMEAgEFADB5Bgor
 # BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCDIXXMHYbFQ17ep
-# YRxoB7cySyQTHkMiQqMA8MKWCGmV0qCCH5owggWNMIIEdaADAgECAhAOmxiO+dAt
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCCIqenG15ZMcBGB
+# C1EkE/71IYRWgYznYNSCpothwF3US6CCH5owggWNMIIEdaADAgECAhAOmxiO+dAt
 # 5+/bUOIIQBhaMA0GCSqGSIb3DQEBDAUAMGUxCzAJBgNVBAYTAlVTMRUwEwYDVQQK
 # EwxEaWdpQ2VydCBJbmMxGTAXBgNVBAsTEHd3dy5kaWdpY2VydC5jb20xJDAiBgNV
 # BAMTG0RpZ2lDZXJ0IEFzc3VyZWQgSUQgUm9vdCBDQTAeFw0yMjA4MDEwMDAwMDBa
@@ -566,34 +569,34 @@ function Remove-WUGCertificatePin {
 # Z28gTGltaXRlZDErMCkGA1UEAxMiU2VjdGlnbyBQdWJsaWMgQ29kZSBTaWduaW5n
 # IENBIFIzNgIQB5zg5NEUf4XNOXPPdi036zANBglghkgBZQMEAgEFAKCBhDAYBgor
 # BgEEAYI3AgEMMQowCKACgAChAoAAMBkGCSqGSIb3DQEJAzEMBgorBgEEAYI3AgEE
-# MBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCBO
-# nH62vxJyiuN/zHiNG3AhnIFvSJXWtoMBGuowJI4GYjANBgkqhkiG9w0BAQEFAASC
-# AgC9msIRdQ95aPUyLcP826JfT4y1m3YuDAM/eeqqT5FTywQa/Oj6DfZSneQsYEy2
-# pkTMZRiHjbl8AVSfv27kO/Ha0Fun88fU3bSnzbqjX1W+t4GaJG+c39NGrxnQf6Tf
-# UKKe0LC3GkMT9a8eddOGVvtLOEHKGQiDwsngBZlju3trmNqFHjDjK+hza1Y1O00J
-# P+cs/hv3up82hld2gaO+zvJbLLtv+hh6/W4EQWf21FZbC7zRDHg9MlRgG4f0Gb4v
-# rcUdMQxMKB14B77J8vHkdc4BFwZ9p9Duu09Nu12JBWRqKhHxdBJ599xHq1Hfdf7k
-# ZYdZ7AHFZHTtbKIoFLg5KDkvPJ0kiMWecLYOto7ujuJ1TCZGW/HCaQWu3GlfVzN5
-# GR0KTftJCIMcUXEvd45TcNThsiPlwighvv5OUTciuZTFXid9pFEVToMbw/jM0Ig5
-# wXuXM3MdIGcntg4d3vLmAFgBLiEP+PbmNOHGTKGkxWUigH+oSaTYhqA7yIAtLIKk
-# x9GMcI2HtsZhJR2+ytkGpqBWMXhvC3IrrCCyRBkVYiLbvcmyLegq91ubIfHR1/GK
-# eA+ZzihdOe8hT+ej8HgzpdWBcKTVU4kV0an6rHz7A1ItPZp3K3FNrkjT+9irwQHk
-# P7aIKKg976xp4CdUOvASxdxpV12R7XHhPuaZNv2iA5IK1KGCAyYwggMiBgkqhkiG
+# MBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCBY
+# SiYCpU/3MgO6yFZnbNJ+owOLMpbJV98KGDu/C+2OLDANBgkqhkiG9w0BAQEFAASC
+# AgB6KK0+Xr1nrzOGqtdy561PnPZsNdSqWmIfmIYvOnOux8btVmKslRq7cV5PHPRJ
+# 35Bu7137aVnoJTiQZrOXPK6b2LLJ4wf01UKVg3XXFJSdq8Y0utFByWYy1ehJNxSI
+# jdXUC3VV0PP+nRBtpia0pWJwSEU4S5f4fdHi0H6BV3lPXzz8e3WnCeJpcjpa8pRs
+# cRQQmLWazff/cfk/yPP972J1NwgfGepk3tGYJ1XWenVXAmF4pohcwJoB7j8y2dhd
+# ak5sEv8IprmkQtbZUYJhZiC7SXFr10ik4JUPmD1jccZqgvGGuHHOoKVpf4KnR/la
+# smtbcQsW4C54cVYuE5MgTgyazyEVxlGqwIG23JjLa1Vv6Zi1QO90yLd87EGBtFdC
+# lu9okEYS+5Y2YGjyiKfJMGwqKItxBEvG3639gSaa47lwTbi1kblrvADoL3J1pVWb
+# JGC41Mi0foez44PYsd2qWTGKp11JpwofvjNoR5ZaCJYBT4kuSQst3rGnN/D1NJYh
+# TQ+78PewaYyZYA31o4Z9oIh3RmY5A4L4msQfVS1fnKr48HdfaJ1Tqq07na8BcTPs
+# zALgeJ5oNhE93hq97D7WV4fdy8mRQn4kQsuBWccYbu7z0eUQFMzXFI/IDBjObCTl
+# z4wM0XgGG6UKWkK+7pdpiNFJwFpM1rmPed0+397qNELGxKGCAyYwggMiBgkqhkiG
 # 9w0BCQYxggMTMIIDDwIBATB9MGkxCzAJBgNVBAYTAlVTMRcwFQYDVQQKEw5EaWdp
 # Q2VydCwgSW5jLjFBMD8GA1UEAxM4RGlnaUNlcnQgVHJ1c3RlZCBHNCBUaW1lU3Rh
 # bXBpbmcgUlNBNDA5NiBTSEEyNTYgMjAyNSBDQTECEAhP3DNPfkVO28MPj/mSGDUw
 # DQYJYIZIAWUDBAIBBQCgaTAYBgkqhkiG9w0BCQMxCwYJKoZIhvcNAQcBMBwGCSqG
-# SIb3DQEJBTEPFw0yNjEyMjIxNzUzNTNaMC8GCSqGSIb3DQEJBDEiBCBCG2ct107l
-# aVTKKPUD78AY5AXJm+6BaNi+nd2wYaK+xTANBgkqhkiG9w0BAQEFAASCAgA9yLeP
-# QT+RAMsueyh4seHZUx4taZApKJDelCoGbSxKemUzET9JUaSnR08bu7ebm4XgReB4
-# mry4VACD5HkJrXAV58FP4zUmdJMqIvw9SbFAdaDPC3hxSaTxhbOY4T0anZZb0j8j
-# NmL8oDATyLaUcId3CBc48PdFfNnqo3WXPu/zyOfgcGQeEMS1CSMU1QGyA4cIhwfO
-# dVXAxRkhVXk1e+ETdZwL5Czh6pEjaG9L5fYUR8fuV227Ejc0wWiJVjMsIpLET4zE
-# uqT1HM+vYatSO9VZ5PPsNBnIhLx/xwKNeiVAk6NyGE2yob1Nhdg7KujvlvncKr7c
-# c8D7rIKtMwl/jN1BHHA4/35oSfGiWzbYZgykdDTH/h8BloqTYVPJgQLv/uSjd/k6
-# Feq56+b3kVsCnK07P27QKW3mB6wtCHmMq5lFP8G/A44gFJ6qdleBBOZm1R/d4iPJ
-# OslY6eTd9zFvTWbmPQCkqk3dPL0O+R92riBq+0CkzAshCH75fqy7UjHqj9MY4QUA
-# qtws+DPVxD/7njCuhAhTEIToeTydDv1XFVLz5S+haiH1QbKVzq5s++Ht76L9ZKOM
-# hiARR3BD4C4aKwzELEhJIz8kmsdD5QIG7/h8JSx13s9HVgrVR4E7dKLExbP/1OJO
-# ZXaADJRfC6EKFx5jONLVYWf0lLGyhJQwSxIv5A==
+# SIb3DQEJBTEPFw0yNjEyMjgyMDM5MDdaMC8GCSqGSIb3DQEJBDEiBCAWomObq6E2
+# B90QIWOQEBVrgIKEPCm+b1PR8lWjkI8TojANBgkqhkiG9w0BAQEFAASCAgAe9MBc
+# H8ptfb9CIrxGKRlkfq1UipjfY0TNoBKAD7N6NN2uoyuV03aI6Xat+IvQk9njhl/Z
+# BplCM5Mm4dvunylA+D8aOKIJTPtPmwwRhYMCNcHRR/+9IAaqlPvrtk2CtNnINIwz
+# i1yGskXmkkSVmbP7xGW4D7MWnCFMil1OwK7PAz6LkxIw+USlSEuoOxY7ytAB1xN6
+# pUcIor/rL1HwalLLHrp7Pgug35CTfaOdnmnpVpXTuFspi3s22DrsorvLhXqUjHN9
+# JLf1yZAo6BKl85+UOemczskG09Il2kz9K2xr7Sh4SgyyQXA03hAzW7ecyLpvX5Mx
+# ibOvLYguLeaCECST5zOFisz5Zbg76hZpWGWW2Mpx6QUS99c9V0zVdjqm8kpF/KHs
+# Ck3NTSyzmvMOEA9wpk/PqRFLN+A0K4izA0VKXlHhWM5jrEyBmlS34Y9LGvXhvPpj
+# 8Ontv1+iVdQscAzyLpEL9i/yzHy93ZcCV1BK5je40B4xiENW9rwsOs1ewJg8gdL2
+# yKmvxh7mrTBYkVY90mg8YKSTDVPbB49qDsVXWejX5bypBfC8UagKRcvU9etJN1lj
+# 1+agoCrJoWmWfgiG8GL5Hj3RNc5gPLxlUeFE1h63X7GJjxlbI3sxpm+4h2Rjh/LB
+# U/OdHucj35MwwpBUYWKjxGLZpWuqZs8H9wqL0Q==
 # SIG # End signature block

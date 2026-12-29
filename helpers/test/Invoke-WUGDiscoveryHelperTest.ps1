@@ -1422,10 +1422,16 @@ Invoke-Test -Name 'Proxmox guest inventory stays separate from its node inventor
         . (Join-Path $repoRoot 'functions\Get-WUGDeviceAttribute.ps1')
         . (Join-Path $repoRoot 'functions\Set-WUGDeviceAttribute.ps1')
         function Get-WUGAPIResponse {
-            [CmdletBinding()]param($Uri, $Method)
+            [CmdletBinding()]param($Uri, $Method, $Body)
             if ($Method -eq 'PUT') {
                 $script:UpdatedAttributeUri = $Uri
+                $script:UpdatedAttributeBodyIsEmpty = $PSBoundParameters.ContainsKey('Body') -and $null -ne $Body -and $Body.Length -eq 0
                 return [PSCustomObject]@{ data = @{ success = $true } }
+            }
+            if ($Method -eq 'POST') {
+                $script:CreatedAttributeUri = $Uri
+                $script:CreatedAttributeBodyIsEmpty = $PSBoundParameters.ContainsKey('Body') -and $null -ne $Body -and $Body.Length -eq 0
+                return [PSCustomObject]@{ data = @{ attributeId = 333 } }
             }
             if ($Method -ne 'GET') { throw 'Existing attribute must be updated, never created.' }
             if ($Uri -match 'pageId=next') {
@@ -1435,9 +1441,16 @@ Invoke-Test -Name 'Proxmox guest inventory stays separate from its node inventor
             [PSCustomObject]@{ data = @([PSCustomObject]@{ name = 'FirstPage'; value = 'kept'; attributeId = 111 }); paging = @{ nextPageId = 'next' } }
         }
         $script:UpdatedAttributeUri = ''
+        $script:CreatedAttributeUri = ''
+        $script:UpdatedAttributeBodyIsEmpty = $false
+        $script:CreatedAttributeBodyIsEmpty = $false
         $r = Sync-WUGDiscoveryDeviceAttributes -DeviceId 1 -Attributes @{ LaterPage = 'new' }
         Assert-Equal 1 $r.Updated
         Assert-Contains $script:UpdatedAttributeUri '/attributes/222?'
+        Assert-True $script:UpdatedAttributeBodyIsEmpty 'Attribute update must send an explicit empty request body.'
+        Set-WUGDeviceAttribute -DeviceId 1 -Name 'NewAttribute' -Value 'new' -Confirm:$false
+        Assert-Contains $script:CreatedAttributeUri '/attributes/-?'
+        Assert-True $script:CreatedAttributeBodyIsEmpty 'Attribute create must send an explicit empty request body.'
     }
 
     Invoke-Test -Name 'OS discovery fills unset roles without replacing operator classifications' -Group 'Sync' -Test {
@@ -1565,8 +1578,8 @@ else {
 # SIG # Begin signature block
 # MIImiAYJKoZIhvcNAQcCoIImeTCCJnUCAQExDzANBglghkgBZQMEAgEFADB5Bgor
 # BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCDe6nUWE67VB+Za
-# blCrz/zZGs26i1WKFsoVtcmF0q3zfqCCH5owggWNMIIEdaADAgECAhAOmxiO+dAt
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCCNtNu5a0IDNZi8
+# szwvgNnIlVNYSylUFOgvwx0JzWL70KCCH5owggWNMIIEdaADAgECAhAOmxiO+dAt
 # 5+/bUOIIQBhaMA0GCSqGSIb3DQEBDAUAMGUxCzAJBgNVBAYTAlVTMRUwEwYDVQQK
 # EwxEaWdpQ2VydCBJbmMxGTAXBgNVBAsTEHd3dy5kaWdpY2VydC5jb20xJDAiBgNV
 # BAMTG0RpZ2lDZXJ0IEFzc3VyZWQgSUQgUm9vdCBDQTAeFw0yMjA4MDEwMDAwMDBa
@@ -1739,34 +1752,34 @@ else {
 # Z28gTGltaXRlZDErMCkGA1UEAxMiU2VjdGlnbyBQdWJsaWMgQ29kZSBTaWduaW5n
 # IENBIFIzNgIQB5zg5NEUf4XNOXPPdi036zANBglghkgBZQMEAgEFAKCBhDAYBgor
 # BgEEAYI3AgEMMQowCKACgAChAoAAMBkGCSqGSIb3DQEJAzEMBgorBgEEAYI3AgEE
-# MBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCBQ
-# kRDRiegzQ+Nm/2ANgk/wQzpFTyQ/CXu3E3Z0mmfLJzANBgkqhkiG9w0BAQEFAASC
-# AgCIVv28J+3IPWMnfm0RfegfO33KMAR2jfMeCx8A/nHlHJFKawyX+MyhzbFdeDTY
-# snlrrAprN83YFwZaos7GG16jNuy4qmev8q/Z0fIe3gQPkx02wGBNjmIZK70hoPKU
-# diwhgkli4gZFtgpamBQmx+gZ+bZvJF1WtfDMsvRwOXT8+V1gq7BzFPUKaYzr/63X
-# PDrlsmDsBNau+awB/GX6WoL8iYXxA0hX2j+ur/GuqjyMQqJfdS7LB7IJBOteCqg3
-# T9HQoQQcj79X283tjzo0e4lSsfpqqwKmEY3IY1YEU/x69XfGtYqth2bxgAgwTu0d
-# fPv/TxXRCs1WFsmbZTOtEMZWrsnWJZaL+SbxGJ7SILXv7V9K1W+1MIvBHl8963k5
-# 99ntXbpOFajI4JQH88cDRCm9Lp09c8Rli6gH1AS41l9JKdwELK3ZB/t0ZhrOqVcA
-# nrOHyAaXa2Jec0j0sUl0U9zKsCH6hOCVh2ceBnFl2QHAHXEN0yPvPC85SYI/8Cpp
-# bCpQg/eH7eN1sWcswZJUTSmzaIQpfjmWVFOqcp6Wh1PtTEotlyAjvfduC7FtZFDF
-# 6SsU3wKFDcuHeyCDOmJXjIucfCLdnF3Qd59aJbsKAoQohJwTYJMxta55pP5QL1bY
-# m0ikQXQdZADjC8y/RFmO/N6cszFFRgtmgR6w3jv7BfibkqGCAyYwggMiBgkqhkiG
+# MBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCAa
+# uVUQuEhqB2ruUhJlSnTvOCZA4RMzNogs2kIgdNuwoTANBgkqhkiG9w0BAQEFAASC
+# AgB+o7p0/zi2r9tSU7PWrGkghm+/WMEmhaizC6icIJufnYffEnaaSn2g/5+sSeZk
+# Cvjcng1lYXvE8a+GKpDTCB7TeZdOh0+vrvhfmDfgTszrI4iMTVLbPOhv5SFDav3I
+# lvyObAKGXigw+UaSEgKXHM//3X3CgHBeG6nFw7JtRzelX4oJRPJCDWrbGBK9uxcR
+# Npm1zdjxP91UGd7tCenwtI2ZesEEypYSFu6dKJs5C7ugVbxOJKYcg0mgH1xH8ZoF
+# 0az56DYQkrUtNv0NVezHowpXTE3EJb7F85j1Vtdl+15v5C5oSmLRHpeaiabkaZOU
+# Ou5loCbaJofuXaRDHtnq4ipA5eqH1FXYtKkDOrDtnZWfZ2E2681Gm7/uqhJqiGxV
+# zOQjS81bxtyNRtLOwOY4sW2DiqZm59uasvtiS339yathpx2+J1Nfl6J10RL/t/AE
+# lVmOD81S+1t6Oq5uBHhsVmEsFHRntghhI+6duwyOdFoFsvHqkuqvlYu+mKwKwOh5
+# nVty6re7FHei6R//Wf2oNbCev1SRPRhYXl+onR649WkLNDOWQv0xOYw8IB3h4Lm/
+# 1S6ESncIEN32bZdN71WeK+ONRq6Iez3PhCvfuE0eoQH3QNlzmzlObvzO4ZfBrFNF
+# cZE/5KPMjiBj1C6XwMsImdxXrl6YLQPudp7q5YGomJ0W5KGCAyYwggMiBgkqhkiG
 # 9w0BCQYxggMTMIIDDwIBATB9MGkxCzAJBgNVBAYTAlVTMRcwFQYDVQQKEw5EaWdp
 # Q2VydCwgSW5jLjFBMD8GA1UEAxM4RGlnaUNlcnQgVHJ1c3RlZCBHNCBUaW1lU3Rh
 # bXBpbmcgUlNBNDA5NiBTSEEyNTYgMjAyNSBDQTECEAhP3DNPfkVO28MPj/mSGDUw
 # DQYJYIZIAWUDBAIBBQCgaTAYBgkqhkiG9w0BCQMxCwYJKoZIhvcNAQcBMBwGCSqG
-# SIb3DQEJBTEPFw0yNjEyMjIxODI5NDBaMC8GCSqGSIb3DQEJBDEiBCCERQUUUuQt
-# RyKi13hXLv1ohBllnxWEtLrSpjwvasuz1TANBgkqhkiG9w0BAQEFAASCAgAFJAOl
-# PYg1cjXSN7svoCQP6MR5YiZ8B0hWHCSn2gH6HTmn9Otu+wBm8J42fkRIM9Vl9oQT
-# 2hwgwqmroUsAIhjdfYn4/8oSP4JbmmCUjbhEv3yPW367sOyO5kztYjaTiZ25MJSV
-# k2HGILLV3CIXdDfAQLgKp0uLPytD8/U79Feta1hY8JTWn7zmncDV2/qJHhVWS/7e
-# Eh6et1rsw1lEaOh9trPPlBs/EfpgPPQyDYBfjKjuag6aHxQCYA+QYhQHhFtuavae
-# 9GkrKaoUwUJEUauGA95ZY0wkPPmiSbe91wkAq+XO4ZQf3PldivAixRZHo0bLxn7c
-# 3U1g0W7Jx47nUgaETSLJvPwW4BSzdFmCSzvinaoZEqsMIAHQxltUodveobzQn1dT
-# bL7zon3+UrS7e6ED1tv+K/NonmtEu6m7MOJ/NmwSKb60DUePAfqbvGlCbrCNBO2y
-# FYqQDm/aOnkIBEj8WIHXc34bF0fBJmRl2N1tdvvDLCmKKqKA1kHdXVzjq7p8ZJw9
-# Hctb0Yf2xt1Nu51hMPnuDxEYc73exXQWHEW0f4Q8Y+pK6UrUXqaArJzNcHqmc5k5
-# XJEjHDKCyEad0u1FUqTta0EuUehggEWLA07CDB9GM8aBKSsFO72watBQdGo4PgPE
-# 0IVhpZTNiLpZJ9gi+1fWi4LH52NeWloLy7kW2Q==
+# SIb3DQEJBTEPFw0yNjEyMjgyMDM5MTVaMC8GCSqGSIb3DQEJBDEiBCAUa7MoVXOg
+# BCQeQSAdF459s8yUq66RNWMZkjz63btfUTANBgkqhkiG9w0BAQEFAASCAgCFtVlq
+# S1RxZObylcb9udpIZ1Y6m57dCgD2FuaDg+flwQ59Iu5lLsRGH+k/KSwIQewkvbkA
+# xs2mUBJa0L4t6NBZiET3AlYAt+H8FdYudPk5rv3Qrg7705zyye31Jv0FSNgb+j1D
+# WAyJ9xw4r6QJlvHhOsYoqFF/btT6K7/pGyHH3LfirqpHXgeZdINn35RQW8e4yQcm
+# fAZK9Q1NUI607YkTPVULK0UqojHKR8flPTgwYVF7kBpg66IqHcTE7oe1+h6tI6dm
+# w8lVz9s4yM1kkzL3JDuc3O62MSeTUKkGF/OSrO6aqfSzSJOaWuzywvSKueKCZcaR
+# p5+vP24W5v1KQliE9bNaF6JPOqLZnOJ4QsNiYJA+AZ5ogfep1VysuXdlVRaU1mFM
+# N1QVFB3/uH1NnyaGF6JEE80zQaq9yJ6+S2EK18J/UZtp/e0hrfWjYUc79DVBdHJr
+# sOIbqV6XXasa5P4gWMvDYn+fDm3tpai/On3iBvQ8KBvFmTpjLMiI++9d65SoYrmt
+# gTWZciN6f1fnUKJgKHfmkxSCR5Q8/nGmx6H0DsAqlBfNDtS4PG98w/fHe6w4ZcuW
+# BODd7PrsG0DddLkrQ5zJAAJgSvvBUjRwPaHfiLC/GYxDhuf4BBR2XMXsHcLUik4v
+# e2ekft1l8jaZuyxsejVO3sm5EPUooZxns5oXfg==
 # SIG # End signature block

@@ -19,6 +19,7 @@
     .PARAMETER Body
     The request body to include in the REST API request.
     This parameter is used for methods like POST, PUT, and PATCH where a request body is required.
+    An explicitly empty string sends a zero-length request body.
 
     .PARAMETER RefreshMinutes
     The number of minutes before token expiration to attempt a token refresh.
@@ -49,7 +50,7 @@ function Get-WUGAPIResponse {
     param(
         [Parameter(Mandatory = $true)][string] $Uri,
         [Parameter(Mandatory = $true)][ValidateSet('GET', 'HEAD', 'POST', 'PUT', 'DELETE', 'CONNECT', 'OPTIONS', 'TRACE', 'PATCH')][string] $Method,
-        [Parameter()][string] $Body = $null,
+        [Parameter()][AllowEmptyString()][string] $Body = $null,
         [Parameter()]
         [int] $RefreshMinutes = 5,  # Number of minutes before expiry to refresh the token
         [Parameter()]
@@ -58,6 +59,7 @@ function Get-WUGAPIResponse {
     )
 
     begin {
+        $bodyWasProvided = $PSBoundParameters.ContainsKey('Body') -and $null -ne $Body
         . (Join-Path $PSScriptRoot '..\helpers\DiscoveryCertificateValidation.ps1')
         $certificateParams = Get-WUGCertificateInvocationParameters
 
@@ -131,7 +133,7 @@ function Get-WUGAPIResponse {
         do {
             try {
                 Write-Debug "Attempting to invoke REST method. Auth retries: $authRetryCount, transient retries: $transientRetryCount"
-                if (-not $Body) {
+                if (-not $bodyWasProvided) {
                     $responseParams = @{
                         Uri = $Uri
                         Method = $Method
@@ -267,8 +269,8 @@ function Get-WUGAPIResponse {
 # SIG # Begin signature block
 # MIImiAYJKoZIhvcNAQcCoIImeTCCJnUCAQExDzANBglghkgBZQMEAgEFADB5Bgor
 # BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCDq7TghRzdZJLc4
-# OgyxneiGHCUl6MTd1sMeIDc1cCy/sqCCH5owggWNMIIEdaADAgECAhAOmxiO+dAt
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCAidm+SJSzVR0Eo
+# SXc8ZYc3HAGuagLpYzVco89R2MzRRaCCH5owggWNMIIEdaADAgECAhAOmxiO+dAt
 # 5+/bUOIIQBhaMA0GCSqGSIb3DQEBDAUAMGUxCzAJBgNVBAYTAlVTMRUwEwYDVQQK
 # EwxEaWdpQ2VydCBJbmMxGTAXBgNVBAsTEHd3dy5kaWdpY2VydC5jb20xJDAiBgNV
 # BAMTG0RpZ2lDZXJ0IEFzc3VyZWQgSUQgUm9vdCBDQTAeFw0yMjA4MDEwMDAwMDBa
@@ -441,34 +443,34 @@ function Get-WUGAPIResponse {
 # Z28gTGltaXRlZDErMCkGA1UEAxMiU2VjdGlnbyBQdWJsaWMgQ29kZSBTaWduaW5n
 # IENBIFIzNgIQB5zg5NEUf4XNOXPPdi036zANBglghkgBZQMEAgEFAKCBhDAYBgor
 # BgEEAYI3AgEMMQowCKACgAChAoAAMBkGCSqGSIb3DQEJAzEMBgorBgEEAYI3AgEE
-# MBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCAC
-# w4RVF63sZlxZDCA39b657UkipMHOnbH3A75t7bVhGTANBgkqhkiG9w0BAQEFAASC
-# AgA3EGy/jpjtwxz8KBqSo3MsWhtHM2zF6XHvvP5VXomt6cOGahHHk4nKzWeKrQUJ
-# Y4DsH5ruRlqCXVOh8cdbps/lMMQNNBHLiSLxTcnaPnbu5kHWIeD8xMnXC5mt2/28
-# ICeDpR3J9Im+vspBUBOUz4jNoE0moyRrirE/PMvl2sSI+cgvzYbd8zPZvGqm70vy
-# 0UsrV6RUZatvinMtTmZOH1ZoGbzxai2b2bcv84QwREWu2SEMJPcIj0B1N5UYbeSh
-# 5yPZXLPfibdnf8A4W9x4+afJEGcGKIwYw1eSQSrYqbVygikCsZP47fxgiU9p810+
-# 033DqBSAyQuDkmTBGSyu1WoiLZx0hgcy/EmX6MP/2LTQYrUGjQzxg0TDIwZnHR/g
-# PyVc3nBg1RQdh8OzK8YNdsPC9XBNrD6YPYoR/oE/FfWhnEsROKnEyIYB2Km2AK7r
-# NfyUI21Nd4MJGt+m1YwYjvaQ387gm9/ICz/EAY4IxV9OyLyZX2HZJWclMAiQxF00
-# 0kUxvO2lX1Hq+NnOSfIZ22MMxSZJfHsc9P6rYVU0NU8Ae0+25qp512GCfZtfN/vr
-# uyprE/k0NJ4KpTPGAcW8vIZ4K7DtVzPJTAJXvzeQCQKuTbExewWuLfV2YDHsx6k/
-# 9FNJeV1nfZyJGvpNauE2HFUJ8XCMM2KLJqLBFJQdHHTnfqGCAyYwggMiBgkqhkiG
+# MBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCC4
+# DoDU1IGIoKV/XwVs+b8/M2GrbKqlyNV6+emtDrVQKDANBgkqhkiG9w0BAQEFAASC
+# AgBrF4QDibE7LIbKQrGJhHxiDLa2PbCDzO48FiVO/M9hwAqmEzcSQ+49O3oySTok
+# JI+eL643N018o23FnAFFx42qO85yDI0vrR7W03LojyAyQtvzjJFFq93nykY7GVhX
+# FJkDyW308WgivSZns+kf+Tq1P4dLIEA4aq2auyaE38pnVJTTc+1mXFtm+zFTKnpX
+# eCa9oUv2uM9RbdDOjK7/4QqDXH4fifb7bkt4DkeQLm0H1dRN+1R85YWYP7C4Pjdd
+# R9cLSDx95qAcF+QvAwP3GwOvIn1ldTYWBSDLS+C1t1vQ5HKI2A8BCR4w297KpOFu
+# 8zIEWA1hCul1SR9uK5YhvACwYJIj1Ft8NtBE2nsn6zrAimhceBnubZYkvFoJVGia
+# M0UCT84KTqjB9JAeBPYc+qANQnEN7WAw4oX02oaOTLlIjbNXfoNOEYhtszzVW3E4
+# xq+1o8bZFE6E9Iuo38tiEKiEm9ki7A10OHkR13D51UUsgKxHpY/RovwODezVeRUY
+# ZbIMCDJjk1bOxPB69zl6A4dR8qF1q9mXUS6X9Uz9uw/JOJZ5Ex2JOvJT3Lmhn8dQ
+# 3b0heh1xmHq3iv5aW0ivADw8pqkFz/x7i3CGjuCLJPpXjrSKj9oW6kLxXllCT4+F
+# h/LE2EgIIblwQm135A0LVsr8oEzX4vCxpXI/y/vForEgoKGCAyYwggMiBgkqhkiG
 # 9w0BCQYxggMTMIIDDwIBATB9MGkxCzAJBgNVBAYTAlVTMRcwFQYDVQQKEw5EaWdp
 # Q2VydCwgSW5jLjFBMD8GA1UEAxM4RGlnaUNlcnQgVHJ1c3RlZCBHNCBUaW1lU3Rh
 # bXBpbmcgUlNBNDA5NiBTSEEyNTYgMjAyNSBDQTECEAhP3DNPfkVO28MPj/mSGDUw
 # DQYJYIZIAWUDBAIBBQCgaTAYBgkqhkiG9w0BCQMxCwYJKoZIhvcNAQcBMBwGCSqG
-# SIb3DQEJBTEPFw0yNjEyMjIxNzUzNTlaMC8GCSqGSIb3DQEJBDEiBCB1pgh+yuCX
-# CLGtrxZJ1CpRONzxTFFw72XYCXjIFhUGuDANBgkqhkiG9w0BAQEFAASCAgBneE2J
-# OQh7g1N1/ZGpevG2/jTCaUzeQ64UspgC8oJkodaptqhxzO4lZoQB9Pq0kt3sVtMz
-# EDql07RyU2I9Jlwbtm0qjaa8DJ3bWzPpnh2OXMLeNVQ6tFgPfgq1Bx2RSPp9P88E
-# s72+Lwz2wmgyBmY/S/8jAm1YFFmfSHOTQ2zeteOaSAB4Dq/HDfGyaxCNmIIZ5zVb
-# cE/W+8kjoacKXFwbvSGRC2yd1muUgqe2dPnQPcv1GVMxDiFBLNvaqnticpabLVkz
-# 0w0l6cfHRvdxfuxwlX4QuIvRVWrxZg3bF638lXtsH5zHVfmMCZZNfqUNEvVWokHw
-# 2kBR11h8fwiwqs1m3Jgn2rblp+ig5HTaBnGq+posqWkNo9wpgzXStL5SQiQ1jM4l
-# r87hLZZgjHu/AKc4sOvvA1SqNw6Q9TK7d2KxD+rdLNNrMlcnitxFSMFRDDpE5afd
-# /BqrUSXKzLdJ9u1wf+JEWMX2tkMngUbNouu/l31+kwbu9cNG3B3CxGarM7jYWIvb
-# +dTohnOQykfZi0I7Z9u+0EZg+NSrr/FALw39tdv53jB6FTItIUOyzE7XRPGTfqJL
-# LOzTXGXUfVyMCC0UzuehXxZbakIi8Zb5gT8od910dtYqEUAtNT4B1fZkqwvBYPoX
-# 6eh6g5mmiL/3ll7n0qCCLn82jA+Ake6wyUzUZw==
+# SIb3DQEJBTEPFw0yNjEyMjgyMDM5MDFaMC8GCSqGSIb3DQEJBDEiBCD76DsQIf2V
+# wt10CxPdw3YlYosf41WPsFHb8UTLiBn82jANBgkqhkiG9w0BAQEFAASCAgCoSyq/
+# XJuByZatU1xckZy3zIcNvYug+svZk6G4DC6pJlYv09IDe1woNC2xvnmJTUsHjP3M
+# OKzlMFHz3km4bAJ0CZBJgqpcneKcU//aY+qD8zaKfbVIMS6+FWp9OOFc/zvTIirL
+# ZHrpbsiFJ/kYH56Eh2fU4MpVmsV3peNwFAtg/U8RY1QU0jzbe3bhNOr2sWH5XBJd
+# jRFydVa9mGTcYG47wInIqONQPPnIKwc0hJxWgP3GRWfZZQhDZw41Qm/A7m9LextI
+# 864c9y/jWrdGCczrkKgpBlmC5qbkZnARDk8GENDTRLO8gUV31W9kmtUBeADzxJ4W
+# QQ5jsIG3Gy9Jlp2vm0XmE09Lqc2RAsMHJphVNq2dV4salr1Rf7Px5j2wVUQuseCZ
+# zDZQLV02ZXeMnSkZGxtvZL/ASXQwaFR3Zduah6fpjBT0w17piiAHMpqwIyhGDhHc
+# GqmIe/Fu7FvJ3/GtEgjssfB1z/YeIz+TD8wHIvOkxXEPY/FyM+1JaOGi8dN3Vx3U
+# NFFeOvUfz3o9cniKkM7bbn+8BuUvh6hfLntOFjUNgZfAZPI3/fEspZFuJF/kz2e5
+# iYbK0rbXGhFfcIV47SXn1SMwWGWRx/pZYWIWmZPij4OCWXagwmU2xqmWYEdhMEkd
+# Qq4kd2nXMeLhO2+hZhrU/djVbKMJAhI+Uf4WIA==
 # SIG # End signature block

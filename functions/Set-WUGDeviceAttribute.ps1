@@ -167,7 +167,7 @@ function Set-WUGDeviceAttribute {
                     Write-Debug "Updating attribute with URI: $updateUri"
                         
                     try {
-                        $updateResponse = Get-WUGAPIResponse -uri $updateUri -Method "PUT"
+                        $updateResponse = Get-WUGAPIResponse -uri $updateUri -Method "PUT" -Body ([string]::Empty)
                     }
                     catch {
                         Write-Error "Failed to update attribute '$Name' for DeviceID: $id. Error: $_"
@@ -193,7 +193,7 @@ function Set-WUGDeviceAttribute {
                     Write-Debug "Creating attribute with URI: $postUri"
                         
                     try {
-                        $createResponse = Get-WUGAPIResponse -uri $postUri -Method "POST"
+                        $createResponse = Get-WUGAPIResponse -uri $postUri -Method "POST" -Body ([string]::Empty)
                     }
                     catch {
                         Write-Error "Failed to create attribute '$Name' for DeviceID: $id. Error: $_"
@@ -241,8 +241,8 @@ function Set-WUGDeviceAttribute {
 # SIG # Begin signature block
 # MIImiAYJKoZIhvcNAQcCoIImeTCCJnUCAQExDzANBglghkgBZQMEAgEFADB5Bgor
 # BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCD5X/6HufUoRWrd
-# k/mXrOVd2bHMaM0tJbY1T47dX99FmKCCH5owggWNMIIEdaADAgECAhAOmxiO+dAt
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCBsZAXGFRznkoHw
+# Q/clEA/IaukjqC2bLEpQir+7IX57q6CCH5owggWNMIIEdaADAgECAhAOmxiO+dAt
 # 5+/bUOIIQBhaMA0GCSqGSIb3DQEBDAUAMGUxCzAJBgNVBAYTAlVTMRUwEwYDVQQK
 # EwxEaWdpQ2VydCBJbmMxGTAXBgNVBAsTEHd3dy5kaWdpY2VydC5jb20xJDAiBgNV
 # BAMTG0RpZ2lDZXJ0IEFzc3VyZWQgSUQgUm9vdCBDQTAeFw0yMjA4MDEwMDAwMDBa
@@ -415,34 +415,34 @@ function Set-WUGDeviceAttribute {
 # Z28gTGltaXRlZDErMCkGA1UEAxMiU2VjdGlnbyBQdWJsaWMgQ29kZSBTaWduaW5n
 # IENBIFIzNgIQB5zg5NEUf4XNOXPPdi036zANBglghkgBZQMEAgEFAKCBhDAYBgor
 # BgEEAYI3AgEMMQowCKACgAChAoAAMBkGCSqGSIb3DQEJAzEMBgorBgEEAYI3AgEE
-# MBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCC+
-# vdlDmHNN6prlxOE+iPCmmb2/hO+QCr9nWq+mcrs1tzANBgkqhkiG9w0BAQEFAASC
-# AgAnljIDSqKhmLV6dRnf27f8PMhn3xruQncLdbOFtkl1ygMyYNUiWUiRBMmwYXA8
-# wAQgKjGTAvw8H7in0WLVxKNPdo7ErTL9vdISNOQgjIKzQucqqc6plmRTOalYAlIa
-# f/cDX1Qlet5xwwzo/8rFjfbK/T/ZwE5MmDb+tWi0fR26OwSwnratHUecsl5eIJ5H
-# AoS3yv7/LzHnOgUiutBrAVijD2bWmHK34XGMUqskHUS85GyicCkbOnmmnA6GrVzM
-# tkPpjKBQlxTAeXHOBaM/voYYqSnlQI+P39lqYjx7Vq+RtFGXam3wtdiXt30yy/cu
-# MFhCZZ8ck7Fa799ZNDU1odaPQaI8ta/ZMtSs6bvYJ2/slVBgd/3pML6aRAyIoLCo
-# ueIkobUSgJx8BEnKAlfZ6tfi5N90o0pOG52HSzViJ7UfEuOdWYV/ov3c3cbmZshx
-# q6LlpZpMzvLXSXBqYypcZQWmEJkMCEybkLpUhxqQQGJseuHMnN6hlUNo/tExpTh7
-# GPDpQUoGMViDDeQxr0HPCtJtqfQ+G34ecrtcH3tPe8Hj5eSN3fmPPPdblzZGWbPO
-# 9E2P3WFR7h6ttmGKX86SCJHFcX8lftboIuPwM7U0IoG+wuQ0o7nw6zaeJJ8X5PRd
-# yjFxIsU2NY5bi5hpd8dja2sx1CRb8Uc6Z2rcbc+kE9XQAqGCAyYwggMiBgkqhkiG
+# MBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCDo
+# hpKQDJPcF9AJnTWOQLCBRUvZaxQHFdJcoePpcMZvbTANBgkqhkiG9w0BAQEFAASC
+# AgCr0TBaLtny92WaITuBFwa7mYJ6woktQFhvsmSQr0wqyU3fb0sTgbETlPd9eEyU
+# hoU1fJwiFFJYTUecMguNUaU133tZhMSxHYX/mwmPypLXGsqK+Bs3qkeEXx0tRqin
+# kvc67xa7/X2+Pd1Bylpj0NgaCMrwFSkXj71+zHShrq10TbjWspLe/lNgeEAX+Fcr
+# dnazT6DRyn/kZCIytrrpbmaD+cD9N7yj72D/XXKhtgbigx0/48DCWMVObDRLrIgB
+# Cfzo0SbNdu0yM6EDFjKJI2CuO5il3bwBsTH9iD19ki9TXXZzH3ItyKUzOEiD6/EM
+# LBwfehG9AObWlKY2sCnBC9i+CdTvkZQixg+iwJ9kEx4tiEZ3lkaJvSNfcNWurgAF
+# h5f0dYlmGLY6w/fGs8DseBokTitEA7yXcW4nDh6ralS2no9rpro5WxbCCc77p2jq
+# SdCXemxUGsPFWChnXB+Ivu0nY53VuLTxAYt1XasqFdAsFPLQDY2nUffYqszhIc1a
+# omCM2w11Ypb+W+SALFl71Opu9v3KNJwvfPouwt4KhR73TmFkEQG+I7cVin4w3+LY
+# xXW8xl4OJ3rh0L3CB698sZ/oqw/Z5d1oPOVCvX/DVNBXv7M4tnn9zwPEAgu+dp33
+# a2A9biirp0YdnpHlufW6ClNDeNcRMv1GDRehoKERCMMJOKGCAyYwggMiBgkqhkiG
 # 9w0BCQYxggMTMIIDDwIBATB9MGkxCzAJBgNVBAYTAlVTMRcwFQYDVQQKEw5EaWdp
 # Q2VydCwgSW5jLjFBMD8GA1UEAxM4RGlnaUNlcnQgVHJ1c3RlZCBHNCBUaW1lU3Rh
 # bXBpbmcgUlNBNDA5NiBTSEEyNTYgMjAyNSBDQTECEAhP3DNPfkVO28MPj/mSGDUw
 # DQYJYIZIAWUDBAIBBQCgaTAYBgkqhkiG9w0BCQMxCwYJKoZIhvcNAQcBMBwGCSqG
-# SIb3DQEJBTEPFw0yNjExMTMxODMzMDdaMC8GCSqGSIb3DQEJBDEiBCB5Y+cr4VLu
-# wCgC++dlGAuzp1MNN8JONExEv0LxvFWcujANBgkqhkiG9w0BAQEFAASCAgBBQ/yu
-# JLZvgi5gni/JP7nCh7UDIvdnMPd/slz5Nu+20N/DP5TsdLsyU0Oh33t38zZ8oJoz
-# OjDu4nwqyKUoNZVHauRPNPT9giM+usnfA5YrLb6ubFS4Ld7pOGFi4lA9o4N5ApL6
-# 2YOK08ZEH4VmlrkqteSVGs/EKHiMf+k0nJwkvs/n2XVIcnuXh5EYGJ39k7NK3eiK
-# 4ZFfw0xJ5aPFlCzGtmt/cEluT1pdHg5v570PuW6PDTJCI0ThrCY/XpvIdaq117sA
-# Gl/OU0lGMZTvHfmllXqEbzY4FLZMoTfmpyvfwYqVy1CfLOWVsp8d6qYgmtUzEyYz
-# frnoyoFH365L3CFJAOWma/+yx4N0rh/D7SYwgZJRpuHNEaOjYXyBGLLLAakjTnCI
-# YOBlpnDz7RqZuFnETFjX7/kZ6FsNdvlJCNKbJ6YfT6FxJyOMFy1nVAfyXe9n7i7s
-# p6W/0v/D3Br4RyBRy9pNq7xFpyushKcWR+fHmcvp8tSj2OvLAstY9Sd3sF15UW16
-# Yrpi22mxXshkGAGjGjayePXq+CfMKoQHyJWuA2cfErSc27agM4qAoXv96To3A/xZ
-# LjHoB4t1RbX/oJm4vd1fuGSmv5Xq98sysTsyu22i6sxn+9yZoH/H9sWVqoJAUYlN
-# 5qOL95O4Urj911CnAWwggEPyQBFNJrUUEuG2Qg==
+# SIb3DQEJBTEPFw0yNjEyMjgyMDM5MDRaMC8GCSqGSIb3DQEJBDEiBCBOTRg6cCSV
+# SXpzB1u6qM7bEKek6Fk+ormvUlbRmXmH3jANBgkqhkiG9w0BAQEFAASCAgCFD0GJ
+# CvrR5SA0IVaLvfPX4lunWk7AhGh2DvQkxZ+rA62AUnDC2QRKHxAqHsDkWlPfEzaP
+# IZ3KpvZobucgNLAXfJFmzTBT4LrtBetbc1vScJ0ARbhEu7R+gX1EHofl4ObEiKhZ
+# kkPBo5oMPlcDFiztT+oOd6sBs9PI3aMmSP7is36X6Y6wmumuGIgFoH08pWD36OpH
+# dIUhWLbbUVniY9vwEuma1x249v3LIlPGo0kTx0VzqUh0p8Gt4MmXAzhajMERRvEY
+# v6WeY9rmdMeerjaOBeDOneO3W4jsXX8p3u3f0GsxOHwrwtuDaTJATDsGPtk9mqx8
+# 3sNiE1813e+PlPWBgevlA3/DtNB1iqFHlyAXo9F17/8M9c2VUGaC5m+XXHrIEJZM
+# H8PVV0WAOw/+GAS0OemIm6tA3yjemGDqzvy4Yz7cgCb+cts/H/ysHXARsOg74owy
+# FhGbWY9o0LCm4MvY24aiqA6YJrD9fpml+FB7U+BaCjBIFrnferpu9uFLAV2EcRPi
+# 5IHFPhXgQTcMuh7OGS4udv2aUD1ZZqprrt8EBe73W2cwaUiBT4mIRlnLqY7T52CM
+# YIqS0RE09JuUeX+5wCypEr4lnrt1fHMdE4mu4lGWQw6MEvXBGbP/89hZZdYDAmc2
+# MgJFipFuKYLoFjow3SmTjIbAWFLU7/cZNqGHVQ==
 # SIG # End signature block

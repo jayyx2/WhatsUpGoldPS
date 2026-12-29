@@ -35,7 +35,8 @@ Thumbs.db
 # =========================
 # Release build output
 # =========================
-release/
+release/*
+!release/release-notes-0.1.23.md
 
 # =========================
 # PowerShell / Module

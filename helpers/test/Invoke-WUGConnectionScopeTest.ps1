@@ -20,6 +20,8 @@ foreach ($name in @('WhatsUpServerBaseURI','WUGBearerHeaders','IgnoreSSLErrors',
 }
 $listener=[Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback,0)
 $passed=0
+$script:expectEmptyBody=$false
+$script:emptyBodyRequests=0
 function Assert-True {param([bool]$Value,[string]$Message) if(-not $Value){throw $Message}}
 Add-Type -TypeDefinition @'
 using System;
@@ -35,10 +37,12 @@ public sealed class WugPinnedJsonFixture : IDisposable {
     private readonly TcpListener listener;
     private readonly X509Certificate2 certificate;
     private readonly Task worker;
+    public long RequestContentLength { get; private set; }
     public int Port { get { return ((IPEndPoint)listener.LocalEndpoint).Port; } }
     public bool Completed { get { return worker.IsCompleted; } }
     public WugPinnedJsonFixture(X509Certificate2 cert) {
         certificate = cert;
+        RequestContentLength = -1;
         listener = new TcpListener(IPAddress.Loopback, 0);
         listener.Start();
         worker = Task.Factory.StartNew(Serve);
@@ -49,7 +53,11 @@ public sealed class WugPinnedJsonFixture : IDisposable {
             stream.AuthenticateAsServer(certificate, false, SslProtocols.Tls12, false);
             var reader = new StreamReader(stream, Encoding.ASCII);
             string line;
-            while (!String.IsNullOrEmpty(line = reader.ReadLine())) { }
+            while (!String.IsNullOrEmpty(line = reader.ReadLine())) {
+                if (line.StartsWith("Content-Length:", StringComparison.OrdinalIgnoreCase)) {
+                    RequestContentLength = Int64.Parse(line.Substring("Content-Length:".Length).Trim());
+                }
+            }
             byte[] body = Encoding.UTF8.GetBytes("{\"data\":{\"nested\":{\"value\":42}}}");
             byte[] headers = Encoding.ASCII.GetBytes("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " + body.Length + "\r\nConnection: close\r\n\r\n");
             stream.Write(headers, 0, headers.Length);
@@ -84,6 +92,11 @@ function Invoke-RestMethod {
         }
     }
     Assert-True ($Uri -like 'https://127.0.0.1:*') 'Unexpected non-fixture API URI.'
+    if ($script:expectEmptyBody -and $Uri -notlike '*/token' -and @('POST','PUT') -contains $Method) {
+        Assert-True ($PSBoundParameters.ContainsKey('Body')) 'Empty-body request did not bind Body.'
+        Assert-True ($null -ne $Body -and $Body.Length -eq 0) 'Empty-body request did not pass a zero-length body.'
+        $script:emptyBodyRequests++
+    }
     $script:requestCount++
     if ($Uri -like '*/token') {
         return [pscustomobject]@{token_type='Bearer';access_token='offline-fixture-token';expires_in=3600;refresh_token='offline-fixture-refresh'}
@@ -141,6 +154,19 @@ try {
         finally { $fixture.Dispose() }
         $passed++
         'PASS: Scoped certificate pin and nested JSON over HTTPS'
+        $emptyBodyFixture=[WugPinnedJsonFixture]::new($certificate)
+        try {
+            $null=Invoke-WUGPinnedHttpRequest -Uri "https://127.0.0.1:$($emptyBodyFixture.Port)/" -Method POST -Body ([string]::Empty) -CertificatePin $actualPin -AllowCertificateNameMismatch
+            $emptyBodyFixture.Complete()
+            Assert-True ($emptyBodyFixture.RequestContentLength -eq 0) 'Pinned empty-body POST did not send Content-Length: 0.'
+        }
+        catch {
+            if ($emptyBodyFixture.Completed) { $emptyBodyFixture.Complete() }
+            throw
+        }
+        finally { $emptyBodyFixture.Dispose() }
+        $passed++
+        'PASS: Pinned empty-body request sends Content-Length: 0'
     }
     finally { $sha.Dispose(); $expired.Dispose(); $certificate.Dispose(); $rsa.Dispose() }
     $secret=[Security.SecureString]::new()
@@ -183,6 +209,18 @@ try {
         $passed++
         "PASS: Real vault auto-connect/API/disconnect with caller defaults=$withDefaults"
     }
+    Connect-WUGServer -AutoConnect -ErrorAction Stop
+    $script:expectEmptyBody=$true
+    $script:emptyBodyRequests=0
+    $script:requestCount=0
+    $null=Get-WUGAPIResponse -Uri "$global:WhatsUpServerBaseURI/api/v1/devices/818/attributes/-" -Method POST -Body ([string]::Empty)
+    $null=Get-WUGAPIResponse -Uri "$global:WhatsUpServerBaseURI/api/v1/devices/818/attributes/1" -Method PUT -Body ([string]::Empty)
+    Assert-True ($script:emptyBodyRequests -eq 2) 'API helper did not forward both explicitly empty request bodies.'
+    Assert-True ($script:requestCount -eq 2) 'Unexpected request count for empty-body checks.'
+    $script:expectEmptyBody=$false
+    Disconnect-WUGServer
+    $passed++
+    'PASS: API helper forwards explicit empty POST and PUT bodies'
     function Invoke-WUGPinnedHttpRequest {
         [CmdletBinding()]
         param($Uri,$Method,$Headers,$Body,$CertificatePin,[switch]$AllowCertificateNameMismatch)
@@ -211,8 +249,8 @@ finally {
 # SIG # Begin signature block
 # MIImiAYJKoZIhvcNAQcCoIImeTCCJnUCAQExDzANBglghkgBZQMEAgEFADB5Bgor
 # BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCCVZ/qq5oQ6Z0Og
-# CPxUnb/7UTC12nXVo789dMemzozVwKCCH5owggWNMIIEdaADAgECAhAOmxiO+dAt
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCD0R2ZolOJA0I5f
+# yk5zq0NZU1ri4bpCfsY80AhrxIImaqCCH5owggWNMIIEdaADAgECAhAOmxiO+dAt
 # 5+/bUOIIQBhaMA0GCSqGSIb3DQEBDAUAMGUxCzAJBgNVBAYTAlVTMRUwEwYDVQQK
 # EwxEaWdpQ2VydCBJbmMxGTAXBgNVBAsTEHd3dy5kaWdpY2VydC5jb20xJDAiBgNV
 # BAMTG0RpZ2lDZXJ0IEFzc3VyZWQgSUQgUm9vdCBDQTAeFw0yMjA4MDEwMDAwMDBa
@@ -385,34 +423,34 @@ finally {
 # Z28gTGltaXRlZDErMCkGA1UEAxMiU2VjdGlnbyBQdWJsaWMgQ29kZSBTaWduaW5n
 # IENBIFIzNgIQB5zg5NEUf4XNOXPPdi036zANBglghkgBZQMEAgEFAKCBhDAYBgor
 # BgEEAYI3AgEMMQowCKACgAChAoAAMBkGCSqGSIb3DQEJAzEMBgorBgEEAYI3AgEE
-# MBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCAZ
-# xk8N/5iZlfkcH67i/Ct4DRQM7QQkfgflZCLthBhZ4zANBgkqhkiG9w0BAQEFAASC
-# AgDs1GUv7T2ONS2uLNpfraWLNpLmRkFxlBrbPAO7R2HpscF9eacSfnJHgHpmHLd4
-# LQc3WWUjfBRLUokjJHPOQC5srSjt9uBzCTPQ0u0jXcMA9ymOxdRRto+gEIYGeQZA
-# KklG/lPXiOsjtkgBrt+Fluv6r80GyEnvs7GPG4XwTR3ZM+cOwilvk/QEm1iEmm8D
-# BFdv6mgqG7y2Q9VWxtYu+K530P+AVdEk2TcpNR32FaezKIMbvuAqQHsFb+0h7syx
-# mRUZX1lh7SNu3kBw65Ck0vi7n2dEw81sWPKHn0jR5Ker6I/4QuyM0IyxyEGHKHf4
-# EQ/xfzWVfPJEI2fNmN0Gnd4XMgelPxHcQRPkBrAT1p6A1kytofmRvyAgiw1hHQRM
-# PkZ8YEpSFDX1uLv87sE9Sypx8FbFLI4NepMTucZzgYkBBr0Q+3FyajE1T0cazUzX
-# emgRD08XTNtyf1ZL3i7fhwRUz847O/SlhPrB5paPhxr3xrFruwgMzbiE3j04Ek0o
-# kmvjrd3fp60Cg44u4fovcr24QHQ7qvNNxjz0DvqRdyN55KqREdqYvCvjBkEoH4nJ
-# Gc26lWvNUUqtVpDZjbU+xne0VlMLY6PdnZCrpLCNGUVScv7mFc2wDYTfcFD0L6G+
-# rb+A5Mj1szMg8V9zBl2DyZo4HGQYd5EPlm7fj550EZshLKGCAyYwggMiBgkqhkiG
+# MBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCCd
+# mrJc2TqVdL9YAz3+tx3kxws6wZSszt7DhqetrAkP3TANBgkqhkiG9w0BAQEFAASC
+# AgBPAuFGZdjCGa3tVk3CWMOTgW+7dCrpQe1yJ9rXh4gFSQQ1U2L/RAW/RkUZ/8Xi
+# t63kMmiRbkBBePqOgwaqL5Kp82vQsYzs/NmVlCt50xMhYcvKj3OQgkf4qk18vvv+
+# qscANCmGaYFUvLl98LylwLU4hkWm5CxNWzayZ12INb/S+CoYFpqKOrIUyd4UiMSo
+# xf6BSgt8VhwFmjw4Ke9/l8q6j3hSzUUhVqxlThYPst8xX4dgksxekj0ye2O8xSgi
+# hlagNKXA2RxP7HF/7YgQ+hMYWDb5dMCxgcVPg1KqAXh6V0SZoY0/5wl4Mjtdo0Gf
+# M7XCxZp34TRrZohC2tJY6BZqu4lbm1XfH/xsXg6NTPxYz5Cu2ARPMWZdx43zxFei
+# jl2+Fo2FS52JsCKWImixhbCAC3jkc0eq6vVcrMva8ekWEEXH1XFXotm77ThtWXmS
+# XFvFDPGG3hPrqalfI0cQHb6D63HDdNiBkhss+RcnnukEcYtEDzKi5QKFgj8i6gnu
+# 6IGjfLr4ngpm4gNy1sTAiR7xj7Ngys43Qr9KZwdOu9p6dZWgfBVWfP4oC1n3R4ws
+# GPh9Qs7f7QI1IxAL/1jUdOGFDBKjklV/mpwAkia8Q4p6YiO3g3IsWgm/9b+aHloe
+# 50K/BWS18l/R9/iYGPbQXjlMviZVawXUb9fGCixD0H4TYKGCAyYwggMiBgkqhkiG
 # 9w0BCQYxggMTMIIDDwIBATB9MGkxCzAJBgNVBAYTAlVTMRcwFQYDVQQKEw5EaWdp
 # Q2VydCwgSW5jLjFBMD8GA1UEAxM4RGlnaUNlcnQgVHJ1c3RlZCBHNCBUaW1lU3Rh
 # bXBpbmcgUlNBNDA5NiBTSEEyNTYgMjAyNSBDQTECEAhP3DNPfkVO28MPj/mSGDUw
 # DQYJYIZIAWUDBAIBBQCgaTAYBgkqhkiG9w0BCQMxCwYJKoZIhvcNAQcBMBwGCSqG
-# SIb3DQEJBTEPFw0yNjEyMjIxNzU0MDFaMC8GCSqGSIb3DQEJBDEiBCDEDHoZBJhL
-# oyMHtJaScD0+xT78BKhe9FvBICfDx6J1kTANBgkqhkiG9w0BAQEFAASCAgB4cNXb
-# dtcXI+dPlzAGSnDnf8gFYTplog9HI7b5zwIKo4JyEFrGEKhHDFmDm4wWk91E+xq1
-# aXZksi1cEcd+rNaOfs2LEleYWzCNqfdGEwX57q12rNNyC16/yjrJ9KqJ69zP6daC
-# Jz4D9v5AJYxLwIApuarBgiZ4xuvgA+PmHV4HvfRC3AroI4TakpBL2rhotNbhYMnd
-# UDgtm5eqMtbW7Ona9Gj+4czobRz8tdKP0uwVAfygqHBmUN9P6JCJ68lS9hC67+D4
-# /BGXYGwAQ4Sz9D6QXnmGK4gCREsPDhewpSaSmWjiUKpnFnlYGVefHZ3BnP2qys2X
-# j0WpRLcvey+iN/+haUmbkvsPPn8aqNrYxBEoA9cBaSzD0QToi/jqB0WPDHqZ5xBO
-# Ubf6UedNWl5Rz4qAtKrMHLcyrwPZOZIj0zkl9y5rqppVjadHFyjBgZo9NWz4B8ao
-# g17Z45gnZKLIIzmZD2zaccnehhCDDsAwax5IM72HZ1h2VLVovzFgNznNJCuxmGwz
-# Woj30agMpcDq4Rqc+LvpsyZshlUvrmWAkffkFW36RhbGU/aE8nq1Ledqt37cXYrB
-# sM6ud+MSCerRdOpm4kThDAzzdmJwkEUui78I4fcn4tSW3O8eE3NxyoNvnDS2vqX/
-# Y0Jg4iIdpyRdd5YT9/6YruzKX2oasdvNrHMdIg==
+# SIb3DQEJBTEPFw0yNjEyMjgyMDM5MTJaMC8GCSqGSIb3DQEJBDEiBCDEni6FCo5h
+# vMeA+YgQrS3F15fG78vmv+mCjHerRyozPTANBgkqhkiG9w0BAQEFAASCAgBgpQR7
+# lSaYXjqHTa7Y06YGvhISNQyPCnCM+YWOVpE+G/vh2d2xSsJ0yO1FaOyr5flnbTf4
+# hXPTiasKlIHCPz77QhA7nUTVN/aAraE8DJ3R1OGeC5ABaqRhQ1dGZu8X/DU4aE8Q
+# SFQ5rUBNOXjQpcYpbOd2B33EDKg4jdLza7HJZvzIlMafUNV2xtOTLL3JO5TnFsBT
+# hrgbbsvWNSoa1hfSiSQsLJvBgeiQokhg7KYWibGOuNCIQHW3EhdNB6lse/iDF3Wv
+# xeTL5wRAx6Q7xVKlwZD418RZnpP6QSmzNnTEy+d6MxbuXdxOEwyw0Rek0725dtNH
+# O/I7IwLojdMW+Y84WAYqbEZfCs0ysufBt7itfoYtX0SBb89QGfSzQsfxx9PGTi/3
+# nt/FRfmLmHfgGbsJwpZ+RnWE2rZgDiI2FnXrq2Txc0ajF3mGvvJYV69ynMzOiSQg
+# YdRs6OM0Iw2hNtOgX2J5JY7xqIXmmtHlnLFFfizRA82JQ4Z1BEjAOmCCErEm3jZV
+# VghdxhAPbPX+XoPGgFaX3BqtcdQC2kAWftVXHUUoonopGdHhvtyjaYZCsbICh6n0
+# TCjN+GZk3ZfyQq9P6KjEt1mL7+14TjOAvraxl38Q2X4elzluwO8ruUE8zs72rZE6
+# sh4jUeJRRxOjaAPeG8/jQbIUfmPmfx9DjwAhmg==
 # SIG # End signature block

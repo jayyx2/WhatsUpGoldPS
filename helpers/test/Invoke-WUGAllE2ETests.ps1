@@ -152,6 +152,7 @@ $allSuites = @(
             @{
                 ServerUri       = $wugServer
                 Credential      = $wugCred
+                PassThru        = $true
             }
         }
         MapResult   = {
@@ -332,6 +333,16 @@ foreach ($suite in $runnableSuites) {
             Duration   = '-'
             DurationMs = 0
         })
+        $masterResults.Add([PSCustomObject]@{
+            Category   = $suite.Category
+            Suite      = $suite.Name
+            Test       = '(script missing)'
+            Detail     = $suite.Script
+            Status     = 'Fail'
+            Duration   = '-'
+            DurationMs = 0
+            Note       = "Suite script not found: $scriptPath"
+        })
         continue
     }
 
@@ -402,6 +413,22 @@ foreach ($suite in $runnableSuites) {
     foreach ($r in $suiteResults) {
         $m = & $suite.MapResult $r
         $mapped += $m
+    }
+    if ($suiteError) {
+        $mapped += [PSCustomObject]@{
+            Test   = '(suite error)'
+            Detail = ''
+            Status = 'Fail'
+            Note   = $suiteError
+        }
+    }
+    elseif ($mapped.Count -eq 0) {
+        $mapped += [PSCustomObject]@{
+            Test   = '(no test results)'
+            Detail = ''
+            Status = 'Skipped'
+            Note   = 'Suite produced no test result objects.'
+        }
     }
 
     # Calculate suite-level stats
@@ -480,10 +507,10 @@ foreach ($st in $suiteTimings) {
 
 Write-Host ""
 
-$totalPass = ($masterResults | Where-Object { $_.Status -eq 'Pass' }).Count
-$totalFail = ($masterResults | Where-Object { $_.Status -eq 'Fail' }).Count
-$totalSkip = ($masterResults | Where-Object { $_.Status -eq 'Skipped' }).Count
-$totalAll  = $masterResults.Count
+$totalPass = @($masterResults | Where-Object { $_.Status -eq 'Pass' }).Count
+$totalFail = @($masterResults | Where-Object { $_.Status -eq 'Fail' }).Count
+$totalSkip = @($masterResults | Where-Object { $_.Status -eq 'Skipped' }).Count
+$totalAll  = @($masterResults).Count
 
 $overallStatus = if ($totalFail -gt 0) { 'FAIL' } else { 'PASS' }
 $overallColor  = if ($totalFail -gt 0) { 'Red' } else { 'Green' }
@@ -906,11 +933,15 @@ if ($OpenReport -and (Test-Path $reportPath)) {
 
 $masterResults
 
+if ($totalFail -gt 0) {
+    throw "Master E2E suite failed with $totalFail failed test(s)."
+}
+
 # SIG # Begin signature block
 # MIImiAYJKoZIhvcNAQcCoIImeTCCJnUCAQExDzANBglghkgBZQMEAgEFADB5Bgor
 # BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCAKIjLVxM3+Rcnu
-# XzFRb634NL21n2Kbly27uAsyU3qlTaCCH5owggWNMIIEdaADAgECAhAOmxiO+dAt
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCBl3Rry+PTqeyhO
+# JpCJcHzpCZHAB7dPV0vUKKuNRIdtpKCCH5owggWNMIIEdaADAgECAhAOmxiO+dAt
 # 5+/bUOIIQBhaMA0GCSqGSIb3DQEBDAUAMGUxCzAJBgNVBAYTAlVTMRUwEwYDVQQK
 # EwxEaWdpQ2VydCBJbmMxGTAXBgNVBAsTEHd3dy5kaWdpY2VydC5jb20xJDAiBgNV
 # BAMTG0RpZ2lDZXJ0IEFzc3VyZWQgSUQgUm9vdCBDQTAeFw0yMjA4MDEwMDAwMDBa
@@ -1083,34 +1114,34 @@ $masterResults
 # Z28gTGltaXRlZDErMCkGA1UEAxMiU2VjdGlnbyBQdWJsaWMgQ29kZSBTaWduaW5n
 # IENBIFIzNgIQB5zg5NEUf4XNOXPPdi036zANBglghkgBZQMEAgEFAKCBhDAYBgor
 # BgEEAYI3AgEMMQowCKACgAChAoAAMBkGCSqGSIb3DQEJAzEMBgorBgEEAYI3AgEE
-# MBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCDs
-# jKtUhfxOs2u6RQdJn1oRdLJTg/asFv2r9o44+PCHJDANBgkqhkiG9w0BAQEFAASC
-# AgCR6YBXwXFnny9KMcFgjgk8ECXO2PgIfb2bMxkGXTLh4LTK1W3WgLwO5KqJnNXj
-# TX2EFbvdi8K1x3fSBiodmaiQVjdvpx0xSPZDKogSqCNSlrwUzDF7fanSqsk5Q/yK
-# g4Z52xWyBDItaiPU4KyDc6nZM3Rk+pVRUUWMF8cjeZfokvY0JWXr17SY2C7fIjZi
-# QJ2xbYmDwGKJPrgzHKNwkFnnJ9J/C96aYtUikTt82/gi/YxOOw+7k/JU7+XL+P+P
-# tRocAouHD5kxw0RHwypj8ePJvdws3Rz5SG4SoK3pC0O0IRx7pyaJ+w0mDVSuAQQo
-# SDvUpkFdDQrJvpJnmuaYMhOqH7daFyp8gJ3DZAiYkNmvvWXhfzZB7qDZOq9xq55T
-# mpC1uHH0JEDzqvLo49595h1aTjqERv1gYS8iTuUWFS0ggv6kooi8gIlgI8whIX2a
-# RZ6zVLyTH6BedOyx/IgLf4n7735J97QG1ZnqE5jNat/80AkteONhj79oDB4MnH1L
-# hz9Y5l+dzpR7U+g8jamwYw1WgWp7NUuOmqArypCoUHyEyvcqhMQkayjZVHEfcpj2
-# IPHBccGXsaUiReRR7W4xq02OOXS+NUjuRH6MEoRNzp0iCRIF13kE0Bq64paHaJVs
-# WLympTdD24v+bBouf4AC6bX2nGWTNkTMoXU9vbQOgaiodqGCAyYwggMiBgkqhkiG
+# MBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCDA
+# 0nkYQOaEY34SU5/aiWkN2uoPdQtXcqD+YFYtSU2IVzANBgkqhkiG9w0BAQEFAASC
+# AgCBRls/kh4tU2mawo48BLPOOMEWgXZgh0hCn44DEo24MGz21pTj/OEDkr+465W0
+# ENZnWFvqKcJCtUlxPy8c67OwbqgBzYuimuW1XmHH8nHxlfzsi+ut7vyx1NUTIZ2Y
+# nj47Bm9+DHb1D03GpPaKNHSAO0jpPw5pG1BEHTh3hDl0ER/LM0ukxBtVA7tZr8Ka
+# ixGrt1CmqkMn7TtqaSdHT4kK8fVAEjyN3SdsVeQOol0QAoOmHgpynQoBBvzWH7cU
+# MOduuBZNs4VM2Bmq52AWc0DpsaJ0nMIl3UTBO+eg+iX8mlmP/o5nsig3TX2Ce3L0
+# h2qEowIqJ18ZfN7ylC5DLK1NSlnd6BqBjAhjZJ2uAa+KJLkcoJgo3wgCZUYPXpdL
+# /3JuPKOAH5B2Pt+hp7i3DeGj+oXzO4GJYyAnBQ387bruy0uBwZVAs2ogIJOsP765
+# A7+yL4rbg0Jb9P9LoVyR59p9uUy7NFjom+2et5fg0S46fd6c+DLGGlGVnZoF/T3X
+# IgoKp2vAa4nUHQX49dysRIaDh0z2DJcVE/J+cuoWIM20MnUqw8Q7trDGvDwaN/hS
+# O1wKnz6zuk9DaFAI2yVNsbzcOg7/j1hJy6uy8AsXPxqR0wc44hivZlEtbQpxXnuw
+# F1n70qSzHI03/82m3FCK1LcxkbTvUaPUQs4kYSRAPkMW6qGCAyYwggMiBgkqhkiG
 # 9w0BCQYxggMTMIIDDwIBATB9MGkxCzAJBgNVBAYTAlVTMRcwFQYDVQQKEw5EaWdp
 # Q2VydCwgSW5jLjFBMD8GA1UEAxM4RGlnaUNlcnQgVHJ1c3RlZCBHNCBUaW1lU3Rh
 # bXBpbmcgUlNBNDA5NiBTSEEyNTYgMjAyNSBDQTECEAhP3DNPfkVO28MPj/mSGDUw
 # DQYJYIZIAWUDBAIBBQCgaTAYBgkqhkiG9w0BCQMxCwYJKoZIhvcNAQcBMBwGCSqG
-# SIb3DQEJBTEPFw0yNjEyMjIxNDQzMTVaMC8GCSqGSIb3DQEJBDEiBCDsWoIO+X7K
-# ANwWAbZx6nafpgCtkzF+CK0tTQGjINzICTANBgkqhkiG9w0BAQEFAASCAgBF6pxA
-# bXLRuFU8ClhsIxSieSAUTEpWWMr5Ik/704fzM69jcwEquL8f3hslNE/u1v+ldYqm
-# KFfQrFHygqKtTzG7efuaQETYOQ7/c9ge4vdbSqrZoq9ZoHSszRMle0VB6sQgpC9S
-# kWSID3L3OKTiMMw6dIrW0Mm+JN8oF8EupJlDENjXZfInXmNbycVKkljB7U6WLDv/
-# A2eIHfHBUVkDaJsHkixu7xOBqssQumGoipAWnYIL0fe6UYCNs9LGkN2vaybQ7LF0
-# WNNcoeVSo+DuheE1TYuOjlOEdcejcL2HPx8TERMhqbHb5Vr+mSxQLYVjZO847bGX
-# Kda4/EKYHNnzn4fRmDXjMVkTmJF+sqCPceKjkuCmJHXje2boAfhEc2XdaHHe5zpz
-# kRv15j4uBXxtgaMGg5t2VosEhSJM1gnZGSk7Lv9OsJ/a/3BabhPViqS+tzrPA1wp
-# f6v3ucmOhQp31gCer1XlLPYw5eX0DPwQS4eiDTWFX7POsw9xRyz0rbb/E1ucrX7j
-# Ula/NBVPvwqekxh/H9cvEXhUXwdanajWZRD7bWd+KU9jrtz6ZJXZozDe4wVZrqdX
-# g7FpxQtoAZ2dE5H/QehFwSkbm7vFw29pwOOlX4qKqywPoL3T6FIsSQc1+saSmQ+A
-# 4DLXuHaLJLINyTRQEvu5GImJIMUGGIG7QgKn/w==
+# SIb3DQEJBTEPFw0yNjEyMjgyMDM5MDlaMC8GCSqGSIb3DQEJBDEiBCAFs05wR+X/
+# v50tIcRBOlBguRs+AdTgMZso205CLx5EGzANBgkqhkiG9w0BAQEFAASCAgClU/K8
+# py1Hk/sp6fY5Rxa5BweG+M+VC2pEPyDbq9+kbCRg14fSKA+tUDlLN21BVx4KbNq/
+# PlHcTSaep7hm6iNRKWT6hugHnw1ddqzdAYDfYqjxSSVDHCch9JM9o7nlsgFm5isA
+# yBv56FhmcWFKCYv4X+SlhewCb0igXXph3OSVr2Hh8sKAejBO2tI+JSluEquqt+T2
+# rzs2gx0y+o6itChahOR3fFNdTsj1iRkgmdCOz/we8297kNbvbrHwqRpWUswI7Pi6
+# Iup9OBRIXQEdeEAd8gUS0CEL0Qs5UN92Zii7UtbiQqcQsMFwhsSEh0SlfKJegnLn
+# 8pagxYtCuSOMExuVChddjjJL5ZR/PfL/aZCjqeQFkNOPDfwtCFkWzyzMRczAP6YC
+# 05qsk0td9WjR+zGvpcZpU6Za+/1OPNegSS945u2JYAENcFgA+CAEDmAdGt4GBNg2
+# JyNJ2nMSV8T4HwGxI4DMxejFwKqN68OjDOJ7do73+qWGHBH6RuY1LQEVBQ/dkimP
+# bPtAA+bx4tEqpSPwUpbfF/HFeV4wTSohpShfHGuc8plZVdo3AOZz5t1ZZT6Kd26j
+# 3YlDUKAn2oZuCbnajNIt6110ORRh9NrZOxVnSez/w3LwjHnZ968U5r8KYL5ueXqm
+# oASBCvFn9lRUTIRnXanEcQeW5GTLcRF7BE2R8g==
 # SIG # End signature block

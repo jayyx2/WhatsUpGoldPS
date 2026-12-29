@@ -23,6 +23,9 @@
 .PARAMETER IgnoreSSLErrors
     Pass -IgnoreSSLErrors to Connect-WUGServer when set.
 
+.PARAMETER PassThru
+    Return read-only test result objects instead of formatting them for display.
+
 .PARAMETER AllowWrites
     Explicitly permit the suite to create, modify, and delete test resources.
     Use only against a disposable test server.
@@ -47,6 +50,7 @@ param(
     [ValidateSet('http', 'https')]
     [string]$Protocol = 'https',
     [switch]$IgnoreSSLErrors,
+    [switch]$PassThru,
     [switch]$AllowWrites
 )
 
@@ -160,6 +164,7 @@ if (-not $AllowWrites) {
             Disconnect-WUGServer -ErrorAction Stop
         }
     }
+    if ($PassThru) { return @($script:TestResults) }
     Write-Host "`nRead-only test results (use -AllowWrites only on a disposable test server):"
     $script:TestResults | Format-Table -AutoSize -Property Cmdlet, Endpoint, Status, Detail
     if (@($script:TestResults | Where-Object Status -eq 'Fail').Count) { throw 'One or more read-only WUG tests failed.' }
@@ -1705,8 +1710,8 @@ if ($failed -gt 0) { throw 'One or more WUG tests or cleanup operations failed.'
 # SIG # Begin signature block
 # MIImiAYJKoZIhvcNAQcCoIImeTCCJnUCAQExDzANBglghkgBZQMEAgEFADB5Bgor
 # BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCAI/pTCmctyHd4f
-# D9J9B0wBF4DqrHPtvmSNpdbXwCJngKCCH5owggWNMIIEdaADAgECAhAOmxiO+dAt
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCD13E5qKXv1Fa6B
+# 21HIPIqgqdntPLuTA4aQqZn7Gx7NO6CCH5owggWNMIIEdaADAgECAhAOmxiO+dAt
 # 5+/bUOIIQBhaMA0GCSqGSIb3DQEBDAUAMGUxCzAJBgNVBAYTAlVTMRUwEwYDVQQK
 # EwxEaWdpQ2VydCBJbmMxGTAXBgNVBAsTEHd3dy5kaWdpY2VydC5jb20xJDAiBgNV
 # BAMTG0RpZ2lDZXJ0IEFzc3VyZWQgSUQgUm9vdCBDQTAeFw0yMjA4MDEwMDAwMDBa
@@ -1879,34 +1884,34 @@ if ($failed -gt 0) { throw 'One or more WUG tests or cleanup operations failed.'
 # Z28gTGltaXRlZDErMCkGA1UEAxMiU2VjdGlnbyBQdWJsaWMgQ29kZSBTaWduaW5n
 # IENBIFIzNgIQB5zg5NEUf4XNOXPPdi036zANBglghkgBZQMEAgEFAKCBhDAYBgor
 # BgEEAYI3AgEMMQowCKACgAChAoAAMBkGCSqGSIb3DQEJAzEMBgorBgEEAYI3AgEE
-# MBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCCg
-# ZZsmif1ieJJV6epKYzZECjFxew2jJJakzIkSWzoSeDANBgkqhkiG9w0BAQEFAASC
-# AgAaJAheC3BUcNCLlO+Y4C6MMAnbrr20+sXeTZpCZ1sHCmbh5wBJz65wDWiPlq+I
-# bTuCbf95O6q677XA16vcr9g/tzPhuZn2GqFYSZun0003lTFPDOKyCbrxvB3ZCUyy
-# s/2G3pyhjjUdZynX6FeXWnV8o3KflodLxHp2oOGu5ibA9AqFQAmjTtzsExWoJSRy
-# 6jr2DOGHnul0kxiNBc/oKfbLcW4L4ZRKLifRfST9n+0Ph0ed5tvsoKHeNDRx4dNa
-# ckV4stvNEeSN3fBxyhP1hQ3l/TFOFCQT2pWO1Xf8D081BrKOLArVrwl+vjLPyDWi
-# 1UXI7OQjvJAWiOJodH/9adP42OahMXn4XBzve9Qq19duJcEsiBarzRw0vBrAlCxt
-# oH+fL62hkN97C5/pnHy6EH9nCH7fpXfz5nzAEcdgdNpE5649bs1MblmDjD2O8TDn
-# NATqh+KzEJ2wrPT/mx0TbUr/9JEp+5K5WMxfhu1ZYOOTzoveGL4rHIRcJOAMPf1Q
-# BCL7ySDEsn/3uttSgYcHoZjd8AAslZBk/DppLC9/GYt+Pv3+dHEovL+ihMsVAOKP
-# 1qf98j+VeXp5yezlcxDxBp52j2PRxbUA5t1ZESW1GBeh4WUul+ym1aIhjOKzUic1
-# j+vTeSQ4Np3Z7lw6bF7patj5h0k5w6QBDukoFt8JSkbSEaGCAyYwggMiBgkqhkiG
+# MBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCCR
+# o33QQIF6tVS0d6LUKHS9cSTkMNa/ps/SJ4Rhj8aEZzANBgkqhkiG9w0BAQEFAASC
+# AgBaY5/6M8865N61UZGM3znjy3/0hDsNsEXjaRlHs5D63dAyXivlV5ELWi4UmuOd
+# BOrwt1yXHA/0sugiO45piBIA/vNXWkKU0R33CK5xDZ3Bra2sHj7Z74KUZlh7U7KI
+# GJRhZa8LNWtCdYyr1REmrg6nXWdXRf3jKRm6T4/0HoKzZfcr5gKZZ2WDfYu0QdUR
+# D2Gu9M93hzM0zq/HKWVi+00lyvUxMSn9OZlxSNrxfM/69yCuTzX8UlbyQVb+TiFY
+# xobgrgCuR+JKO0lxR47TlhqIk5tdlQ0Zho7eSqaB3jPKfevwySvDpUAj8RmUKIle
+# Yz41PmBJz9fjyJSIFH5VJ/9nciIc/lx9n5yDKqYKoE3m2CnydLLzYhtetBub/MyX
+# bSMJ5F2aEsAP+krI4q5UNRy0viJSBIPkt3HSiGJtyVTEJaUvyUi7bRAhjFDmIdYt
+# CoOnzydF0lhls4iyXNoZLC5GMTNC9vp2hCcF9E6mXwEZT/NThzk+lFN94Q9AL/z6
+# Pgu8meFbrsFAQ4+Ij6KayRoaTy4eWEN4h855v0adji49Qb77yTXlKfcjw6nL0jh8
+# KIr1Kp9H7Ot6K1wdCjzM3UO2n6s89EZFUFa6PRP+1PxDRmgxHtC6swkgy2zFuC9Y
+# tLIgs07WX9YZDUdXnglrwmXvhXbWDrQ3cta5mT5nz0FK86GCAyYwggMiBgkqhkiG
 # 9w0BCQYxggMTMIIDDwIBATB9MGkxCzAJBgNVBAYTAlVTMRcwFQYDVQQKEw5EaWdp
 # Q2VydCwgSW5jLjFBMD8GA1UEAxM4RGlnaUNlcnQgVHJ1c3RlZCBHNCBUaW1lU3Rh
 # bXBpbmcgUlNBNDA5NiBTSEEyNTYgMjAyNSBDQTECEAhP3DNPfkVO28MPj/mSGDUw
 # DQYJYIZIAWUDBAIBBQCgaTAYBgkqhkiG9w0BCQMxCwYJKoZIhvcNAQcBMBwGCSqG
-# SIb3DQEJBTEPFw0yNjEyMjIxODI5NDNaMC8GCSqGSIb3DQEJBDEiBCCnCxtW+swH
-# P7KbvJr2Im1vdOKeStKlXYFMsrJet9RJYjANBgkqhkiG9w0BAQEFAASCAgBGf440
-# INhBAUpClap9KDyfi6p1XlbICw8F2wcfi14huQ1EFr4tZH46y2845yCX5h/RADkt
-# QgTLJHluNXKmgTFil4so3gBODWDPw7zd6LKqW6/plW9U9brggJJwAePLTwjvJ28w
-# U7gtykUt1p4kKFiYvszQ1S9RvUgn2KP2YKlqOsnmrd+IwUllTZ9SZB7aSPkc6Oaa
-# DIHU6nhbyQy0VWZZ0x8fB+W/006WzD/fcVTscUbdpMQfkLQavuiLsk21C/x/7BuA
-# 7AZ65fDK+EFUNTDzF9rkCEQnImkUuG548NIUxqIph0Tod2/+MCvtxyopTFr4L2tJ
-# MfpeXz8ajOQUJDJ7Evno1Ce/5rbW3nBmBUIWQBYErejkFl9OnGrqA6uupPLLi6X3
-# xxM6xMhhONeYZczd2IDxDZ5GPXWqfXudvMcfZkI8emB/Vuw89k+toofHwYtbSb5L
-# co7ed8oZMinX/Aa0IZe9CzTcRTHpavgHx4DzdP1E8TRoAsRo7mNfmOiUqCEbCio/
-# rkm0IMInpOSDFl9LK4k+zShOxahzQFSsdohu9X3qfrKhAgNHe3JoliytFlsrREob
-# 0MeUDZ05w0RTyj28hwVG9vhjtlCJiszWtXZ0PvYe49SXB4qDoVT5+f17bjARYgTd
-# uNToLkT3NCxDqUvKfMcIhffWuGbmSdQIRbm5Xg==
+# SIb3DQEJBTEPFw0yNjEyMjgyMDM5MThaMC8GCSqGSIb3DQEJBDEiBCB5sAoHg+QY
+# Ho5a5O1n6OsT1P/0G/T16J5cZ3t/k6SjOzANBgkqhkiG9w0BAQEFAASCAgAvuh5L
+# OZld5fhMO1f/nzvhE+PQDcT2UNdUjD95F2/c7M6iuZ2fv2TqHmbCJpI5jG03DDbO
+# FAPo8qXFbR8qdkyVqN7+lE6gcfEvkYCmU9Vk2vxsNzlR/enO2D2BFNlTFaCIgqFf
+# S4qHZwjzvYjbfu9qCprI+s9ajM8ewFYW1vDhaY4bPXSLjwl/GSLcacC/fkcLIHsk
+# zjwAcU/vbMw5Y2UsVUiKbqojqGqwwOPwXCuBOAJ4RipO73WjPUAhL+uXC8TIKIeZ
+# 45LIhzye1T2Y+0ZTn5vuw5YTM4BDjLHjCW3c0Y9wC+7CSvxZys5nL+3fgoU//98h
+# ohIJ9Z+9srW12yoRMXWEIWVVSIee75P1hBhiW9KsqKAnDu97W9UVHga/rN4cvaGB
+# i9WBAAjVVQ4OKUIXZGTMbFooMj3rcKj0aVTrLglAR3WQSYoLQgH7B/OJLCVlINce
+# Qf6tSIVUEPe6+VEjqnbx4ppyA1w+nKIayZ7MlMuY0djtWi2suaGt3sNND0bVzsUt
+# 9jeAArA6i40rbI6TH6z+gbGxt5eyYe+LtQwelUqlREyN1hKoKChpbk4aptyJ+OW4
+# 7KmVad1EAKXzUgzHdp0hVYZvi3hLBWqWap01Ii1vvsO8+WoUC+f58/1nxJeHBPxl
+# v+eHBGOHH37WfNO90GLAApMHfaBoDhr5tlo/oQ==
 # SIG # End signature block

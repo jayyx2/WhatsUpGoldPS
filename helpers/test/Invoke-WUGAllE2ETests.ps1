@@ -16,6 +16,7 @@
         - Discovery Framework (Invoke-WUGDiscoveryHelperTest.ps1)
         - Discovery Providers (Invoke-WUGDiscoveryE2ETest.ps1)
         - Geolocation         (Invoke-WUGGeomapTest.ps1)
+        - Live Protocol       (Invoke-ProtocolE2ETest.ps1)
 
     WUG server credentials are resolved from the DPAPI vault
     (WUG.Server or WUG.192.168.74.74). When no vault entry exists
@@ -59,10 +60,10 @@ param(
     [ValidateSet('All', 'Core Module', 'Helpers')]
     [string]$Category = 'All',
 
-    [ValidateSet('Module Cmdlets', 'Credential API', 'Discovery Framework', 'Discovery Providers', 'Geolocation')]
+    [ValidateSet('Module Cmdlets', 'Credential API', 'Discovery Framework', 'Discovery Providers', 'Geolocation', 'Live Protocol')]
     [string[]]$IncludeSuite,
 
-    [ValidateSet('Module Cmdlets', 'Credential API', 'Discovery Framework', 'Discovery Providers', 'Geolocation')]
+    [ValidateSet('Module Cmdlets', 'Credential API', 'Discovery Framework', 'Discovery Providers', 'Geolocation', 'Live Protocol')]
     [string[]]$ExcludeSuite,
 
     [switch]$NonInteractive,
@@ -243,6 +244,30 @@ $allSuites = @(
             }
         }
     }
+    @{
+        Name         = 'Live Protocol'
+        Category     = 'Helpers'
+        Script       = 'Invoke-ProtocolE2ETest.ps1'
+        RequiresWUG  = $false
+        VaultScope   = 'CurrentUser'
+        RequiresVault = @(
+            'E2E.Targets',
+            'E2E.SNMP.V2',
+            'E2E.SNMP.V3',
+            'E2E.SSH.Password',
+            'E2E.SSH.Key'
+        )
+        BuildParams = { @{ VaultScope = 'CurrentUser' } }
+        MapResult = {
+            param($r)
+            [PSCustomObject]@{
+                Test   = $r.Name
+                Detail = $r.Group
+                Status = $r.Status
+                Note   = $r.Detail
+            }
+        }
+    }
 )
 
 # ============================================================================
@@ -288,6 +313,44 @@ foreach ($suite in $runnableSuites) {
     $suiteIndex++
 
     # --- Skip check ---
+    if ($suite.RequiresVault) {
+        $vaultCheckScope = if ($suite.VaultScope) { $suite.VaultScope } else { 'CurrentUser' }
+        $vaultCheckPath = if ($vaultCheckScope -eq 'LocalMachine') {
+            Join-Path $env:ProgramData 'WhatsUpGoldPS\Vault'
+        } else {
+            Join-Path $env:LOCALAPPDATA 'WhatsUpGoldPS\DiscoveryHelpers\Vault'
+        }
+        $missingVaultNames = @($suite.RequiresVault | Where-Object {
+            -not (Test-Path -LiteralPath (Join-Path $vaultCheckPath "$_.cred") -PathType Leaf)
+        })
+        if ($missingVaultNames.Count -gt 0) {
+            Write-Host "  [$suiteIndex/$($runnableSuites.Count)] $($suite.Name)" -ForegroundColor White -NoNewline
+            Write-Host "  SKIPPED (missing live protocol vault entries)" -ForegroundColor Yellow
+            $suiteTimings.Add([PSCustomObject]@{
+                Suite      = $suite.Name
+                Category   = $suite.Category
+                Status     = 'Skipped'
+                Pass       = 0
+                Fail       = 0
+                Skip       = 1
+                Total      = 0
+                Duration   = '-'
+                DurationMs = 0
+            })
+            $masterResults.Add([PSCustomObject]@{
+                Category   = $suite.Category
+                Suite      = $suite.Name
+                Test       = '(suite skipped)'
+                Detail     = 'Missing live protocol vault entries'
+                Status     = 'Skipped'
+                Duration   = '-'
+                DurationMs = 0
+                Note       = "Missing: $($missingVaultNames -join ', ')"
+            })
+            continue
+        }
+    }
+
     if ($suite.RequiresWUG -and -not $hasWUG) {
         Write-Host "  [$suiteIndex/$($runnableSuites.Count)] $($suite.Name)" -ForegroundColor White -NoNewline
         Write-Host "  SKIPPED (no WUG server)" -ForegroundColor Yellow
@@ -347,6 +410,10 @@ foreach ($suite in $runnableSuites) {
     }
 
     # Build parameters
+    $previousSuiteVaultScope = $env:WUG_VAULT_SCOPE
+    if ($suite.VaultScope) {
+        $env:WUG_VAULT_SCOPE = $suite.VaultScope
+    }
     $params = & $suite.BuildParams
 
     # Run with timing
@@ -359,6 +426,12 @@ foreach ($suite in $runnableSuites) {
     }
     catch {
         $suiteError = $_.Exception.Message
+    }
+    if ($previousSuiteVaultScope) {
+        $env:WUG_VAULT_SCOPE = $previousSuiteVaultScope
+    }
+    elseif (Test-Path -LiteralPath Env:WUG_VAULT_SCOPE) {
+        Remove-Item -LiteralPath Env:WUG_VAULT_SCOPE -ErrorAction SilentlyContinue
     }
 
     $sw.Stop()
@@ -940,8 +1013,8 @@ if ($totalFail -gt 0) {
 # SIG # Begin signature block
 # MIImiAYJKoZIhvcNAQcCoIImeTCCJnUCAQExDzANBglghkgBZQMEAgEFADB5Bgor
 # BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCBl3Rry+PTqeyhO
-# JpCJcHzpCZHAB7dPV0vUKKuNRIdtpKCCH5owggWNMIIEdaADAgECAhAOmxiO+dAt
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCCNrohO8F0RoBA4
+# Uac7fdpTHuxKxq5ZhkoESuHjd3M+DqCCH5owggWNMIIEdaADAgECAhAOmxiO+dAt
 # 5+/bUOIIQBhaMA0GCSqGSIb3DQEBDAUAMGUxCzAJBgNVBAYTAlVTMRUwEwYDVQQK
 # EwxEaWdpQ2VydCBJbmMxGTAXBgNVBAsTEHd3dy5kaWdpY2VydC5jb20xJDAiBgNV
 # BAMTG0RpZ2lDZXJ0IEFzc3VyZWQgSUQgUm9vdCBDQTAeFw0yMjA4MDEwMDAwMDBa
@@ -1114,34 +1187,34 @@ if ($totalFail -gt 0) {
 # Z28gTGltaXRlZDErMCkGA1UEAxMiU2VjdGlnbyBQdWJsaWMgQ29kZSBTaWduaW5n
 # IENBIFIzNgIQB5zg5NEUf4XNOXPPdi036zANBglghkgBZQMEAgEFAKCBhDAYBgor
 # BgEEAYI3AgEMMQowCKACgAChAoAAMBkGCSqGSIb3DQEJAzEMBgorBgEEAYI3AgEE
-# MBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCDA
-# 0nkYQOaEY34SU5/aiWkN2uoPdQtXcqD+YFYtSU2IVzANBgkqhkiG9w0BAQEFAASC
-# AgCBRls/kh4tU2mawo48BLPOOMEWgXZgh0hCn44DEo24MGz21pTj/OEDkr+465W0
-# ENZnWFvqKcJCtUlxPy8c67OwbqgBzYuimuW1XmHH8nHxlfzsi+ut7vyx1NUTIZ2Y
-# nj47Bm9+DHb1D03GpPaKNHSAO0jpPw5pG1BEHTh3hDl0ER/LM0ukxBtVA7tZr8Ka
-# ixGrt1CmqkMn7TtqaSdHT4kK8fVAEjyN3SdsVeQOol0QAoOmHgpynQoBBvzWH7cU
-# MOduuBZNs4VM2Bmq52AWc0DpsaJ0nMIl3UTBO+eg+iX8mlmP/o5nsig3TX2Ce3L0
-# h2qEowIqJ18ZfN7ylC5DLK1NSlnd6BqBjAhjZJ2uAa+KJLkcoJgo3wgCZUYPXpdL
-# /3JuPKOAH5B2Pt+hp7i3DeGj+oXzO4GJYyAnBQ387bruy0uBwZVAs2ogIJOsP765
-# A7+yL4rbg0Jb9P9LoVyR59p9uUy7NFjom+2et5fg0S46fd6c+DLGGlGVnZoF/T3X
-# IgoKp2vAa4nUHQX49dysRIaDh0z2DJcVE/J+cuoWIM20MnUqw8Q7trDGvDwaN/hS
-# O1wKnz6zuk9DaFAI2yVNsbzcOg7/j1hJy6uy8AsXPxqR0wc44hivZlEtbQpxXnuw
-# F1n70qSzHI03/82m3FCK1LcxkbTvUaPUQs4kYSRAPkMW6qGCAyYwggMiBgkqhkiG
+# MBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCAx
+# a4/ryBGRnXh+Nppu9VNXDy+BqTdtaA08czqR0q08FzANBgkqhkiG9w0BAQEFAASC
+# AgAfkcZqroQtnsH6LMR2n1UGVedbCXisf7a5pyDERpR9beBrrLo1MfZtk8lx92kr
+# bXqcMWbjOnQskawoYMyBUX0aE+FHXx+1XHes11/iwNcZA+bQa9P/Gkw1GeAlJnUE
+# mdc/4RL+dFAhcjRSKcXArzrt0kMryqKisjtbGXEABG5bD1mPfH9b0ILbGENBsNhH
+# 3cc+EUSobBvxcnL4m7jDmZrurIIAKd3bARAsLOTHQBCNYKsJ+4eV0FZUw3t+x6kD
+# JZXr96HMs6y3C/YAL9TN4nkeYpjVrfjdvUtWJPo7Dg44+hYjUMCPRuPN2RnTZ17S
+# VzjYC0pfsL5X6DZSnuvBV5KDmZmvMxSeDCR+r42XSaPJJzH7eD8gCJqBjq/fkDQk
+# 31WSXSZKZvPZZKnYriIkUGKFTSRTgDlhPWHfmnP6uyQXyLyLHQGqckOvUmYTWoN7
+# BKoUuOxbLeV/+qGiEKq3ZyJ2OgPAgEhSktHLj4wc477aYJB2RcBP7bJEz7KuXErn
+# wzQsPAA/dxfS8evPK1UXg2wDdHoxnznkH0EFa7IBn7ZvTT5R6lMzP5tTGfIeJ/3K
+# qBnH0KcfozWvQb95Ti8lQow7fsin12M7jn72IXrrLgEQ8WPy3SKUieodvUNHej2R
+# wcPi6SeFTBGyjqM0Baeqr8eceq6xuw48VvumjUrrhnhnLaGCAyYwggMiBgkqhkiG
 # 9w0BCQYxggMTMIIDDwIBATB9MGkxCzAJBgNVBAYTAlVTMRcwFQYDVQQKEw5EaWdp
 # Q2VydCwgSW5jLjFBMD8GA1UEAxM4RGlnaUNlcnQgVHJ1c3RlZCBHNCBUaW1lU3Rh
 # bXBpbmcgUlNBNDA5NiBTSEEyNTYgMjAyNSBDQTECEAhP3DNPfkVO28MPj/mSGDUw
 # DQYJYIZIAWUDBAIBBQCgaTAYBgkqhkiG9w0BCQMxCwYJKoZIhvcNAQcBMBwGCSqG
-# SIb3DQEJBTEPFw0yNjEyMjgyMDM5MDlaMC8GCSqGSIb3DQEJBDEiBCAFs05wR+X/
-# v50tIcRBOlBguRs+AdTgMZso205CLx5EGzANBgkqhkiG9w0BAQEFAASCAgClU/K8
-# py1Hk/sp6fY5Rxa5BweG+M+VC2pEPyDbq9+kbCRg14fSKA+tUDlLN21BVx4KbNq/
-# PlHcTSaep7hm6iNRKWT6hugHnw1ddqzdAYDfYqjxSSVDHCch9JM9o7nlsgFm5isA
-# yBv56FhmcWFKCYv4X+SlhewCb0igXXph3OSVr2Hh8sKAejBO2tI+JSluEquqt+T2
-# rzs2gx0y+o6itChahOR3fFNdTsj1iRkgmdCOz/we8297kNbvbrHwqRpWUswI7Pi6
-# Iup9OBRIXQEdeEAd8gUS0CEL0Qs5UN92Zii7UtbiQqcQsMFwhsSEh0SlfKJegnLn
-# 8pagxYtCuSOMExuVChddjjJL5ZR/PfL/aZCjqeQFkNOPDfwtCFkWzyzMRczAP6YC
-# 05qsk0td9WjR+zGvpcZpU6Za+/1OPNegSS945u2JYAENcFgA+CAEDmAdGt4GBNg2
-# JyNJ2nMSV8T4HwGxI4DMxejFwKqN68OjDOJ7do73+qWGHBH6RuY1LQEVBQ/dkimP
-# bPtAA+bx4tEqpSPwUpbfF/HFeV4wTSohpShfHGuc8plZVdo3AOZz5t1ZZT6Kd26j
-# 3YlDUKAn2oZuCbnajNIt6110ORRh9NrZOxVnSez/w3LwjHnZ968U5r8KYL5ueXqm
-# oASBCvFn9lRUTIRnXanEcQeW5GTLcRF7BE2R8g==
+# SIb3DQEJBTEPFw0yNjEyMjkyMDI0NTFaMC8GCSqGSIb3DQEJBDEiBCD3VZtYJPxK
+# teKmxc/5+CieLEd3E6n6MDCPPj8rxuvPVDANBgkqhkiG9w0BAQEFAASCAgB5pprq
+# a7JKsoIEEiuPuIudAb0yQH1DBuLJvnGy1+uf8Gg6YuR0XR0rxO54QV+3pNfal3kn
+# h/E/mansjAfGJAKfaqflXXztjr/IoaLiDgDx/RGNXaZ4d1Y/o0WzJZM8f186wAr4
+# Y28Jrg2yvypAzCtqSLnKuhrsie5RrHIZbUnJS5HsQEOjc+ehM7cN5Q17I2Wr8zL/
+# WrvE0n3TvnwpcSce/Vhpokk8HkpMJzuyKkXcaPgQvSGhi11EG0NXuojJ3idTFGid
+# NxwHYQexp0wf+qI2o86gW6os5i+iyQO9W73mbvAnWIdV1PgKlV9IncN5uKsZvu9f
+# u90mj9zQvQCALlLYuchaGSM770y7ptUlBpgYgQruzvSZNgOFFUmNGXiq5YGlsxsb
+# 0xTEfLWnh9oH2mExAsX7iMcpjOrePzPKUYHw++WSEkyzZzbL/CxigjUMRgWyuTrZ
+# ZaAMQewdKvyKLVNwMRB0khmBkBoyBDbjrwxHWG7sgfeQqhHi9+6jj+8sckIi2wpS
+# kzZjN108c2nyJx+54CMXRcQv1WDs6bA0J13JKzFBVvORSZWBKsDik8Xcc0Yys/2c
+# +gP8bF6RkU6Q8B/dYTgJnsMuVTC82kR90nxgu/XOzpRczGtYwl5/uW2RaBQFXuJY
+# fgUJefD4oo7cArpbUh8+j/hbYlcnmCFpAizTVQ==
 # SIG # End signature block

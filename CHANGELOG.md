@@ -1,5 +1,5 @@
 ﻿# WhatsUpGoldPS Release History
-## 0.1.23 - Unreleased
+## 0.1.23 - 2026-12-29
 
 Changes since the published v0.1.22 release include discovery and scheduling
 improvements, inventory and interface reporting, experimental migration tools,

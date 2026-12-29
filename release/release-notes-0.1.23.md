@@ -1,4 +1,4 @@
-﻿# WhatsUpGoldPS v0.1.23 (unreleased)
+﻿# WhatsUpGoldPS v0.1.23
 
 Changes since v0.1.22 expand discovery, reporting, and opt-in provisioning,
 and improve connection security and core API reliability.
@@ -66,6 +66,14 @@ framework 99/99, discovery providers 13 passed and 15 skipped, and geolocation
 40/40. A controlled single-failure probe confirmed the master runner's nonzero
 failure exit. The skipped providers lacked configured targets or prerequisites;
 core module write-mode tests were not run.
+
+The live protocol harness uses dedicated vault entries under Windows PowerShell
+5.1. Vaulted SNMPv2 and SNMPv3 system walks each retrieved 37 variables.
+Vaulted SSH password and private-key authentication both connected and ran
+`whoami`. Run `Save-DiscoveryCredential` to create or replace the dedicated
+password and key entries, then run `helpers\test\Invoke-ProtocolE2ETest.ps1`.
+The 2026-12-29 master rerun passed 187 tests with 14 provider-prerequisite
+skips and no failures.
 
 Separate live tests reported UniFi Network **5/5** and Cloud Cost **8 passed,
 2 skipped** (Azure Reservations permission and unavailable OCI modules).
